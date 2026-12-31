@@ -250,7 +250,7 @@ __device__ __forceinline__ void g4_dtopk_g(const float* __restrict__ score, int*
   const float* s0 = score + ((size_t)m * nq + kvh * G) * ldt + sink_t;
   const int per = (n + 1023) / 1024, lo = min(n, tid * per), cnt = min(n, lo + per) - lo;
   // 256K(per=8)·128K(per=4)의 32B 스트라이드 스칼라 읽기를 16B 정렬 float4 벡터 적재로 바꾼다(원소 순서·산술 불변).
-  const bool vec = (cnt == 4 || cnt == 8) && ((reinterpret_cast<uintptr_t>(s0 + lo) & 15u) == 0);
+  const bool vec = (cnt == 4 || cnt == 8) && ((ldt & 3) == 0) && ((reinterpret_cast<uintptr_t>(s0 + lo) & 15u) == 0);
   // 질의 헤드별 후보 최댓값·합·제곱합(헤드마다 원소 적재를 독립 발행).
 #pragma unroll 2
   for (int g = 0; g < G; g++) {
