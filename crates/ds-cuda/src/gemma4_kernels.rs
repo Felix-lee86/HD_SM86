@@ -1969,11 +1969,12 @@ impl<'d> Gemma4Kernels<'d> {
             smem: 0,
         };
         let (ni, ki) = (to_i32("N", n)?, to_i32("K", k)?);
-        if (2..=8).contains(&rows) {
+        if (2..=16).contains(&rows) {
             // 검증 M행: 가중치를 한 번만 읽는 다행 커널(WPR별 레인 배치가 M=1과 같아 비트 동일).
             let mi = to_i32("M", rows)?;
             let mut args = kargs![xq, xs, u8w, s_row, y, ni, ki, mi];
-            // HD-P3-B3: 행이 많은 WPR=1(lm_head 등)은 x를 smem에 한 번 올리는 지속형(비트 동일).
+            let m16 = rows > 8;
+            // HD-P3-B3 / HD-M16: 행이 많은 WPR=1(lm_head 등)은 x를 smem에 한 번 올리는 지속형(비트 동일).
             let smem = rows * k + rows * (k / 64) * 4;
             if self.fast && wpr == 1 && n >= VERIFY_PLAIN_P_MIN_N && smem <= 48 * 1024 {
                 let grid = Gemma4LaunchPlan {
@@ -1981,10 +1982,16 @@ impl<'d> Gemma4Kernels<'d> {
                     block: GEMMA4_ELEM_BLOCK_THREADS,
                     smem: to_u32("smem", smem)?,
                 };
-                return unsafe { self.launch("gemma4_verify_plain_p", grid, stream, &mut args) };
+                let pname = if m16 { "gemma4_verify_plain_p16" } else { "gemma4_verify_plain_p" };
+                return unsafe { self.launch(pname, grid, stream, &mut args) };
             }
             let grid = Gemma4LaunchPlan { grid: [plan.grid[0], 1, 1], ..plan };
-            let name = if wpr == 1 { "gemma4_verify_plain".to_string() } else { format!("gemma4_verify_plain_w{wpr}") };
+            let name = match (wpr, m16) {
+                (1, false) => "gemma4_verify_plain".to_string(),
+                (1, true) => "gemma4_verify_plain_m16".to_string(),
+                (_, false) => format!("gemma4_verify_plain_w{wpr}"),
+                (_, true) => format!("gemma4_verify_plain_w{wpr}_m16"),
+            };
             return unsafe { self.launch(&name, grid, stream, &mut args) };
         }
         let mut p = kargs![xq, xs, u8w, s_row, y, ni, ki];
@@ -2019,13 +2026,18 @@ impl<'d> Gemma4Kernels<'d> {
         check_device_ptr("s_row", s_row, 2)?;
         check_f32_ptr("y", y)?;
         let ki = to_i32("K", k)?;
-        if (nw == 8 || (nw == 16 && self.fast)) && (2..=8).contains(&rows) {
-            // HD-P3-D: 블록 1개가 8행까지 같은 디코드 타일을 공유(가중치 1회 적재).
-            // HD-P3-B3: NW=16(작은 N)도 같은 방식(같은 NW라 행별 비트 동일).
+        if (nw == 8 || (nw == 16 && self.fast)) && (2..=16).contains(&rows) {
+            // HD-P3-D / HD-M16: 블록 1개가 M행(2..8 또는 9..16)의 같은 디코드 타일을 공유(가중치 1회 적재).
             let mi = to_i32("M", rows)?;
             let mut args = kargs![xq, xs, streams, s_row, y, ki, unit, mi];
             let grid = plan_pk_gemv(n, k, nw, 1)?;
-            let name = if nw == 8 { format!("gemma4_verify4_{}", tier.code()) } else { format!("gemma4_verify_w16_{}", tier.code()) };
+            let m16 = rows > 8;
+            let name = match (nw, m16) {
+                (8, false) => format!("gemma4_verify4_{}", tier.code()),
+                (8, true) => format!("gemma4_verify4_m16_{}", tier.code()),
+                (_, false) => format!("gemma4_verify_w16_{}", tier.code()),
+                (_, true) => format!("gemma4_verify_w16_m16_{}", tier.code()),
+            };
             return unsafe { self.launch(&name, grid, stream, &mut args) };
         }
         let mut p = kargs![xq, xs, streams, s_row, y, ki, unit];
@@ -2087,7 +2099,7 @@ impl<'d> Gemma4Kernels<'d> {
         unsafe { self.launch(SYM_GEMMA4_MOE_DN_REDUCE_F32, plan, stream, &mut p) }
     }
 
-    /// HD-P3-B3: FITQ2 디코드·검증 심층 cp.async m16(`gemma4_fq2_mma_c{8..11}`, M=1..8).
+    /// HD-P3-B3: FITQ2 디코드·검증 심층 cp.async m16(8토큰 MMA 한 쌍까지, M=1..16).
     /// 공용 `fitq2_mma_m16_fused(_group)`와 같은 정수 MMA·`accumulate` 순서·분할 `s`·고정순서 부분합·에필로그라
     /// 출력이 비트 동일하다. 호출부가 공용 경로와 같은 `s`를 넘긴다. 조건 밖이면 `Ok(false)`(공용 경로로 폴백).
     #[allow(clippy::too_many_arguments)]
@@ -2107,7 +2119,7 @@ impl<'d> Gemma4Kernels<'d> {
     ) -> Result<bool, String> {
         let Some(first) = projs.first() else { return Ok(false) };
         let code = first.0.code_id;
-        if !fq2_mma_supported(code) || projs.len() > 4 || m == 0 || m > 8 || s == 0 || s > 16 {
+        if !fq2_mma_supported(code) || projs.len() > 4 || m == 0 || m > 16 || s == 0 || s > 16 {
             return Ok(false);
         }
         let k = first.0.k;
@@ -2139,24 +2151,24 @@ impl<'d> Gemma4Kernels<'d> {
         };
         let plan = Gemma4LaunchPlan { grid: [tiles, s, 1], block: 256, smem: 0 };
         let mut p = kargs![args];
-        let name = format!("gemma4_fq2_mma_c{code}");
+        let name = if m <= 8 { format!("gemma4_fq2_mma_c{code}") } else { format!("gemma4_fq2_mma_m16_c{code}") };
         unsafe { self.launch(&name, plan, stream, &mut p) }?;
         Ok(true)
     }
 }
 
 impl Gemma4Kernels<'_> {
-    /// HD-P3-B3 검증 M>1 MoE 토큰 그룹: 행별 top-k 합집합(오름차순)과 전문가별 슬롯 목록을 만든다.
-    /// `grp` = [uids 64 | gcnt 64 | glist 64·8 | n_uniq 1] i32. 전문가 < 128, M·top_k <= 64.
+    /// HD-P3-B3 / HD-M16 검증 M>1 MoE 토큰 그룹: 행별 top-k 합집합(오름차순)과 전문가별 슬롯 목록을 만든다.
+    /// `grp` = [uids 128 | gcnt 128 | glist 128·16 | n_uniq 1] i32. 전문가 < 128, M·top_k <= 128.
     pub fn moe_group(&self, stream: &CudaStream<'_>, ids: u64, m: usize, top_k: usize, grp: u64) -> Result<(), String> {
-        if m * top_k > 64 || m == 0 || top_k == 0 {
-            return Err(format!("moe_group: M·top_k {} > 64", m * top_k));
+        if m * top_k > 128 || m == 0 || top_k == 0 {
+            return Err(format!("moe_group: M·top_k {} > 128", m * top_k));
         }
         check_i32_ptr("ids", ids)?;
         check_i32_ptr("grp", grp)?;
         let (uids, gcnt, glist, n_uniq) = moe_group_parts(grp);
         let (mi, ki) = (to_i32("M", m)?, to_i32("top_k", top_k)?);
-        let plan = Gemma4LaunchPlan { grid: [1, 1, 1], block: 64, smem: 0 };
+        let plan = Gemma4LaunchPlan { grid: [1, 1, 1], block: 128, smem: 0 };
         let mut p = kargs![ids, mi, ki, uids, gcnt, glist, n_uniq];
         unsafe { self.launch("gemma4_moe_group", plan, stream, &mut p) }
     }
@@ -2181,7 +2193,7 @@ impl Gemma4Kernels<'_> {
     ) -> Result<bool, String> {
         // smem x 버퍼 상한(커널 MAXK): gate_up 3072, down 1024.
         let maxk = if shared_x { 3072 } else { 1024 };
-        if !matches!(nw, 4 | 8 | 16) || !a8_k_supported(k) || k > maxk || n % 16 != 0 || m * top_k > 64 {
+        if !matches!(nw, 4 | 8 | 16) || !a8_k_supported(k) || k > maxk || n % 16 != 0 || m * top_k > 128 {
             return Ok(false);
         }
         check_device_ptr("xq", xq, 16)?;
@@ -2191,7 +2203,7 @@ impl Gemma4Kernels<'_> {
         let (tb_streams, tb_srow, tb_tier, tb_unit) = tb;
         let (ni, ki, topk) = (to_i32("N", n)?, to_i32("K", k)?, to_i32("top_k", top_k)?);
         let plan = Gemma4LaunchPlan {
-            grid: [to_u32("N/16", n / 16)?, to_u32("M·top_k", m * top_k)?, 2],
+            grid: [to_u32("N/16", n / 16)?, to_u32("M·top_k", m * top_k)?, to_u32("z", m.div_ceil(4))?],
             block: (nw * 32) as u32,
             smem: 0,
         };
@@ -2207,11 +2219,11 @@ impl Gemma4Kernels<'_> {
 pub const VERIFY_PLAIN_P_CTAS: u32 = 246;
 pub const VERIFY_PLAIN_P_MIN_N: usize = 16384;
 
-/// 그룹 버퍼 바이트(`moe_group` 출력: uids 64 + gcnt 64 + glist 512 + n_uniq 1 개 i32, 16 B 정렬 여유 포함).
-pub const MOE_GROUP_BYTES: usize = 4096;
+/// 그룹 버퍼 바이트(`moe_group` 출력: uids 128 + gcnt 128 + glist 2048 + n_uniq 1 개 i32, 16 B 정렬 여유 포함).
+pub const MOE_GROUP_BYTES: usize = 12288;
 
 fn moe_group_parts(grp: u64) -> (u64, u64, u64, u64) {
-    (grp, grp + 256, grp + 512, grp + 512 + 2048)
+    (grp, grp + 512, grp + 1024, grp + 1024 + 8192)
 }
 
 /// `gemma4_fq2_mma_c{code}` 커널이 있는 코드(31B FITQ2 실물 fq3·fq3p5·fq4·fq4p5).
@@ -2742,8 +2754,8 @@ mod tests {
         assert_eq!(fast_norm_ni(4096), None);
         assert_eq!(fast_norm_ni(5377), None);
         assert!(fq2_mma_supported(8) && fq2_mma_supported(11) && !fq2_mma_supported(12) && !fq2_mma_supported(15));
-        assert_eq!(moe_group_parts(1 << 20), (1 << 20, (1 << 20) + 256, (1 << 20) + 512, (1 << 20) + 2560));
-        assert!(MOE_GROUP_BYTES >= 4 * (64 + 64 + 512 + 1));
+        assert_eq!(moe_group_parts(1 << 20), (1 << 20, (1 << 20) + 512, (1 << 20) + 1024, (1 << 20) + 9216));
+        assert!(MOE_GROUP_BYTES >= 4 * (128 + 128 + 2048 + 1));
     }
 
     #[test]

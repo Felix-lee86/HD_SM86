@@ -837,7 +837,7 @@ pub struct Gemma4GpuExec<'d> {
     pk_async: bool,
     /// HD-P3-B2: M=1 packed/plain8 GEMV를 INT8 A8 `__dp4a`로 실행(`HD_DP4A_GEMV`, 기본 ON). `a8_buf` = [xq | xs].
     a8: bool,
-    /// HD-P3-B3: FITQ2 M=1..8 선형을 `gemma4_fq2_mma_c*`(심층 cp.async, 비트 동일)로 실행(`HD_G4Q`, 기본 ON).
+    /// HD-P3-B3: FITQ2 M=1..16 선형을 `gemma4_fq2_mma_c*`(심층 cp.async, 비트 동일)로 실행(`HD_G4Q`, 기본 ON).
     g4q: bool,
     a8_buf: DeviceBuf<'d>,
     a8_s_off: u64,
@@ -854,7 +854,7 @@ pub struct Gemma4GpuExec<'d> {
     /// HD-P3-D + HD-SURG-1: GPU argmax 출력/중간 버퍼 및 [밀집/희소][M-1] 검증/AR 그래프(탭 층 키).
     verify_ids: Option<DeviceBuf<'d>>,
     verify_graph: [[Option<(CudaGraphExec<'d>, Vec<usize>)>; VERIFY]; 2],
-    /// HD-SURG-1: 디코드(M=1..8) 호스트 임베딩 재사용 버퍼(매 토큰 힙 할당 제거) 및 1-Pass 융합 토글(`HD_DEC_FUSE`).
+    /// HD-SURG-1: 디코드(M=1..16) 호스트 임베딩 재사용 버퍼(매 토큰 힙 할당 제거) 및 1-Pass 융합 토글(`HD_DEC_FUSE`).
     embed_host: Vec<f32>,
     dec_fuse: bool,
     /// HD-DEC-LONG: 장문 디코드·검증 희소 전역 어텐션 설정·버퍼와 요약 완료 타일 수([`sparse_dec`]).
@@ -1431,7 +1431,7 @@ impl<'d> Gemma4GpuExec<'d> {
         Ok(())
     }
 
-    // M=1..8 모두 같은 입력 양자화와 K 분할을 사용한다. 청크 언팩 공간은 이 구간에 비어 있다.
+    // M=1..16 모두 같은 입력 양자화와 K 분할을 사용한다. 청크 언팩 공간은 이 구간에 비어 있다.
     // `pre_sign`: 앞 융합 커널이 이미 A8(q, sx, sum)을 채워둔 sign_in 주소(일치하는 첫 그룹은 quant_a8 생략).
     fn fitq2_linears(
         &self, kernels: &crate::fitq2_exec::Fitq2Kernels<'_>, counters: u64,
@@ -1449,7 +1449,15 @@ impl<'d> Gemma4GpuExec<'d> {
             let (d, y) = items[i];
             i += 1;
             if d.kind == Gemma4LinearKind::ExactBf16 {
-                self.qwen.gemv_bf16(st, x, d.data, y, m as usize, d.n, d.k)?;
+                if (9..=16).contains(&m) && d.n == 5376 && d.k == 8192 {
+                    let w = d.data;
+                    let plan = crate::gemma4_kernels::Gemma4LaunchPlan { grid: [168, 1, 1], block: 256, smem: 0 };
+                    unsafe {
+                        self.kernels.launch("gemma4_bf16_gemv_m16", plan, st, &mut crate::qwen4_gpu_exec::kargs![x, w, y, m])?;
+                    }
+                } else {
+                    self.qwen.gemv_bf16(st, x, d.data, y, m as usize, d.n, d.k)?;
+                }
                 continue;
             }
             let p = d.binding().ok_or("FITQ2 선형 바인딩 누락")?;
@@ -1945,6 +1953,10 @@ impl<'d> Gemma4GpuExec<'d> {
                 } else if sparse.on() {
                     self.sdec_global(gl, q_ptr, slot_base, layer.attention.k_norm.ptr, cos_ptr, sin_ptr,
                         attn_partial, attn_ptr, positions_ptr, m, slot, sparse == SdecMode::Mixed)?;
+                } else if self.tiled_decode() {
+                    sparse_dec::tiled_attention(&self.kernels, stream, q_ptr, slot_base, layer.attention.k_norm.ptr,
+                        cos_ptr, sin_ptr, attn_partial, attn_ptr, positions_ptr, m, hd, slot.capacity,
+                        slot.cell.cell_bytes, slot.cell.meta_offset, eps)?;
                 } else {
                     self.kernels.attn_global_rawwk_decode_i8(
                         stream,
@@ -2039,6 +2051,10 @@ impl<'d> Gemma4GpuExec<'d> {
                             }
                         }
                     }
+                } else if self.tiled_decode() {
+                    sparse_dec::tiled_attention(&self.kernels, stream, q_ptr, slot_base, layer.attention.k_norm.ptr,
+                        cos_ptr, sin_ptr, attn_partial, attn_ptr, positions_ptr, m, hd, slot.capacity,
+                        slot.cell.cell_bytes, slot.cell.meta_offset, eps)?;
                 } else {
                     self.kernels.attn_swa_decode_i8(
                         stream,
@@ -2344,9 +2360,9 @@ impl<'d> Gemma4GpuExec<'d> {
                         self.grouped_moe(d, m, moe_tmp_ptr, topk_idx_ptr, y_gu, xdn, y_dn)?;
                     } else {
                         if m > 1 && !(gu_a8 && dn_a8) { return Err("MoE 배치에는 A8이 필요합니다".into()); }
-                        // HD-P3-B3: 검증 M>1은 고유 전문가 그룹 GEMV(AR과 같은 NW → (토큰, 슬롯)별 비트 동일).
+                        // HD-P3-B3 / HD-M16: 검증 M>1은 고유 전문가 그룹 GEMV(AR과 같은 NW → (토큰, 슬롯)별 비트 동일).
                         let grp = self.moe_group_buf.as_ref().map(|b| b.as_raw())
-                            .filter(|_| m > 1 && m * top_k <= 64 && matches!(d.gu_nw, 4 | 8 | 16) && matches!(d.dn_nw, 4 | 8 | 16));
+                            .filter(|_| m > 1 && m * top_k <= 128 && matches!(d.gu_nw, 4 | 8 | 16) && matches!(d.dn_nw, 4 | 8 | 16));
                         if let Some(g) = grp {
                             self.kernels.moe_group(stream, topk_idx_ptr, m, top_k, g)?;
                         }
@@ -2594,8 +2610,8 @@ mod tests {
         assert_eq!(lay.lin_rot_out.bytes, 3072 * 16384 * 4);
         assert_eq!(lay.lin_rot_in.bytes, 3072 * 16384 * 4);
         assert_eq!(lay.ffn_act.bytes, (VERIFY * cfg.dense_inter * 4) as u64);
-        // 행당 lin_rot_out 106,496 + lin_rot_in 20,480 + ffn_act 86,016 B(검증 8행 몫·정렬 여유 제외).
-        assert!(full.total_bytes - lay.total_bytes >= 3072 * (106_496 + 20_480 + 86_016) - 8 * 86_016 - 1024);
+        // 행당 lin_rot_out 106,496 + lin_rot_in 20,480 + ffn_act 86,016 B(검증 VERIFY행 몫·정렬 여유 제외).
+        assert!(full.total_bytes - lay.total_bytes >= 3072 * (106_496 + 20_480 + 86_016) - (VERIFY as u64) * 86_016 - 1024);
         // 검증 행 몫(최대 폭 × 8행)은 남긴다.
         let wide = Gemma4AuxLayout::new_trimmed(&cfg, 3072, Some(AuxChunkTrim { lin_out_n: 1, ..trim })).unwrap();
         assert_eq!(wide.lin_rot_out.bytes, (VERIFY * full.max_lin_n * 4) as u64);
@@ -3948,8 +3964,8 @@ mod tests {
         // MoE 전문가 실행은 디바이스 topk_idx 간접 인덱싱 경로만 사용한다.
         assert!(body.contains("self.moe_gemv(") && body.contains("moe_dn_reduce"));
         assert!(!body.contains("experts_gate_up[") && !body.contains("experts_down["));
-        // 어텐션 디코드는 Split-KV 부분합(고정 주소 aux 버퍼) 경로만 사용한다.
-        assert_eq!(body.matches("attn_partial,").count(), 3);
+        // 어텐션 디코드는 Split-KV 부분합(고정 주소 aux 버퍼) 경로만 사용한다(SWA·Global 정독 + 타일 공유 2곳 + 희소).
+        assert_eq!(body.matches("attn_partial,").count(), 5);
         assert!(body.contains("attn_partial_o") && body.contains("attn_partial_ml"));
     }
 

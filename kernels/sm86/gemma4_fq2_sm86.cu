@@ -109,7 +109,7 @@ __device__ __forceinline__ uint4 tile_row_m16(const u32* w, int r) {
   }
 }
 
-// 호스트 Fitq2GroupArgsC와 같은 배치(투영 1~4개 묶음, M=1..8 공용).
+// 호스트 Fitq2GroupArgsC와 같은 배치(투영 1~4개 묶음, M=1..16 공용).
 struct Desc {
   const void* streams;
   const float* rows;
@@ -129,14 +129,14 @@ struct Args {
   Desc d[4];
 };
 
-template <int C>
+template <int C, int T>
 struct Cfg {
   static constexpr u32 W = fq2_words(C);
   static constexpr u32 KBS = 8 * W + 4;  // kb 한 줄 = CTA 8타일 연속 + 뱅크 패딩 4워드(공용과 같은 배치)
   static constexpr u32 WST = 8 * KBS;    // 단당 가중치 u32
-  static constexpr u32 AST = 8 * 36;     // 단당 활성 int(8토큰 × 144 B)
+  static constexpr u32 AST = T * 36;     // 단당 활성 int(T토큰 × 144 B)
   static constexpr u32 STAGE = WST + AST;
-  // CTA 3개/SM(smem 102 KB 구성)을 지키는 최대 단 수: fq3 4단, fq3p5·fq4·fq4p5 3단.
+  // 단당 활성 크기에 맞춰 3~4단을 유지한다.
   static constexpr u32 NST = 8192u / STAGE >= 4 ? 4u : 3u;
   static constexpr u32 SMEM = NST * STAGE > 1040 ? NST * STAGE : 1040;
 };
@@ -151,11 +151,12 @@ __device__ __forceinline__ void cp4_ca_zs(u32 dst, const void* src, u32 src_byte
   asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(dst), "l"(src), "r"(src_bytes));
 }
 
-// 단 = [가중치 WST u32 | 활성 8토큰 × 36 u32]. 활성 행은 128 B + 패딩 16 B이고, 패딩의 u32 32·33에
+// 단 = [가중치 WST u32 | 활성 T토큰 × 36 u32]. 활성 행은 128 B + 패딩 16 B이고, 패딩의 u32 32·33에
 // 그 토큰의 블록 스케일·합을 함께 싣는다(루프 안 전역 스케일 로드·주소 계산 제거).
-template <int C>
+template <int C, int T>
 __device__ __forceinline__ void body(const Args& A, u32* sm) {
-  using G = Cfg<C>;
+  using G = Cfg<C, T>;
+  constexpr int H = T / 8;
   constexpr u32 W = G::W, KBS = G::KBS, NST = G::NST, NQ = 2 * W, STB = G::STAGE * 4;
   constexpr float centre = fq2_centre_s8(C);
   const u32 gx = blockIdx.x;
@@ -174,25 +175,25 @@ __device__ __forceinline__ void body(const Args& A, u32* sm) {
   const uint4* wsrc = reinterpret_cast<const uint4*>(static_cast<const u32*>(D.streams) + size_t(local_bx * 8) * W +
                                                      size_t(8 * b0 + warp) * size_t(N >> 4) * W) + lane;
   const u32 wdst = sm_base + (warp * KBS) * 4 + lane * 16;
-  // 활성·스케일 발행: tid<64 → 토큰 tid/8의 16 B 조각, 64..71 → 스케일, 72..79 → 합(4 B). 비활성 토큰은 0.
-  const u32 xr = tid < 64 ? (tid >> 3) : ((tid - 64) & 7);
-  const bool xrole = tid < 80;
+  // 스레드 8T개가 활성, 뒤 T개씩이 스케일과 합을 옮긴다.
+  const u32 xr = tid < 8 * T ? (tid >> 3) : (tid & (T - 1));
+  const bool xrole = tid < 10 * T;
   const bool xvalid = xrole && xr < M;
   const char* xsrc;
   u32 xstep, xdst;
-  if (tid < 64) {
+  if (tid < 8 * T) {
     xsrc = reinterpret_cast<const char*>(A.a + size_t(xr) * K + size_t(b0) * 128 + (tid & 7) * 16);
     xstep = 128;
     xdst = sm_base + (G::WST + xr * 36 + (tid & 7) * 4) * 4;
   } else {
-    const bool is_sum = tid >= 72;
+    const bool is_sum = tid >= 9 * T;
     xsrc = is_sum ? reinterpret_cast<const char*>(A.sums + size_t(xr) * nb + b0)
                   : reinterpret_cast<const char*>(A.scales + size_t(xr) * nb + b0);
     xstep = 4;
     xdst = sm_base + (G::WST + xr * 36 + 32 + (is_sum ? 1 : 0)) * 4;
   }
   if (!xvalid) xsrc = reinterpret_cast<const char*>(A.a);
-  const u32 xbytes = xvalid ? (tid < 64 ? 16u : 4u) : 0u;
+  const u32 xbytes = xvalid ? (tid < 8 * T ? 16u : 4u) : 0u;
   auto issue = [&](u32 slot) {
     const u32 so = slot * STB;
 #pragma unroll
@@ -200,7 +201,7 @@ __device__ __forceinline__ void body(const Args& A, u32* sm) {
       if (i * 32 + lane < NQ) cp16_cg_s(wdst + so + i * 512, wsrc + i * 32);
     }
     wsrc += wstep / 4;
-    if (tid < 64) cp16_ca_zs(xdst + so, xsrc, xbytes);
+    if (tid < 8 * T) cp16_ca_zs(xdst + so, xsrc, xbytes);
     else if (xrole) cp4_ca_zs(xdst + so, xsrc, xbytes);
     if (xvalid) xsrc += xstep;
     cp_commit();
@@ -214,8 +215,7 @@ __device__ __forceinline__ void body(const Args& A, u32* sm) {
   // 전치 MMA: A = 가중치 16행(행 g, g+8), B = 활성 8토큰(토큰 g). 스레드 (g,t)의 결과는 행 g·g+8 × 토큰 2t·2t+1.
   // 정수 내적은 배치와 무관하게 정확하고, (토큰, 행)마다 같은 accumulate 사슬을 같은 순서로 밟는다 → 비트 동일.
   // 비활성 토큰은 스케일·합이 0이라 누산해도 값이 그대로이고(fmaf(0, x, v) = v) 출력하지 않는다.
-  const u32 tk0 = 2 * t, tk1 = 2 * t + 1;
-  float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+  float4 v[H] = {};
   u32 slot = 0, wslot = NST - 1;
 #pragma unroll 1
   for (u32 b = b0; b < b1; ++b) {
@@ -224,92 +224,99 @@ __device__ __forceinline__ void body(const Args& A, u32* sm) {
     if (b + NST - 1 < b1) issue(wslot);
     else cp_commit();
     const u32* st = sm + slot * G::STAGE;
-    const u32* xa = st + G::WST + g * 36;
-    const float2 ss0 = *reinterpret_cast<const float2*>(st + G::WST + tk0 * 36 + 32);
-    const float2 ss1 = *reinterpret_cast<const float2*>(st + G::WST + tk1 * 36 + 32);
+    const u32* x = st + G::WST;
     const u32* sp = st + warp * W;
-    int4 d = make_int4(0, 0, 0, 0);
+    int4 d[H] = {};
 #pragma unroll
     for (u32 h = 0; h < 2; ++h) {
       const u32 kbl = 4 * h + t;
-      const uint4 al = reinterpret_cast<const uint4*>(xa)[kbl];
       const u32* tw = sp + kbl * KBS;
       const uint4 w0 = tile_row_m16<C>(tw, int(g));
       const uint4 w1 = tile_row_m16<C>(tw, int(g + 8));
-      mma_act_w(d, w0.x, w1.x, w0.y, w1.y, al.x, al.y);
-      mma_act_w(d, w0.z, w1.z, w0.w, w1.w, al.z, al.w);
+      // W 복원은 한 번. 두 8토큰 조각의 정수 내적과 K 블록별 실수 누산은 독립이다.
+#pragma unroll
+      for (int i = 0; i < H; ++i) {
+        const uint4 al = reinterpret_cast<const uint4*>(x + (8 * i + g) * 36)[kbl];
+        mma_act_w(d[i], w0.x, w1.x, w0.y, w1.y, al.x, al.y);
+        mma_act_w(d[i], w0.z, w1.z, w0.w, w1.w, al.z, al.w);
+      }
     }
-    const int su0 = __float_as_int(ss0.y), su1 = __float_as_int(ss1.y);
-    v.x = accumulate(v.x, d.x, ss0.x, centre, su0);
-    v.z = accumulate(v.z, d.z, ss0.x, centre, su0);
-    v.y = accumulate(v.y, d.y, ss1.x, centre, su1);
-    v.w = accumulate(v.w, d.w, ss1.x, centre, su1);
+#pragma unroll
+    for (int i = 0; i < H; ++i) {
+      const u32 tok = 8 * i + 2 * t;
+      const float2 ss0 = *reinterpret_cast<const float2*>(x + tok * 36 + 32);
+      const float2 ss1 = *reinterpret_cast<const float2*>(x + (tok + 1) * 36 + 32);
+      const int su0 = __float_as_int(ss0.y), su1 = __float_as_int(ss1.y);
+      v[i].x = accumulate(v[i].x, d[i].x, ss0.x, centre, su0);
+      v[i].z = accumulate(v[i].z, d[i].z, ss0.x, centre, su0);
+      v[i].y = accumulate(v[i].y, d[i].y, ss1.x, centre, su1);
+      v[i].w = accumulate(v[i].w, d[i].w, ss1.x, centre, su1);
+    }
     slot = slot + 1 == NST ? 0 : slot + 1;
     wslot = wslot + 1 == NST ? 0 : wslot + 1;
   }
   cp_wait<0>();
 
-  const bool act0 = tk0 < M, act1 = tk1 < M;
   const u32 c = warp * 16 + g, col = lane * 4;
   float4 sr = *reinterpret_cast<const float4*>(D.rows + n0 + col);
   sr.x *= D.unit; sr.y *= D.unit; sr.z *= D.unit; sr.w *= D.unit;
-  float* ep = reinterpret_cast<float*>(sm);  // [8][128], 단 영역 재사용
+  // S=1이면 단 영역을 재사용하고, S>=2이면 마지막 CTA가 고정 순서로 부분합을 읽는다.
+  if (S == 1) __syncthreads();
+  float* ws = S == 1 ? reinterpret_cast<float*>(sm) : A.part + size_t(gx) * S * M * 128;
+#pragma unroll
+  for (int i = 0; i < H; ++i) {
+    const u32 tok = 8 * i + 2 * t;
+    float* dst = ws + (s * M + tok) * 128 + c;
+    if (tok < M) { dst[0] = v[i].x; dst[8] = v[i].z; }
+    if (tok + 1 < M) { dst[128] = v[i].y; dst[136] = v[i].w; }
+  }
   __syncthreads();
-  if (S == 1) {
-    if (act0) { ep[tk0 * 128 + c] = v.x; ep[tk0 * 128 + c + 8] = v.z; }
-    if (act1) { ep[tk1 * 128 + c] = v.y; ep[tk1 * 128 + c + 8] = v.w; }
-    __syncthreads();
-    if (warp < M) {
-      float4 acc = *reinterpret_cast<const float4*>(ep + warp * 128 + col);
-      acc.x *= sr.x; acc.y *= sr.y; acc.z *= sr.z; acc.w *= sr.w;
-      if (D.rot_out == 128) {
-        acc = signs4(fht128(acc), D.out_signs, n0 + col);
-        acc = make_float4(acc.x * kNorm128, acc.y * kNorm128, acc.z * kNorm128, acc.w * kNorm128);
-      }
-      *reinterpret_cast<float4*>(D.y + size_t(warp) * N + n0 + col) = acc;
+  if (S > 1) {
+    u32* flag = sm + 1024;
+    if (tid == 0) {
+      u32 old;
+      asm volatile("atom.acq_rel.gpu.global.inc.u32 %0, [%1], %2;" : "=r"(old) : "l"(A.counters + gx), "r"(S - 1) : "memory");
+      *flag = (old == S - 1) ? 1u : 0u;
     }
-    return;
+    __syncthreads();
+    if (!*flag) return;
   }
-  // S >= 2: 타일별 [S, M, 128] 부분합 → 마지막 도착 CTA가 sp=0..S-1 고정 순서로 합산(공용과 같은 배치·순서).
-  float* ws = A.part + size_t(gx) * S * M * 128;
-  if (act0) { float* dst = ws + (s * M + tk0) * 128 + c; dst[0] = v.x; dst[8] = v.z; }
-  if (act1) { float* dst = ws + (s * M + tk1) * 128 + c; dst[0] = v.y; dst[8] = v.w; }
-  __syncthreads();
-  u32* flag = sm + 1024;
-  if (tid == 0) {
-    u32 old;
-    asm volatile("atom.acq_rel.gpu.global.inc.u32 %0, [%1], %2;" : "=r"(old) : "l"(A.counters + gx), "r"(S - 1) : "memory");
-    *flag = (old == S - 1) ? 1u : 0u;
-  }
-  __syncthreads();
-  if (!*flag) return;
-  if (warp < M) {
-    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
-    for (u32 q = 0; q < S; ++q) {
-      const float4 pv = __ldcg(reinterpret_cast<const float4*>(ws + (q * M + warp) * 128 + col));
-      acc.x += pv.x; acc.y += pv.y; acc.z += pv.z; acc.w += pv.w;
+#pragma unroll
+  for (int i = 0; i < H; ++i) {
+    const u32 row = warp + 8 * i;
+    if (row >= M) continue;
+    float4 acc;
+    if (S == 1) {
+      acc = *reinterpret_cast<const float4*>(ws + row * 128 + col);
+    } else {
+      acc = make_float4(0.f, 0.f, 0.f, 0.f);
+      for (u32 q = 0; q < S; ++q) {
+        const float4 pv = __ldcg(reinterpret_cast<const float4*>(ws + (q * M + row) * 128 + col));
+        acc.x += pv.x; acc.y += pv.y; acc.z += pv.z; acc.w += pv.w;
+      }
     }
     acc.x *= sr.x; acc.y *= sr.y; acc.z *= sr.z; acc.w *= sr.w;
     if (D.rot_out == 128) {
       acc = signs4(fht128(acc), D.out_signs, n0 + col);
       acc = make_float4(acc.x * kNorm128, acc.y * kNorm128, acc.z * kNorm128, acc.w * kNorm128);
     }
-    *reinterpret_cast<float4*>(D.y + size_t(warp) * N + n0 + col) = acc;
+    *reinterpret_cast<float4*>(D.y + size_t(row) * N + n0 + col) = acc;
   }
 }
 }  // namespace g4q
 
-// grid(Σ N/128, S), block 256, M=1..8, K%128==0, 묶음 안 코드 동일. 코드별 커널(런타임 코드 분기 0).
-#define G4Q_MMA(C)                                                                            \
-  extern "C" __global__ void __launch_bounds__(256, 3) gemma4_fq2_mma_c##C(const g4q::Args args) { \
-    __shared__ alignas(16) uint32_t sm[g4q::Cfg<C>::SMEM];                                    \
-    g4q::body<C>(args, sm);                                                                   \
+// grid(Σ N/128, S), block 256, M=1..16, K%128==0, 묶음 안 코드 동일. 코드별 커널(런타임 코드 분기 0).
+#define G4Q_MMA(C, T, B, NAME)                                                                    \
+  extern "C" __global__ void __launch_bounds__(256, B) NAME(const g4q::Args args) {                 \
+    __shared__ alignas(16) uint32_t sm[g4q::Cfg<C, T>::SMEM];                                     \
+    g4q::body<C, T>(args, sm);                                                                    \
   }
 
-G4Q_MMA(8)
+#define G4Q_CODE(C)                                  \
+  G4Q_MMA(C, 8, 3, gemma4_fq2_mma_c##C)              \
+  G4Q_MMA(C, 16, 2, gemma4_fq2_mma_m16_c##C)
 
-G4Q_MMA(9)
-
-G4Q_MMA(10)
-
-G4Q_MMA(11)
+G4Q_CODE(8)
+G4Q_CODE(9)
+G4Q_CODE(10)
+G4Q_CODE(11)

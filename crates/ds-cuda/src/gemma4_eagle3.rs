@@ -659,7 +659,7 @@ impl<'d> Gemma4Draft<'d> {
     }
     pub fn steps(&self) -> usize {
         match self {
-            Self::DFlash(_) => G4DF_DRAFTS,
+            Self::DFlash(d) => d.draft_steps(),
             Self::Eagle(d) => d.cfg.steps,
         }
     }

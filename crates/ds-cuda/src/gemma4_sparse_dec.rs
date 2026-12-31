@@ -1,4 +1,4 @@
-//! HD-DEC-LONG: 장문 디코드(AR M=1)·검증(M=2..8) Global(D=512) 희소 어텐션.
+//! HD-DEC-LONG: 장문 디코드(AR M=1)·검증(M=2..16) Global(D=512) 희소 어텐션.
 //!
 //! Global 디코드 어텐션은 키마다 역양자화·RMS·k_norm·p-RoPE·내적을 질의 헤드별로 다시 하는 연산 바운드라
 //! 위치에 선형으로 느려진다. 위치 p >= `from` 행은 싱크 + KV 헤드별 상위 min(후보, `k_t`)타일 + 국소창만 읽고(후보가
@@ -11,8 +11,8 @@
 //!   (정확 상한 alpha=1·단일 집계는 NIAH 실측 실패). 요약은 전역 층·KV 헤드별
 //!   영속 버퍼에 두고, 확정 키(국소창 앞)만 쓰므로 호스트가 요약 완료 타일 수를 추적해 그래프 밖에서 모자란 타일만
 //!   채운다(프리필 뒤 첫 희소 스텝에 1회 일괄, 이후 32토큰마다 1타일). KV를 다시 쓰면 그 위치 타일부터 무효로 돌린다.
-//! - 한 스텝의 모든 행이 희소 조건 밖이면 기존 정독 그래프·커널 그대로다(단문 0 변화). 희소/정독 경계를 걸친 검증
-//!   묶음(드묾)의 정독 행은 기존 정독 커널과 같은 코드(`gemma4_attn_global_dmix_i8`)라 비트 동일하다.
+//! - 31B FITQ2는 정독 행에도 HMMA 타일을 쓴다. 경계 묶음에서는 정독 부분합을 먼저 만든 뒤
+//!   희소 행만 선택표 기반 부분합으로 덮어쓴다. 나머지 모델은 기존 정독 산술을 유지한다.
 //! - `HD_EXACT_DECODE=1`(또는 `HD_SPARSE_DECODE=0`)이면 버퍼·커널 없이 기존 전량 정독이다.
 use super::*;
 use crate::gemma4_kernels::{Gemma4LaunchPlan, GEMMA4_ATTN_SPLITS};
@@ -30,22 +30,26 @@ fn plan(x: usize, y: usize, block: u32) -> Gemma4LaunchPlan {
     Gemma4LaunchPlan { grid: [x as u32, y as u32, 1], block, smem: 0 }
 }
 
-/// 점수 IMMA 커널 변형: 쌍(행 × 그룹 질의) 수를 덮는 16행 m블록 수(1·2·4·8)와 실행 계획.
+/// 점수 IMMA 커널 변형: 쌍(행 × 그룹 질의) 수를 덮는 16행 m블록 수(1·2·4·8, >128쌍은 grid.z=2)와 실행 계획.
 pub(super) fn dscore_launch(pairs: usize, cand: usize, nk: usize) -> Result<(&'static str, Gemma4LaunchPlan), String> {
-    let name = match pairs.div_ceil(16) {
+    if pairs == 0 || pairs > 256 {
+        return Err(format!("희소 점수: 쌍 {pairs}개는 지원 범위(1..=256) 밖"));
+    }
+    let gz = pairs.div_ceil(128);
+    let mblk = if gz > 1 { 8 } else { pairs.div_ceil(16) };
+    let name = match mblk {
         1 => "gemma4_dscore_512_m1",
         2 => "gemma4_dscore_512_m2",
         3 | 4 => "gemma4_dscore_512_m4",
-        5..=8 => "gemma4_dscore_512_m8",
-        _ => return Err(format!("희소 점수: 쌍 {pairs}개는 m블록 8개(128쌍) 초과")),
+        _ => "gemma4_dscore_512_m8",
     };
-    Ok((name, plan(cand.div_ceil(SCORE_TILES), nk, 128)))
+    Ok((name, Gemma4LaunchPlan { grid: [cand.div_ceil(SCORE_TILES) as u32, nk as u32, gz as u32], block: 128, smem: 0 }))
 }
 
 /// 희소 디코드 설정(실행기 생성 시 환경 변수를 1회 읽는다).
 /// - `HD_EXACT_DECODE=1` 또는 `HD_SPARSE_DECODE=0`: 끔(47f4c0e 전량 정독).
 /// - `HD_SPARSE_DECODE_FROM`(기본 8192, 후보 타일 >= 1이 되도록 보정): 이 위치부터 희소 경로(그 앞은 기존 정독).
-/// - `HD_SPARSE_DECODE_SINK`(128키) / `_TOPK`(8192키, 32키 타일) / `_LOCAL`(1024키, 검증 8행 이상) / `_ALPHA`(0.25)
+/// - `HD_SPARSE_DECODE_SINK`(128키) / `_TOPK`(8192키, 32키 타일) / `_LOCAL`(1024키, 검증 16행 이상) / `_ALPHA`(0.25)
 ///   / `_AGG`(KV 헤드 집계: `mix` = z-점수 상위 절반 ∪ 나머지 중 최댓값 정규화 상위(기본), `z` = 헤드별 z-점수 최댓값,
 ///   `max` = 헤드별 최댓값 정규화 최댓값, `mass` = 질량 합).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -225,6 +229,30 @@ pub(super) struct SdecPtrs {
     pub tab: u64,
 }
 
+/// 31B 정독. 각 질의의 절대 위치만으로 마스킹하며 빈 분할까지 기록한다.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn tiled_attention(
+    k: &Gemma4Kernels<'_>, st: &CudaStream<'_>, q: u64, kv: u64, kn: u64, cs: u64, sn: u64,
+    (po, pml): (u64, u64), out: u64, pos: u64, m: usize, hd: usize, capacity: usize,
+    cell: u64, meta: u64, eps: f32,
+) -> Result<(), String> {
+    let (mi, nqi, dim, cap) = (m as i32, 32i32, hd as i32, capacity as i32);
+    let splits = if hd == 256 { 8i32 } else { GEMMA4_ATTN_SPLITS as i32 };
+    let (cb, mo) = (cell as i64, meta as i64);
+    let (from, zero, tiled) = (i32::MAX, 0i32, 1i32);
+    unsafe {
+        if hd == 256 {
+            k.launch("gemma4_swa_tile16", plan(m.div_ceil(8) * 16, splits as usize, 128), st,
+                &mut kargs![q, kv, po, pml, pos, mi, cap, splits])?;
+        } else {
+            k.launch("gemma4_global_tile32", plan(m.div_ceil(4) * 4, splits as usize, 256), st,
+                &mut kargs![q, kv, kn, cs, sn, po, pml, pos, mi, splits, cb, mo, eps])?;
+        }
+        k.launch("gemma4_attn_dsparse_reduce_f32", plan(m * 32, 1, 128), st,
+            &mut kargs![po, pml, out, pos, mi, nqi, dim, splits, from, zero, zero, zero, tiled])
+    }
+}
+
 /// 한 층의 희소 디코드 어텐션: 질의 A8 → 후보 점수(IMMA) → KV 헤드별 질량 상위 k_t → (경계 혼합이면 정독 행 부분합)
 /// → 희소 행 부분합(KV 헤드 공유 재구성) → 축약. 그래프 본문 계약(고정 주소·디바이스 위치만, 호스트 분기 없음)을 지킨다.
 #[allow(clippy::too_many_arguments)]
@@ -241,6 +269,8 @@ pub(super) fn sdec_launch(
     meta: u64,
     eps: f32,
     mixed: bool,
+    tiled: bool,
+    workspace: (u64, usize),
 ) -> Result<(), String> {
     let g = nq / nk;
     let SdecPtrs { q, kv, kn, cs, sn, po, pml, out, pos, qq, qs, sum, ssc, score, tab } = *p;
@@ -259,19 +289,48 @@ pub(super) fn sdec_launch(
             &mut kargs![q, qq, qs, pos, mi, nqi, from, sink, kt, lw])?;
         k.launch(score_k, score_plan, st, &mut kargs![qq, qs, sum, ssc, score, pos, mi, nqi, nki, ldti, from, sink, kt, lw])?;
         k.launch(topk, plan(nk, m, 1024), st, &mut kargs![score, tab, pos, nqi, nki, ldti, from, sink, kt, lw, agg])?;
-        if mixed {
+        // top-k 다음에는 score가 비어 있다. 합집합 목록은 여기에, 점수와 RMS 역수는
+        // 프리필 팩 자리에 둔다. 추가 할당 없이 최대 8192타일/256선택까지 처리한다.
+        let (scores, bytes) = workspace;
+        let invs = scores + (ldt * 4 * 32 * 128 * 4) as u64;
+        // 4개 KV 헤드 × 32개 분할마다 타일 수 1개와 마스크 포함 타일 256개.
+        let list_fits = VERIFY * nq * ldt >= 4 * 32 * 257;
+        let union = tiled && list_fits && ldt <= MAX_CAND && sd.k_t <= 256
+            && bytes >= ldt * 4 * 32 * (128 + 1) * 4 && cell == 2080 && meta == 2048;
+        let tiled = if union { 2i32 } else { i32::from(tiled) };
+        if mixed && tiled != 0 {
+            k.launch("gemma4_global_tile32", plan(m.div_ceil(4) * nk, GEMMA4_ATTN_SPLITS, 256), st,
+                &mut kargs![q, kv, kn, cs, sn, po, pml, pos, mi, splits, cb, mo, eps])?;
+        } else if mixed {
             k.launch("gemma4_attn_global_dmix_i8", plan(m * nq, GEMMA4_ATTN_SPLITS, 128), st,
                 &mut kargs![q, kv, kn, cs, sn, po, pml, pos, mi, nqi, nki, splits, cb, mo, eps, from, sink, kt, lw])?;
         }
-        k.launch(gsparse, plan(m * nk, GEMMA4_ATTN_SPLITS, 256), st,
-            &mut kargs![q, kv, kn, cs, sn, po, pml, pos, tab, nqi, nki, splits, cb, mo, eps, from, sink, kt, lw])?;
+        if union {
+            let list = score;
+            let tiles = Gemma4LaunchPlan { grid: [4, 32, 4], block: 256, smem: 0 };
+            k.launch("gemma4_u16_list", plan(4, 32, 256), st,
+                &mut kargs![pos, tab, list, mi, from, sink, kt, lw])?;
+            k.launch("gemma4_u16_qk", tiles, st,
+                &mut kargs![q, kv, kn, cs, sn, pos, list, scores, invs, mi, eps])?;
+            k.launch("gemma4_u16_pv", tiles, st,
+                &mut kargs![kv, pos, list, scores, invs, po, pml, mi, from])?;
+        } else {
+            k.launch(gsparse, plan(m * nk, GEMMA4_ATTN_SPLITS, 256), st,
+                &mut kargs![q, kv, kn, cs, sn, po, pml, pos, tab, nqi, nki, splits, cb, mo, eps, from, sink, kt, lw])?;
+        }
         k.launch("gemma4_attn_dsparse_reduce_f32", plan(m * nq, 1, 128), st,
-            &mut kargs![po, pml, out, pos, mi, nqi, hd, splits, from, sink, kt, lw])?;
+            &mut kargs![po, pml, out, pos, mi, nqi, hd, splits, from, sink, kt, lw, tiled])?;
     }
     Ok(())
 }
 
 impl<'d> Gemma4GpuExec<'d> {
+    pub(super) fn tiled_decode(&self) -> bool {
+        self.sdec.on && self.fitq2.is_some() && self.cfg.hidden_size == 5376
+            && self.cfg.n_heads == 32 && self.cfg.n_kv_global == 4 && self.cfg.n_kv_swa == 16
+            && self.cfg.sliding_window == 1024
+    }
+
     /// KV를 위치 `w`부터 다시 쓴다: 그 타일부터 요약 무효.
     pub(super) fn sdec_invalidate(&mut self, w: usize) {
         self.sum_hi = self.sum_hi.min(w / TILE);
@@ -349,7 +408,7 @@ impl<'d> Gemma4GpuExec<'d> {
             qq: base + lay.qq, qs: base + lay.qs, sum: base + s, ssc: base + c, score: base + lay.score, tab: base + lay.tab,
         };
         sdec_launch(&self.kernels, &self.stream, &ptrs, &self.sdec, m, self.cfg.n_heads, nk, lay.ldt, slot.cell.cell_bytes,
-            slot.cell.meta_offset, self.eps, mixed)
+            slot.cell.meta_offset, self.eps, mixed, self.tiled_decode(), self.attention_pack())
     }
 }
 
@@ -453,8 +512,8 @@ mod tests {
         // 요약 10층 × 4헤드 × 8192타일 × 1 KiB = 320 MiB.
         assert_eq!(lay.ssc, 320 << 20);
         assert_eq!(lay.ldt, 8192);
-        // + 스케일 1.25 MiB + 점수 8행×32헤드×8192타일 f32 8 MiB + 질의·선택표.
-        assert!(lay.total < (330 << 20), "{}", lay.total);
+        // + 스케일 1.25 MiB + 점수 16행×32헤드×8192타일 f32 16 MiB + 질의·선택표.
+        assert!(lay.total < (340 << 20), "{}", lay.total);
         assert!(SdecLayout::new(&cfg, &cfg_with(&[("HD_EXACT_DECODE", "1")])).is_none());
         // 그룹 크기 미지원이면 끔.
         cfg.n_kv_global = 8;
@@ -471,12 +530,75 @@ mod tests {
         assert_eq!(dscore_launch(64, 8188, 4).unwrap().0, "gemma4_dscore_512_m4");
         assert_eq!(dscore_launch(128, 8188, 1).unwrap().0, "gemma4_dscore_512_m8");
         assert_eq!(dscore_launch(16, 8188, 1).unwrap().1.grid, [128, 1, 1]);
-        assert!(dscore_launch(129, 10, 1).is_err());
+        assert_eq!(dscore_launch(256, 10, 1).unwrap().0, "gemma4_dscore_512_m8");
+        assert_eq!(dscore_launch(256, 10, 1).unwrap().1.grid[2], 2);
+        assert!(dscore_launch(257, 10, 1).is_err());
+    }
+
+    #[test]
+    #[ignore = "SM86 GPU 필요"]
+    fn gpu_tiled_decode_matches_ar_bitwise() {
+        use crate::driver::CU_STREAM_NON_BLOCKING;
+        use crate::gemma4_kernels::attn_partial_elems;
+        let drv = CudaDriver::load().unwrap();
+        drv.init().unwrap();
+        let ctx = drv.primary_ctx_retain(0).unwrap();
+        drv.ctx_set_current(ctx).unwrap();
+        let kernels = Gemma4Kernels::load(&drv).unwrap();
+        let st = drv.stream_create(CU_STREAM_NON_BLOCKING).unwrap();
+        let upload = |data: &[u8]| {
+            let b = drv.mem_alloc(data.len()).unwrap();
+            st.memcpy_h2d_async(&b, data).unwrap();
+            st.synchronize().unwrap();
+            b
+        };
+        let mut state = 101u32;
+        let mut rnd = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as u8
+        };
+        let kn = upload(&0x3f80u16.to_le_bytes().repeat(512));
+        let cos = upload(&1f32.to_le_bytes().repeat(4112 * 64));
+        let sin = upload(&0f32.to_le_bytes().repeat(4112 * 64));
+        for (hd, cap, cell, meta) in [(256usize, 1087, 8320, 8192), (512, 4112, 2080, 2048)] {
+            let mut kv = vec![0u8; cap * cell];
+            for c in kv.chunks_exact_mut(cell) {
+                c[..meta].fill_with(&mut rnd);
+                for b in c[meta..].chunks_exact_mut(2) {
+                    b.copy_from_slice(&0x2000u16.to_le_bytes());
+                }
+            }
+            let kv = upload(&kv);
+            let row = 32 * hd * 4;
+            let q = upload(&(0..VERIFY * row / 4)
+                .flat_map(|_| ((rnd() as i8) as f32 / 512.).to_le_bytes()).collect::<Vec<_>>());
+            let (o, ml) = attn_partial_elems(VERIFY, 32, hd).unwrap();
+            let po = drv.mem_alloc(o * 4).unwrap();
+            let pml = drv.mem_alloc(ml * 4).unwrap();
+            let out = drv.mem_alloc(VERIFY * row).unwrap();
+            for start in [0i32, 27, 1018, 1084, 4091] {
+                let pos = upload(&(start..start + VERIFY as i32).flat_map(i32::to_le_bytes).collect::<Vec<_>>());
+                let run = |i: usize, m: usize| {
+                    tiled_attention(&kernels, &st, q.as_raw() + (i * row) as u64, kv.as_raw(), kn.as_raw(),
+                        cos.as_raw(), sin.as_raw(), (po.as_raw(), pml.as_raw()), out.as_raw(), pos.as_raw() + (4 * i) as u64,
+                        m, hd, cap, cell as u64, meta as u64, 1e-6).unwrap();
+                    let mut bytes = vec![0u8; m * row];
+                    st.memcpy_d2h_async(&mut bytes, &out).unwrap();
+                    st.synchronize().unwrap();
+                    bytes
+                };
+                let ar: Vec<u8> = (0..VERIFY).flat_map(|i| run(i, 1)).collect();
+                assert!(ar.iter().any(|x| *x != 0));
+                for m in 2..=VERIFY {
+                    assert!(run(0, m) == ar[..m * row], "D={hd} 위치={start} M={m}");
+                }
+            }
+        }
     }
 
     /// 커널 단위 계약(SM86): ① 정독 행(희소 조건 밖·경계 혼합 묶음)은 기존 정독 커널과 비트 동일 ② 질의 A8이 CPU 재현과
     /// 같고 선택표가 CPU 질량 상위 k_t(f64 재현, 경계 동점 허용)와 일치 ③ 희소 출력이 같은 키 집합의 f64 참조와 일치
-    /// ④ 검증 M=8 각 행이 같은 위치 M=1과 비트 동일. 그룹 8(31B·26B)과 16(12B) 모두.
+    /// ④ 검증 M=16 각 행이 같은 위치 M=1과 비트 동일. 그룹 8(31B·26B)과 16(12B) 모두.
     #[test]
     #[ignore = "SM86 GPU 필요"]
     fn gpu_sparse_decode_matches_reference_and_ar() {
@@ -489,7 +611,7 @@ mod tests {
         driver.ctx_set_current(ctx).expect("ctx bind");
         let k = Gemma4Kernels::load(&driver).expect("cubin");
         let stream = driver.stream_create(CU_STREAM_NON_BLOCKING).expect("stream");
-        for (n_q, n_kv, agg) in [(16usize, 2usize, 3i32), (16, 1, 3), (16, 2, 2), (16, 2, 1), (16, 2, 0)] {
+        for (n_q, n_kv, agg) in [(16usize, 2usize, 3i32), (16, 1, 3), (16, 2, 2), (16, 2, 1), (16, 2, 0), (32, 4, 3)] {
             let mut st = 0x9e37_79b9_7f4a_7c15u64 ^ n_kv as u64;
             let mut rnd = move || {
                 st ^= st << 13;
@@ -522,7 +644,7 @@ mod tests {
             let mut zf = vec![0f32; cap * vec];
             for row in 0..cap {
                 let c = &mut kv[row * cell..(row + 1) * cell];
-                let mut sc = [0f32; 8];
+                let mut sc = [0f32; 16];
                 for (b, s) in sc.iter_mut().enumerate().take(vec / 128) {
                     let m = (rnd() * 1024.0) as u32 & 1023;
                     let bits = ((-6 + 15) as u16) << 10 | m as u16;
@@ -545,6 +667,8 @@ mod tests {
             let (kv_d, q_d, kn_d) = (up(&kv), up(&f32b(&q)), up(&knb));
             let (cos_d, sin_d) = (up(&f32b(&cosv)), up(&f32b(&sinv)));
             let ldt = cap / TILE;
+            let tiled = n_q == 32;
+            let work = zeros(if tiled { ldt * 4 * 32 * 129 * 4 } else { 256 });
             let (sum_d, ssc_d) = (zeros(n_kv * ldt * 1024), zeros(n_kv * ldt * 4));
             let (qq_d, qs_d) = (zeros(rows * n_q * 1024), zeros(rows * n_q * 4));
             let (score_d, tab_d) = (zeros(rows * n_q * ldt * 4), zeros(rows * n_kv * sd.k_t * 4));
@@ -575,20 +699,26 @@ mod tests {
                     sum: sum_d.as_raw(), ssc: ssc_d.as_raw(), score: score_d.as_raw(), tab: tab_d.as_raw(),
                 };
                 let mixed = sd.mode(p0, p0 + m - 1) == SdecMode::Mixed;
-                sdec_launch(&k, &stream, &ptrs, &sd, m, n_q, n_kv, ldt, cell as u64, vec as u64, eps, mixed).unwrap();
+                sdec_launch(&k, &stream, &ptrs, &sd, m, n_q, n_kv, ldt, cell as u64, vec as u64, eps, mixed,
+                    tiled, (work.as_raw(), work.len())).unwrap();
                 (f32s(read(&out, m * n_q * hd * 4)), i32s(read(&tab_d, m * n_kv * sd.k_t * 4)),
                     read(&qq_d, m * n_q * 1024).into_iter().map(|b| b as i8).collect::<Vec<i8>>(), f32s(read(&qs_d, m * n_q * 4)))
             };
             let dense = |p0: usize, m: usize| {
                 let pos: Vec<u8> = (0..m).flat_map(|i| ((p0 + i) as i32).to_le_bytes()).collect();
                 let pos_d = up(&pos);
-                k.attn_global_rawwk_decode_i8(&stream, q_d.as_raw(), kvp, knp, csp, snp, (po.as_raw(), pml.as_raw()), out.as_raw(),
-                    pos_d.as_raw(), m, n_q, n_kv, cell as u64, vec as u64, eps).unwrap();
+                if tiled {
+                    tiled_attention(&k, &stream, q_d.as_raw(), kvp, knp, csp, snp, (po.as_raw(), pml.as_raw()), out.as_raw(),
+                        pos_d.as_raw(), m, hd, cap, cell as u64, vec as u64, eps).unwrap();
+                } else {
+                    k.attn_global_rawwk_decode_i8(&stream, q_d.as_raw(), kvp, knp, csp, snp, (po.as_raw(), pml.as_raw()), out.as_raw(),
+                        pos_d.as_raw(), m, n_q, n_kv, cell as u64, vec as u64, eps).unwrap();
+                }
                 f32s(read(&out, m * n_q * hd * 4))
             };
             let bits = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
 
-            // ① 경계 혼합 묶음(앞 4행 정독, 뒤 4행 희소)의 정독 행 = 정독 커널 비트 동일.
+            // ① 경계 혼합 묶음(앞 4행 정독, 뒤 12행 희소)의 정독 행 = 정독 커널 비트 동일.
             let edge = sd.from;
             assert!(!sd.sparse(edge - 1) && sd.sparse(edge) && sd.nsel(edge) < sd.k_t);
             let (mix, _, _, _) = run(edge - 4, VERIFY, 0);

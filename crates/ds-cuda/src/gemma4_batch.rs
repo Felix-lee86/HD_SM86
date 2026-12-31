@@ -544,7 +544,7 @@ impl<'d> Gemma4GpuExec<'d> {
 
     /// FITQ1·2 모두 QKV 투영이 끝났고 FFN·MoE는 O 투영 뒤에 시작한다.
     /// 같은 스트림에서 언팩 공간과 gate/up 중 큰 쪽을 잠시 빌린다.
-    fn attention_pack(&self) -> (u64, usize) {
+    pub(super) fn attention_pack(&self) -> (u64, usize) {
         let gu = self.scratch.gate_up;
         if gu.bytes as usize > self.batch.work.len() {
             (self.scratch_ptr(gu), gu.bytes as usize)
@@ -1125,7 +1125,7 @@ impl<'d> Gemma4GpuExec<'d> {
     ) -> Result<Vec<f32>, String> {
         let m = tokens.len();
         if !(1..=VERIFY).contains(&m) || start_pos != self.kv_pos {
-            return Err("검증은 현재 KV 위치에서 1~8행만 허용".into());
+            return Err(format!("검증은 현재 KV 위치에서 1~{VERIFY}행만 허용"));
         }
         if let Some(ids) = capture_taps {
             if ids.iter().any(|&i| i >= self.layers.len()) {
@@ -1176,7 +1176,7 @@ impl<'d> Gemma4GpuExec<'d> {
     ) -> Result<Vec<u32>, String> {
         let m = tokens.len();
         if !(1..=VERIFY).contains(&m) || start_pos != self.kv_pos {
-            return Err("검증은 현재 KV 위치에서 1~8행만 허용".into());
+            return Err(format!("검증은 현재 KV 위치에서 1~{VERIFY}행만 허용"));
         }
         let end = start_pos.checked_add(m).ok_or("위치 오버플로")?;
         if end > self.cfg.max_ctx || end > i32::MAX as usize {
@@ -1189,8 +1189,9 @@ impl<'d> Gemma4GpuExec<'d> {
             self.reserve_taps(VERIFY, ids.len())?;
         }
         if self.verify_ids.is_none() {
-            // [0..32]: out_ids[8], [256..2304]: part_v[8*64], [2304..4352]: part_i[8*64]
-            self.verify_ids = Some(self.drv.mem_alloc(4608).map_err(|e| e.to_string())?);
+            // [0..64]: out_ids[VERIFY], [256..256+VERIFY*256]: part_v, [256+VERIFY*256..]: part_i
+            let bytes = (256 + 2 * VERIFY * 64 * 4).next_multiple_of(256);
+            self.verify_ids = Some(self.drv.mem_alloc(bytes).map_err(|e| e.to_string())?);
         }
         let h = self.cfg.hidden_size;
         let mut pos_buf = [0u8; 4 * VERIFY];
@@ -1243,7 +1244,7 @@ impl<'d> Gemma4GpuExec<'d> {
             self.enqueue_rows(m, m, tap_arg, sparse)?;
             self.enqueue_argmax(m)?;
         }
-        let mut raw = [0u8; 32];
+        let mut raw = [0u8; 4 * VERIFY];
         let ids_dev = self.verify_ids.as_ref().ok_or("검증 ID 버퍼 없음")?.as_raw();
         self.drv
             .memcpy_d2h_async_at(&mut raw[..4 * m], ids_dev, &self.stream)
@@ -1259,7 +1260,7 @@ impl<'d> Gemma4GpuExec<'d> {
     fn enqueue_argmax(&self, m: usize) -> Result<(), String> {
         let logits = if m > 1 { self.batch.work.as_raw() } else { self.scratch_ptr(self.scratch.logits) };
         let base = self.verify_ids.as_ref().ok_or("검증 ID 버퍼 없음")?.as_raw();
-        let (part_v, part_i) = (base + 256, base + 2304);
+        let (part_v, part_i) = (base + 256, base + 256 + (VERIFY * 64 * 4) as u64);
         let vocab = self.cfg.vocab_size as u32;
         self.kernels.argmax_2pass(&self.stream, logits, vocab, vocab, base, part_v, part_i, m)
     }

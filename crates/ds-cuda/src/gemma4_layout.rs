@@ -35,7 +35,7 @@ pub const KV_ALIGN_BYTES: u64 = DEVICE_ALIGN;
 /// 스크래치 정렬 단위(`arena::DEVICE_ALIGN`).
 pub const SCRATCH_ALIGN_BYTES: u64 = DEVICE_ALIGN;
 /// Gemma 4 디코드 배치 최대 행 수(M=1..8).
-pub const DECODE_MAX_ROWS: usize = 8;
+pub const DECODE_MAX_ROWS: usize = 16;
 
 /// `Gemma4Config`에서 `ds-cuda` 레이아웃 계산에 필요한 형상만 추출한 순수 설정.
 #[derive(Debug, Clone, PartialEq, Eq)]

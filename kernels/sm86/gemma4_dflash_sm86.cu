@@ -147,7 +147,7 @@ __device__ __forceinline__ uint32_t g4df_h2(float lo, float hi) {
 // 가시: 행 t(위치 s+t)는 [max(cs, s+t-W+1), s+8)(비인과) 또는 [.., s+t+1)(인과). W ≤ 0이면 창 없음.
 // meta = {s, ctx_pos0, anchor, k_acc, cs(문맥 시작), 0, 0, 0}.
 // 출력: 분할별 미정규화 O[16][HD] + (m, l)[16]. 빈 분할은 m = -inf, l = 0.
-template <int HD>
+template <int HD, int BLK>
 __device__ __forceinline__ void g4df_attn_body(const float* __restrict__ qo, const __half* __restrict__ ring_k,
                                                const __half* __restrict__ ring_vt, const int* __restrict__ meta,
                                                float* __restrict__ part_o, float* __restrict__ part_ml,
@@ -155,30 +155,33 @@ __device__ __forceinline__ void g4df_attn_body(const float* __restrict__ qo, con
   constexpr int DW = HD / 4, KS = DW / 16, NT = DW / 8;
   __shared__ float sS[2][4][16][17];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
-  const int G = nq / nkv, MT = G >> 1;
+  const int G = nq / nkv, MT = (BLK == 16) ? G : (G >> 1);
   const int kvh = blockIdx.x / MT, mt = blockIdx.x - kvh * MT;
   const int sp = blockIdx.y, nsp = gridDim.y;
-  const int h0 = kvh * G + mt * 2;  // 행 g → 헤드 h0, 행 g+8 → 헤드 h0+1, 블록 행 t = g
+  const int h0 = (BLK == 16) ? (kvh * G + mt) : (kvh * G + mt * 2);
   const int s = meta[0];
   const int d0 = warp * DW;
-  // Q A 조각(전 키 공통, 레지스터 상주).
+  // Q A 조각(전 키 공통, 레지스터 상주). BLK=8: (h0,g)/(h0+1,g), BLK=16: (h0,g)/(h0,g+8).
   uint32_t qa[KS][4];
 #pragma unroll
   for (int ks = 0; ks < KS; ++ks) {
     const int dd = d0 + ks * 16 + 2 * c;
     const float* q0 = qo + ((size_t)g * nq + h0) * HD + dd;
-    const float* q1 = qo + ((size_t)g * nq + h0 + 1) * HD + dd;
+    const float* q1 = (BLK == 16) ? (qo + ((size_t)(g + 8) * nq + h0) * HD + dd)
+                                  : (qo + ((size_t)g * nq + h0 + 1) * HD + dd);
     qa[ks][0] = g4df_h2(q0[0], q0[1]);
     qa[ks][1] = g4df_h2(q1[0], q1[1]);
     qa[ks][2] = g4df_h2(q0[8], q0[9]);
     qa[ks][3] = g4df_h2(q1[8], q1[9]);
   }
   const int cs0 = max(0, meta[4]);  // 문맥 시작(프리필 탭을 받지 못한 앞 위치는 가린다)
-  const int lo_t = window > 0 ? max(cs0, s + g - window + 1) : cs0;
-  const int hi_t = causal ? s + g + 1 : s + 8;
+  const int lo_t0 = window > 0 ? max(cs0, s + g - window + 1) : cs0;
+  const int lo_t1 = (BLK == 16) ? (window > 0 ? max(cs0, s + g + 8 - window + 1) : cs0) : lo_t0;
+  const int hi_t0 = causal ? s + g + 1 : s + BLK;
+  const int hi_t1 = (BLK == 16) ? (causal ? s + g + 8 + 1 : s + BLK) : hi_t0;
   const int lo_min = window > 0 ? max(cs0, s - window + 1) : cs0;
   const int t0 = lo_min & ~15;
-  const int ntile = (s + 8 - t0 + 15) >> 4;
+  const int ntile = (s + BLK - t0 + 15) >> 4;
   const int per = (ntile + nsp - 1) / nsp;
   const int j0 = sp * per, j1 = min(ntile, j0 + per);
   float m0 = G4DF_NINF, m1 = G4DF_NINF, l0 = 0.f, l1 = 0.f;
@@ -219,7 +222,9 @@ __device__ __forceinline__ void g4df_attn_body(const float* __restrict__ qo, con
         const int row = g + (e >> 1) * 8, col = 8 * nt + 2 * c + (e & 1);
         const float a = sS[buf][0][row][col] + sS[buf][1][row][col] + sS[buf][2][row][col] + sS[buf][3][row][col];
         const int kp = P + col;
-        const bool vis = kp >= lo_t && kp < hi_t;
+        const int lo_r = (e < 2) ? lo_t0 : lo_t1;
+        const int hi_r = (e < 2) ? hi_t0 : hi_t1;
+        const bool vis = kp >= lo_r && kp < hi_r;
         v[nt][e] = vis ? a * scale : G4DF_NINF;
       }
       tm0 = fmaxf(tm0, fmaxf(v[nt][0], v[nt][1]));
@@ -281,11 +286,16 @@ __device__ __forceinline__ void g4df_attn_body(const float* __restrict__ qo, con
   }
 }
 
-#define G4DF_ATTN(HD)                                                                                       \
-  extern "C" __global__ void __launch_bounds__(128) g4df_attn_##HD(                                         \
-      const float* qo, const __half* ring_k, const __half* ring_vt, const int* meta, float* part_o,        \
-      float* part_ml, int nq, int nkv, int cells, int window, int causal, float scale) {                   \
-    g4df_attn_body<HD>(qo, ring_k, ring_vt, meta, part_o, part_ml, nq, nkv, cells, window, causal, scale); \
+#define G4DF_ATTN(HD)                                                                                          \
+  extern "C" __global__ void __launch_bounds__(128) g4df_attn_##HD(                                            \
+      const float* qo, const __half* ring_k, const __half* ring_vt, const int* meta, float* part_o,            \
+      float* part_ml, int nq, int nkv, int cells, int window, int causal, float scale) {                       \
+    g4df_attn_body<HD, 8>(qo, ring_k, ring_vt, meta, part_o, part_ml, nq, nkv, cells, window, causal, scale);  \
+  }                                                                                                            \
+  extern "C" __global__ void __launch_bounds__(128) g4df_attn_##HD##_b16(                                      \
+      const float* qo, const __half* ring_k, const __half* ring_vt, const int* meta, float* part_o,            \
+      float* part_ml, int nq, int nkv, int cells, int window, int causal, float scale) {                       \
+    g4df_attn_body<HD, 16>(qo, ring_k, ring_vt, meta, part_o, part_ml, nq, nkv, cells, window, causal, scale); \
   }
 
 G4DF_ATTN(128)
@@ -303,6 +313,33 @@ g4df_attn_merge(const float* __restrict__ part_o, const float* __restrict__ part
   const int col = 2 * i2, h = col / HD, d = col - h * HD;
   const int kvh = h / G, hr = h - kvh * G, mt = hr >> 1, p = (hr & 1) * 8 + t;
   const int cx = kvh * MT + mt;
+  float M = G4DF_NINF;
+  for (int sp = 0; sp < nsp; ++sp) M = fmaxf(M, part_ml[((size_t)sp * ncta + cx) * 32 + p * 2]);
+  float L = 0.f, a0 = 0.f, a1 = 0.f;
+  for (int sp = 0; sp < nsp; ++sp) {
+    const size_t ci = (size_t)sp * ncta + cx;
+    const float ms = part_ml[ci * 32 + p * 2];
+    if (ms == G4DF_NINF) continue;
+    const float e = __expf(ms - M);
+    L = fmaf(e, part_ml[ci * 32 + p * 2 + 1], L);
+    const float2 ov = *reinterpret_cast<const float2*>(part_o + (ci * 16 + p) * HD + d);
+    a0 = fmaf(e, ov.x, a0);
+    a1 = fmaf(e, ov.y, a1);
+  }
+  const float inv = L > 0.f ? 1.0f / L : 0.f;
+  *reinterpret_cast<float2*>(out + (size_t)t * qd + col) = make_float2(a0 * inv, a1 * inv);
+}
+
+// ── block_size=16 분할 병합 → f32 [16][nq·HD]. CTA당 Q헤드 1개 × 16행. grid = (ceil(nq·HD/2/256), 16) ──
+extern "C" __global__ void __launch_bounds__(256)
+g4df_attn_merge_b16(const float* __restrict__ part_o, const float* __restrict__ part_ml, int nq, int nkv, int HD,
+                    int nsp, float* __restrict__ out) {
+  (void)nkv;
+  const int t = blockIdx.y, i2 = blockIdx.x * 256 + threadIdx.x;
+  const int qd = nq * HD;
+  if (2 * i2 >= qd) return;
+  const int col = 2 * i2, h = col / HD, d = col - h * HD;
+  const int ncta = nq, cx = h, p = t;
   float M = G4DF_NINF;
   for (int sp = 0; sp < nsp; ++sp) M = fmaxf(M, part_ml[((size_t)sp * ncta + cx) * 32 + p * 2]);
   float L = 0.f, a0 = 0.f, a1 = 0.f;

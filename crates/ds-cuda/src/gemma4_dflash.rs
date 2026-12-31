@@ -27,9 +27,9 @@ use crate::qwen4_gpu_exec::kargs;
 /// 실행기 오류는 다른 GPU 실행기와 같이 문자열로 전달한다(`ds_core::Result`와 구별).
 type R<T> = std::result::Result<T, String>;
 
-/// 드래프트 블록 행 수(앵커 1 + 드래프트 7). 타깃 검증 M=8(Spec 7)에 맞춘다.
-pub const G4DF_BLOCK: usize = 8;
-/// 라운드당 드래프트 수(Spec 7).
+/// 드래프트 최대 블록 행 수(앵커 1 + 드래프트 최대 15). 실제 실행 크기는 [`Gemma4DrafterOpts::run_block`](8 또는 16).
+pub const G4DF_BLOCK: usize = 16;
+/// 라운드당 최대 드래프트 수(Spec 최대 15).
 pub const G4DF_DRAFTS: usize = G4DF_BLOCK - 1;
 /// 타깃 탭 최대 개수(DFlash2 5, z-lab DFlash 6).
 pub const G4DF_MAX_TAPS: usize = 8;
@@ -72,7 +72,7 @@ pub struct Gemma4DFlashConfig {
     pub num_key_value_heads: usize,
     pub head_dim: usize,
     pub vocab_size: usize,
-    /// 학습 블록 크기(z-lab 16, DFlash2 8). 실행은 타깃 검증 M=8에 맞춰 [`G4DF_BLOCK`]행이다.
+    /// 학습 블록 크기(z-lab 16, DFlash2 8). 실행은 기본적으로 이 값을 따르며 최대 [`G4DF_BLOCK`]행이다.
     pub block_size: usize,
     /// conv 그룹 크기(conv 없는 z-lab은 0).
     pub conv_group_size: usize,
@@ -229,7 +229,7 @@ impl Gemma4DFlashConfig {
                 && (self.num_attention_heads / self.num_key_value_heads) % 2 == 0,
             "GQA 헤드 비율은 짝수 배여야 한다(어텐션 MMA m-타일 = 헤드 2 × 블록 8행)",
         )?;
-        chk((G4DF_BLOCK..=16).contains(&self.block_size), "block_size 범위(8..=16)")?;
+        chk((8..=16).contains(&self.block_size), "block_size 범위(8..=16)")?;
         chk(self.mask_token_id < self.vocab_size, "mask_token_id >= vocab_size")?;
         chk((1..=G4DF_MAX_TAPS).contains(&self.target_layer_ids.len()), "탭 층 수 범위(1..=8)")?;
         chk(self.target_layer_ids.windows(2).all(|w| w[0] < w[1]), "target_layer_ids 단조 증가 아님")?;
@@ -394,6 +394,8 @@ pub struct Gemma4DrafterOpts {
     pub emb_scale: bool,
     /// 프리필 꼬리 탭 행(`HD_DF_TAP_ROWS`).
     pub tap_rows: usize,
+    /// 실행 블록 크기(`8` 또는 `16`, 기본 `c.block_size` 기준, `HD_DF_BLOCK=8|16`으로 덮어씀).
+    pub run_block: usize,
 }
 
 impl Gemma4DrafterOpts {
@@ -414,24 +416,31 @@ impl Gemma4DrafterOpts {
             .iter()
             .map(|t| t.checked_sub(shift).ok_or("HD_DF_TAP_SHIFT가 탭 층보다 크다"))
             .collect::<std::result::Result<Vec<_>, _>>()?;
+        // 설정 파일의 블록 크기를 따르며 명시한 실행 크기는 모델 한도 안에서만 적용한다.
+        let run_block = env_usize("HD_DF_BLOCK")
+            .filter(|&b| b == 8 || b == 16)
+            .unwrap_or(c.block_size)
+            .min(c.block_size);
+        let run_block = if run_block >= 16 { 16 } else { 8 };
         Ok(Self {
             causal: env_flag("HD_DF_CAUSAL").unwrap_or(c.is_causal),
             windows,
             softcap,
             tap_layers,
             emb_scale: env_flag("HD_DF_EMB_SCALE").unwrap_or(!c.vllm_hidden),
-            tap_rows: env_usize("HD_DF_TAP_ROWS").unwrap_or(default_tap_rows(max_ctx)).clamp(G4DF_BLOCK, 65536),
+            tap_rows: env_usize("HD_DF_TAP_ROWS").unwrap_or(default_tap_rows(max_ctx)).clamp(run_block, 65536),
+            run_block,
         })
     }
 
-    /// 링 셀 수: 최대 창 + 64(블록 8행이 가시 문맥을 덮어쓰지 않음), 16의 배수(V 전치 링의 MMA 2원소 연속).
+    /// 링 셀 수: 최대 창 + 64(블록 최대 16행이 가시 문맥을 덮어쓰지 않음), 16의 배수(V 전치 링의 MMA 2원소 연속).
     pub fn ring_cells(&self) -> usize {
         (self.windows.iter().copied().max().unwrap_or(0) + 64).next_multiple_of(16)
     }
 
     /// 어텐션 키 분할 수(그리드 y, 그래프 고정): 최대 창 256위치당 1, 4..=16.
     pub fn attn_splits(&self) -> usize {
-        ((self.windows.iter().copied().max().unwrap_or(0) + G4DF_BLOCK) / 256).clamp(4, 16)
+        ((self.windows.iter().copied().max().unwrap_or(0) + self.run_block) / 256).clamp(4, 16)
     }
 }
 
@@ -514,7 +523,7 @@ const SVD_FREE_RESERVE: u64 = 1 << 30;
 /// 기본 OFF(`HD_DRAFT_SVD=1`일 때만). 31B 실물에서 rank-512 근사가 tail 행 코사인 0.49에 그쳐 참 상위 토큰을
 /// 후보 4096/행으로도 놓쳤다(τ 5.93 → 4.98~5.19, 드래프트 −1.25 ms보다 손실이 커 Spec 순감). 후보 재평가·병합은
 /// 정확 스크리닝 진단에서 τ가 원본과 같았다. 파일·타깃 헤드 규격이 맞고 여유 VRAM이 충분할 때만 적재한다.
-fn load_svd_head<'d>(drv: &'d CudaDriver, ex: &Gemma4GpuExec<'d>, vocab: usize) -> R<Option<DfSvd<'d>>> {
+fn load_svd_head<'d>(drv: &'d CudaDriver, ex: &Gemma4GpuExec<'d>, vocab: usize, nd: usize) -> R<Option<DfSvd<'d>>> {
     if !matches!(std::env::var("HD_DRAFT_SVD").ok().as_deref().map(str::trim), Some("1") | Some("on") | Some("true")) {
         return Ok(None);
     }
@@ -551,7 +560,6 @@ fn load_svd_head<'d>(drv: &'d CudaDriver, ex: &Gemma4GpuExec<'d>, vocab: usize) 
         eprintln!("[g4-svd] 파일 길이 부족 → 원본 헤드");
         return Ok(None);
     }
-    let nd = G4DF_DRAFTS;
     let spec_n = fv - spec_start;
     let n_cand = svd_chunks() * 16;
     let f32s = |o: usize, n: usize| -> Vec<u8> {
@@ -834,7 +842,9 @@ impl<'d> Gemma4Drafter<'d> {
         drop(pack);
 
         let (nq, nkv, hd) = (cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim);
-        let (cells, nsp, mt) = (opts.ring_cells(), opts.attn_splits(), nq / nkv / 2);
+        let rows = opts.run_block;
+        let nd = rows - 1;
+        let (cells, nsp, mt) = (opts.ring_cells(), opts.attn_splits(), if rows == 16 { nq / nkv } else { nq / nkv / 2 });
         let max_k = (nt * h).max(i).max(qd).max(h);
         let mut keep: Vec<DeviceBuf<'d>> = Vec::new();
         let mut alloc = |bytes: usize| -> R<u64> {
@@ -844,14 +854,13 @@ impl<'d> Gemma4Drafter<'d> {
             Ok(p)
         };
         let f = |n: usize| n * 4;
-        let rows = G4DF_BLOCK;
         let ring = cfg.num_hidden_layers * cells * kvd * 2;
-        let slices = (opts.tap_rows + G4DF_BLOCK).div_ceil(G4DF_BLOCK) + 1;
+        let slices = (opts.tap_rows + rows).div_ceil(rows) + 1;
         let rank = cfg.selector_rank.max(1);
         let b = DfBufs {
             inb: alloc(f(h) + 4 * META_INTS)?,
             pmeta: alloc(slices * 4 * META_INTS)?,
-            mask_emb: alloc(f(7 * h))?,
+            mask_emb: alloc(f(nd * h))?,
             h: alloc(f(rows * h))?,
             xn: alloc(f(rows * h))?,
             x2: alloc(f(rows * h))?,
@@ -871,32 +880,32 @@ impl<'d> Gemma4Drafter<'d> {
             counters: alloc(4 * COUNTER_TILES as usize)?,
             part_o: alloc(f(nsp * nkv * mt * 16 * hd))?,
             part_ml: alloc(f(nsp * nkv * mt * 32))?,
-            logits: alloc(f(G4DF_DRAFTS * cfg.vocab_size))?,
-            tpart: alloc(f(G4DF_DRAFTS * TOPK_CHUNKS * TOPK_PART_STRIDE))?,
-            top_ids: alloc(4 * G4DF_DRAFTS * 16)?,
-            top_lp: alloc(4 * G4DF_DRAFTS * 16)?,
-            sel: alloc(f(G4DF_DRAFTS * rank))?,
-            compat: alloc(f(G4DF_DRAFTS * 17 * 16))?,
-            drafts: alloc(4 * G4DF_BLOCK)?,
-            conf: alloc(4 * G4DF_BLOCK)?,
+            logits: alloc(f(nd * cfg.vocab_size))?,
+            tpart: alloc(f(nd * TOPK_CHUNKS * TOPK_PART_STRIDE))?,
+            top_ids: alloc(4 * nd * 16)?,
+            top_lp: alloc(4 * nd * 16)?,
+            sel: alloc(f(nd * rank))?,
+            compat: alloc(f(nd * 17 * 16))?,
+            drafts: alloc(4 * rows)?,
+            conf: alloc(4 * rows)?,
             inv_freq: alloc(f(hd / 2))?,
             ring_k: alloc(ring)?,
             ring_v: alloc(ring)?,
         };
-        let svd = if selector.is_some() { load_svd_head(drv, ex, cfg.vocab_size)? } else { None };
+        let svd = if selector.is_some() { load_svd_head(drv, ex, cfg.vocab_size, nd)? } else { None };
         let fq = Fitq2Kernels::load(drv)?;
         let df = Gemma4Kernels::load_module(drv, "dflash2")?;
         let am = Gemma4Kernels::load_module(drv, "embed_lmhead")?;
         let (inv, rot_pairs) = rope_inv_freq(&cfg);
-        // 마스크 임베딩 7행(타깃 임베딩, 1회).
+        // 마스크 임베딩 nd행(타깃 임베딩, 1회).
         let mut me = vec![0f32; h];
         ex.embed_scaled(cfg.mask_token_id as u32, &mut me)?;
         if !opts.emb_scale {
             let r = (h as f32).sqrt();
             me.iter_mut().for_each(|v| *v /= r);
         }
-        let mut raw = Vec::with_capacity(7 * h * 4);
-        for _ in 0..7 {
+        let mut raw = Vec::with_capacity(nd * h * 4);
+        for _ in 0..nd {
             raw.extend(me.iter().flat_map(|v| v.to_le_bytes()));
         }
         let st = ex.stream();
@@ -910,8 +919,8 @@ impl<'d> Gemma4Drafter<'d> {
         }
         drv.memcpy_h2d_async_at(b.mask_emb, &raw, st).map_err(s)?;
         st.synchronize().map_err(s)?;
-        // 탭 버퍼: 프리필 꼬리 + 마지막 슬라이스 8행 여유(주소는 그래프 캡처 전에 확정).
-        ex.reserve_taps(opts.tap_rows + G4DF_BLOCK, nt)?;
+        // 탭 버퍼: 프리필 꼬리 + 마지막 슬라이스 rows행 여유(주소는 그래프 캡처 전에 확정).
+        ex.reserve_taps(opts.tap_rows + rows, nt)?;
         let pin_in = drv.mem_host_alloc(f(h) + 4 * META_INTS).map_err(s)?;
         let pin_meta = drv.mem_host_alloc(slices * 4 * META_INTS).map_err(s)?;
         let pin_out = drv.mem_host_alloc(64).map_err(s)?;
@@ -957,9 +966,16 @@ impl<'d> Gemma4Drafter<'d> {
         let cb_host = pack.tensor(PRED).is_some() && codebook_on_host();
         let slab: u64 = plan_gpu_slabs(&pack, resident_pred(cb_host))?.iter().map(|p| p.total_bytes).sum();
         let ring = (c.num_hidden_layers * opts.ring_cells() * c.kv_dim() * 4) as u64;
-        let taps = (c.target_layer_ids.len() * (opts.tap_rows + G4DF_BLOCK) * hidden * 4) as u64;
-        let work = (G4DF_DRAFTS * c.vocab_size * 4 + 2 * G4DF_BLOCK * c.intermediate_size * 4 + WORK_BYTES) as u64;
+        let rb = opts.run_block;
+        let nd = rb - 1;
+        let taps = (c.target_layer_ids.len() * (opts.tap_rows + rb) * hidden * 4) as u64;
+        let work = (nd * c.vocab_size * 4 + 2 * rb * c.intermediate_size * 4 + WORK_BYTES) as u64;
         Ok(slab + ring + taps + work + (16 << 20))
+    }
+
+    /// 라운드당 드래프트 토큰 수(`run_block - 1`, 7 또는 15).
+    pub fn draft_steps(&self) -> usize {
+        self.opts.run_block - 1
     }
 
     /// 가중치 제외 상태·스크래치 VRAM 바이트(링 포함).
@@ -987,7 +1003,7 @@ impl<'d> Gemma4Drafter<'d> {
     /// FITQ2 선형 1개: 입력 `x`([m][K] f32) → 행렬별 RHT-128 부호 + 128원소 A8 → `mma_m16_fused`(가중치 1회 적재,
     /// 4워드 배수 타일이 아니거나 N이 128 배수가 아니면 `mma_s8_b128`).
     fn lin(&self, ex: &Gemma4GpuExec<'d>, x: u64, p: &Fitq2ProjBinding, y: u64, m: usize) -> R<()> {
-        if p.k as usize > self.max_k || !(1..=G4DF_BLOCK).contains(&m) {
+        if p.k as usize > self.max_k || !(1..=self.opts.run_block).contains(&m) {
             return Err(format!("드래프터 선형 K {} / m {m} 범위 초과", p.k));
         }
         draft_linear(ex, &self.fq, p, x, y, m, [self.b.a_q, self.b.a_s, self.b.work, self.b.counters])
@@ -1015,12 +1031,13 @@ impl<'d> Gemma4Drafter<'d> {
     /// prepare conv(x, dyn, base) → `x2`.
     fn conv(&self, ex: &Gemma4GpuExec<'d>, x: u64, base: u64) -> R<()> {
         let c = &self.cfg;
+        let rows = self.opts.run_block;
         let (dyn_, ld, out, hi, grp) =
             (self.b.dyn_, c.conv_dyn_dim() as i32, self.b.x2, c.hidden_size as i32, c.conv_group_size as i32);
         unsafe {
             ex.kernels().launch(
                 "g4df_conv",
-                lp([c.hidden_size.div_ceil(256), G4DF_BLOCK, 1], 256, 0),
+                lp([c.hidden_size.div_ceil(256), rows, 1], 256, 0),
                 ex.stream(),
                 &mut kargs![x, dyn_, ld, base, out, hi, grp],
             )
@@ -1031,6 +1048,7 @@ impl<'d> Gemma4Drafter<'d> {
         let c = &self.cfg;
         let ly = &self.layers[l];
         let b = &self.b;
+        let rows = self.opts.run_block;
         let (nq, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
         let ring_off = (l * self.cells * nkv * hd * 2) as u64;
         let (rk, rv) = (b.ring_k + ring_off, b.ring_v + ring_off);
@@ -1041,25 +1059,32 @@ impl<'d> Gemma4Drafter<'d> {
         unsafe {
             ex.kernels().launch(
                 "g4df_qkv_prep",
-                lp([G4DF_BLOCK, gy, 1], hd as u32, 0),
+                lp([rows, gy, 1], hd as u32, 0),
                 ex.stream(),
                 &mut kargs![qb, kb, vb, qn, kn, inv, rp, meta, mode, qo, rk, rv, nqi, nkvi, hdi, cells, eps],
             )
         }
     }
 
-    /// 블록 어텐션(층별 창) → `qo` 자리에 병합 출력 [8][q_dim] f32(어텐션이 qo를 다 읽은 뒤 덮어쓴다).
+    /// 블록 어텐션(층별 창) → `qo` 자리에 병합 출력 [run_block][q_dim] f32(어텐션이 qo를 다 읽은 뒤 덮어쓴다).
     fn attention(&self, ex: &Gemma4GpuExec<'d>, l: usize, meta: u64) -> R<()> {
         let c = &self.cfg;
         let b = &self.b;
+        let rows = self.opts.run_block;
+        let b16 = rows == 16;
         let (nq, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
-        let mt = nq / nkv / 2;
+        let mt = if b16 { nq / nkv } else { nq / nkv / 2 };
         let ring_off = (l * self.cells * nkv * hd * 2) as u64;
         let (rk, rv) = (b.ring_k + ring_off, b.ring_v + ring_off);
         let (qo, po, pm) = (b.qo, b.part_o, b.part_ml);
         let (nqi, nkvi, cells) = (nq as i32, nkv as i32, self.cells as i32);
         let (window, causal, scale) = (self.opts.windows[l] as i32, i32::from(self.opts.causal), 1.0f32 / (hd as f32).sqrt());
-        let name = if hd == 128 { "g4df_attn_128" } else { "g4df_attn_256" };
+        let name = match (hd, b16) {
+            (128, false) => "g4df_attn_128",
+            (128, true) => "g4df_attn_128_b16",
+            (_, false) => "g4df_attn_256",
+            (_, true) => "g4df_attn_256_b16",
+        };
         unsafe {
             ex.kernels().launch(
                 name,
@@ -1069,50 +1094,53 @@ impl<'d> Gemma4Drafter<'d> {
             )?;
         }
         let (hdi, nsp) = (hd as i32, self.nsp as i32);
+        let mname = if b16 { "g4df_attn_merge_b16" } else { "g4df_attn_merge" };
         unsafe {
             ex.kernels().launch(
-                "g4df_attn_merge",
-                lp([(c.q_dim() / 2).div_ceil(256), G4DF_BLOCK, 1], 256, 0),
+                mname,
+                lp([(c.q_dim() / 2).div_ceil(256), rows, 1], 256, 0),
                 ex.stream(),
                 &mut kargs![po, pm, nqi, nkvi, hdi, nsp, qo],
             )
         }
     }
 
-    /// 컨텍스트 갱신: 탭(`taps` 기준 행 0..8, 행 간격 `tm`) → fc → hidden_norm → 층별 K/V 링(행 < k_acc).
+    /// 컨텍스트 갱신: 탭(`taps` 기준 행 0..rows, 행 간격 `tm`) → fc → hidden_norm → 층별 K/V 링(행 < k_acc).
     fn enqueue_ctx(&self, ex: &Gemma4GpuExec<'d>, taps: u64, tm: usize, meta: u64) -> R<()> {
         let c = &self.cfg;
         let b = &self.b;
+        let rows = self.opts.run_block;
         let (h, nt) = (c.hidden_size, c.target_layer_ids.len());
         let (tmi, out, hi, nti) = (tm as i32, b.tapx, h as i32, nt as i32);
         unsafe {
             ex.kernels().launch(
                 "g4df_tap",
-                lp([(nt * h).div_ceil(256), G4DF_BLOCK, 1], 256, 0),
+                lp([(nt * h).div_ceil(256), rows, 1], 256, 0),
                 ex.stream(),
                 &mut kargs![taps, tmi, out, hi, nti],
             )?;
         }
-        self.lin(ex, b.tapx, &self.fc, b.fcout, G4DF_BLOCK)?;
-        self.res_rms(ex, b.fcout, 0, None, self.hidden_norm, b.xn, G4DF_BLOCK)?;
+        self.lin(ex, b.tapx, &self.fc, b.fcout, rows)?;
+        self.res_rms(ex, b.fcout, 0, None, self.hidden_norm, b.xn, rows)?;
         for (l, ly) in self.layers.iter().enumerate() {
-            self.lin(ex, b.xn, &ly.k, b.kb, G4DF_BLOCK)?;
-            self.lin(ex, b.xn, &ly.v, b.vb, G4DF_BLOCK)?;
+            self.lin(ex, b.xn, &ly.k, b.kb, rows)?;
+            self.lin(ex, b.xn, &ly.v, b.vb, rows)?;
             self.qkv_prep(ex, l, 1, meta)?;
         }
         Ok(())
     }
 
-    /// 드래프트 1회: 블록 8행(앵커 + 마스크 7) 층별 → 타깃 헤드 → (선택기 경로 | argmax) 7토큰(`b.drafts`).
+    /// 드래프트 1회: 블록 rows행(앵커 + 마스크 nd) 층별 → 타깃 헤드 → (선택기 경로 | argmax) nd토큰(`b.drafts`).
     fn enqueue_draft(&self, ex: &Gemma4GpuExec<'d>) -> R<()> {
         let c = &self.cfg;
         let b = &self.b;
         let st = ex.stream();
         let (h, i) = (c.hidden_size, c.intermediate_size);
         let meta = b.inb + (h * 4) as u64;
-        let rows = G4DF_BLOCK;
+        let rows = self.opts.run_block;
+        let nd = rows - 1;
         self.drv.memcpy_dtod_async_at(b.h, b.inb, h * 4, st).map_err(s)?;
-        self.drv.memcpy_dtod_async_at(b.h + (h * 4) as u64, b.mask_emb, 7 * h * 4, st).map_err(s)?;
+        self.drv.memcpy_dtod_async_at(b.h + (h * 4) as u64, b.mask_emb, nd * h * 4, st).map_err(s)?;
         self.res_rms(ex, b.h, 0, None, self.layers[0].input_ln, b.xn, rows)?;
         let act = i32::from(c.hidden_act == Gemma4DFlashAct::GeluTanh);
         for (l, ly) in self.layers.iter().enumerate() {
@@ -1149,9 +1177,8 @@ impl<'d> Gemma4Drafter<'d> {
             let next_w = self.layers.get(l + 1).map_or(self.norm, |n| n.input_ln);
             self.res_rms(ex, b.h, b.tmp, ly.conv.as_ref().map(|cv| cv.mlp_base), next_w, b.xn, rows)?;
         }
-        // 헤드: 블록 행 1..7(최종 norm) → 타깃 lm_head 로짓 [7][V](FITQ1/FITQ2 타깃 공용 실행기 경로)
+        // 헤드: 블록 행 1..rows(최종 norm) → 타깃 lm_head 로짓 [nd][V](FITQ1/FITQ2 타깃 공용 실행기 경로)
         let x1 = b.xn + (h * 4) as u64;
-        let nd = G4DF_DRAFTS;
         if let (Some(sv), Some(sel)) = (&self.svd, &self.selector) {
             self.svd_head(ex, sv, x1)?;
             return self.select_path(ex, sel, x1, meta);
@@ -1177,10 +1204,10 @@ impl<'d> Gemma4Drafter<'d> {
         self.select_path(ex, sel, x1, meta)
     }
 
-    /// 선택기: top-16(`top_ids`·`top_lp`) + 은닉 투영 → 호환 행렬 → 경로(드래프트 7개).
+    /// 선택기: top-16(`top_ids`·`top_lp`) + 은닉 투영 → 호환 행렬 → 경로(드래프트 nd개).
     fn select_path(&self, ex: &Gemma4GpuExec<'d>, sel: &DfSelector, x1: u64, meta: u64) -> R<()> {
         let (c, b, st) = (&self.cfg, &self.b, ex.stream());
-        let nd = G4DF_DRAFTS;
+        let nd = self.draft_steps();
         let (nr, tk, ti, tl) = (nd as i32, 16i32, b.top_ids, b.top_lp);
         self.lin(ex, x1, &sel.hproj, b.sel, nd)?;
         let (sl, pr, su, rank, cm) = (b.sel, sel.pred, sel.succ, c.selector_rank as i32, b.compat);
@@ -1206,7 +1233,7 @@ impl<'d> Gemma4Drafter<'d> {
     /// HD-P3-B3 하이브리드 SVD 헤드 → `top_ids`·`top_lp`(선택기 입력). 전 과정이 그래프 안에서 돈다.
     fn svd_head(&self, ex: &Gemma4GpuExec<'d>, sv: &DfSvd<'d>, x1: u64) -> R<()> {
         let (b, st) = (&self.b, ex.stream());
-        let nd = G4DF_DRAFTS;
+        let nd = self.draft_steps();
         let m = nd as u32;
         let k = sv.core.k;
         // 원본 헤드 A8(블록 128, lm_head 입력 부호·H128): core·special·Vt가 공유하고 후보 정확 재평가도 쓴다.
@@ -1278,19 +1305,20 @@ impl<'d> Gemma4Drafter<'d> {
         self.ctx_start = pos;
     }
 
-    /// 프리필 탭(타깃 탭 버퍼 [nt][rows][H], 위치 pos0..)을 8행 슬라이스로 컨텍스트에 기록한다(eager, 끝에 동기화).
+    /// 프리필 탭(타깃 탭 버퍼 [nt][rows][H], 위치 pos0..)을 `run_block`행 슬라이스로 컨텍스트에 기록한다(eager, 끝에 동기화).
     pub fn ctx_from_taps(&mut self, ex: &Gemma4GpuExec<'d>, rows: usize, pos0: usize) -> R<()> {
         let (taps, _) = ex.taps_buffer().ok_or("타깃 탭 버퍼 없음")?;
         let h = self.cfg.hidden_size;
-        let ns = rows.div_ceil(G4DF_BLOCK);
+        let rb = self.opts.run_block;
+        let ns = rows.div_ceil(rb);
         if ns * 4 * META_INTS > self.pin_meta.len() {
             return Err(format!("프리필 탭 {rows}행 > 슬라이스 버퍼"));
         }
         {
             let sl = self.pin_meta.as_mut_slice();
             for j in 0..ns {
-                let k = (rows - j * G4DF_BLOCK).min(G4DF_BLOCK);
-                let m = [0i32, (pos0 + j * G4DF_BLOCK) as i32, 0, k as i32, 0, 0, 0, 0];
+                let k = (rows - j * rb).min(rb);
+                let m = [0i32, (pos0 + j * rb) as i32, 0, k as i32, 0, 0, 0, 0];
                 for (e, v) in m.iter().enumerate() {
                     let o = (j * META_INTS + e) * 4;
                     sl[o..o + 4].copy_from_slice(&v.to_le_bytes());
@@ -1301,13 +1329,13 @@ impl<'d> Gemma4Drafter<'d> {
             .memcpy_h2d_async_at(self.b.pmeta, &self.pin_meta.as_slice()[..ns * 4 * META_INTS], ex.stream())
             .map_err(s)?;
         for j in 0..ns {
-            let src = taps + (j * G4DF_BLOCK * h * 4) as u64;
+            let src = taps + (j * rb * h * 4) as u64;
             self.enqueue_ctx(ex, src, rows, self.b.pmeta + (j * 4 * META_INTS) as u64)?;
         }
         ex.stream().synchronize().map_err(s)
     }
 
-    /// 1라운드: (k_acc > 0이면) 검증 탭 행 0..k_acc를 위치 ctx_pos0..에 기록 → 앵커 `anchor`(위치 `s`) 드래프트 7개.
+    /// 1라운드: (k_acc > 0이면) 검증 탭 행 0..k_acc를 위치 ctx_pos0..에 기록 → 앵커 `anchor`(위치 `s`) 드래프트 nd개.
     pub fn round(
         &mut self,
         ex: &mut Gemma4GpuExec<'d>,
@@ -1317,6 +1345,8 @@ impl<'d> Gemma4Drafter<'d> {
         s_pos: usize,
     ) -> R<[u32; G4DF_DRAFTS]> {
         let h = self.cfg.hidden_size;
+        let rb = self.opts.run_block;
+        let nd = rb - 1;
         let mut emb = vec![0f32; h];
         ex.embed_scaled(anchor, &mut emb)?;
         if !self.opts.emb_scale {
@@ -1331,12 +1361,12 @@ impl<'d> Gemma4Drafter<'d> {
         if k_acc > 0 {
             if self.use_graph {
                 if self.ctx_graph.as_ref().map_or(true, |(_, t)| *t != taps) {
-                    let g = Self::capture(ex, || self.enqueue_ctx(ex, taps, G4DF_BLOCK, meta_dev))?;
+                    let g = Self::capture(ex, || self.enqueue_ctx(ex, taps, rb, meta_dev))?;
                     self.ctx_graph = Some((g, taps));
                 }
                 self.ctx_graph.as_ref().ok_or("ctx 그래프 없음")?.0.launch(ex.stream()).map_err(s)?;
             } else {
-                self.enqueue_ctx(ex, taps, G4DF_BLOCK, meta_dev)?;
+                self.enqueue_ctx(ex, taps, rb, meta_dev)?;
             }
         }
         if self.use_graph {
@@ -1349,18 +1379,18 @@ impl<'d> Gemma4Drafter<'d> {
             self.enqueue_draft(ex)?;
         }
         let out = self.pin_out.as_mut_slice();
-        self.drv.memcpy_d2h_async_at(&mut out[..4 * G4DF_DRAFTS], self.b.drafts, ex.stream()).map_err(s)?;
+        self.drv.memcpy_d2h_async_at(&mut out[..4 * nd], self.b.drafts, ex.stream()).map_err(s)?;
         ex.stream().synchronize().map_err(s)?;
         let mut d = [0u32; G4DF_DRAFTS];
-        for (k, x) in d.iter_mut().enumerate() {
+        for (k, x) in d[..nd].iter_mut().enumerate() {
             *x = u32::from_le_bytes([out[4 * k], out[4 * k + 1], out[4 * k + 2], out[4 * k + 3]]);
         }
         Ok(d)
     }
 
-    /// 디버그·참조 대조: 최종 norm `[8][H]`(드래프트 직후).
+    /// 디버그·참조 대조: 최종 norm `[run_block][H]`(드래프트 직후).
     pub fn read_hidden(&self, ex: &Gemma4GpuExec<'d>) -> R<Vec<f32>> {
-        let n = G4DF_BLOCK * self.cfg.hidden_size;
+        let n = self.opts.run_block * self.cfg.hidden_size;
         let mut raw = vec![0u8; n * 4];
         self.drv.memcpy_d2h_async_at(&mut raw, self.b.xn, ex.stream()).map_err(s)?;
         ex.stream().synchronize().map_err(s)?;
@@ -1379,20 +1409,20 @@ pub struct Gemma4SpecStats {
     pub draft_s: f64,
     /// 검증(입력 H2D + 검증 그래프 + argmax M개 D2H).
     pub verify_s: f64,
-    /// 수락 길이 k(1..=8) 히스토그램.
-    pub k_hist: [usize; 9],
+    /// 수락 길이 k(1..=16) 히스토그램.
+    pub k_hist: [usize; G4DF_BLOCK + 1],
 }
 
 impl Gemma4SpecStats {
     /// 평균 수락 길이 τ = 라운드당 진행 토큰(보너스 포함).
     pub fn tau(&self) -> f64 {
-        let tot: usize = (1..=8).map(|k| self.k_hist[k] * k).sum();
+        let tot: usize = (1..=G4DF_BLOCK).map(|k| self.k_hist[k] * k).sum();
         tot as f64 / self.rounds.max(1) as f64
     }
 
     /// 드래프트 수락률(수락 드래프트 / 실제 검증한 제안 수).
     pub fn accept_rate(&self) -> f64 {
-        let acc: usize = (1..=8).map(|k| self.k_hist[k] * (k - 1)).sum();
+        let acc: usize = (1..=G4DF_BLOCK).map(|k| self.k_hist[k] * (k - 1)).sum();
         acc as f64 / self.proposed.max(1) as f64
     }
 }
@@ -1437,7 +1467,7 @@ pub fn gemma4_spec_generate<'d>(
             }
             let mut window = [0u32; G4DF_BLOCK];
             window[0] = root;
-            window[1..].copy_from_slice(&drafts);
+            window[1..m].copy_from_slice(&drafts[..m - 1]);
             let tv = Instant::now();
             let g = ex.verify_greedy(&window[..m], pos, Some(&taps))?;
             st.verify_s += tv.elapsed().as_secs_f64();
@@ -1519,7 +1549,7 @@ pub fn gemma4_drafter_check<'d>(
     let a = emb(ex, root, dr.opts.emb_scale)?;
     let m = emb(ex, dr.cfg.mask_token_id as u32, dr.opts.emb_scale)?;
     let want = rf.block_hidden(p, &a, &m, &dr.opts, 0);
-    let cos = (0..G4DF_BLOCK)
+    let cos = (0..dr.opts.run_block)
         .map(|r| {
             let (x, y) = (&gpu[r * h..(r + 1) * h], &want[r * h..(r + 1) * h]);
             let d: f64 = x.iter().zip(y).map(|(&a, &b)| a as f64 * b).sum();
@@ -1795,7 +1825,7 @@ impl Gemma4DFlashRef {
     /// 블록 8행(앵커 위치 `s`)의 최종 norm `[8][H]`. `opts`의 층별 창·인과·문맥 시작(`cs`)을 쓴다.
     pub fn block_hidden(&self, s: usize, anchor_emb: &[f64], mask_emb: &[f64], opts: &Gemma4DrafterOpts, cs: usize) -> Vec<f64> {
         let c = &self.cfg;
-        let (h, b) = (c.hidden_size, G4DF_BLOCK);
+        let (h, b) = (c.hidden_size, opts.run_block);
         let (nq, nkv, hd) = (c.num_attention_heads, c.num_key_value_heads, c.head_dim);
         let (qd, kvd, gq) = (nq * hd, nkv * hd, nq / nkv);
         let mut x = Vec::with_capacity(b * h);
@@ -1956,12 +1986,19 @@ mod tests {
         assert_eq!((default_tap_rows(4096), default_tap_rows(262_144)), (G4DF_TAP_ROWS, G4DF_TAP_ROWS_LONG));
         let mut st = Gemma4SpecStats::default();
         st.rounds = 4;
-        st.proposed = st.rounds * G4DF_DRAFTS;
+        st.proposed = st.rounds * 7;
         st.k_hist[1] = 1;
         st.k_hist[3] = 2;
         st.k_hist[8] = 1;
         assert!((st.tau() - 3.75).abs() < 1e-12);
         assert!((st.accept_rate() - 11.0 / 28.0).abs() < 1e-12);
+        let mut st16 = Gemma4SpecStats::default();
+        st16.rounds = 2;
+        st16.proposed = 30;
+        st16.k_hist[16] = 1;
+        st16.k_hist[4] = 1;
+        assert!((st16.tau() - 10.0).abs() < 1e-12);
+        assert!((st16.accept_rate() - 18.0 / 30.0).abs() < 1e-12);
         // K=3 두 라운드와 컨텍스트 끝에서 제안 1개만 검증한 라운드.
         let mut short = Gemma4SpecStats::default();
         short.rounds = 3;

@@ -619,7 +619,7 @@ impl Gemma4GpuRuntime {
             }
             let mut window = [0u32; G4DF_BLOCK];
             window[0] = root;
-            window[1..].copy_from_slice(&drafts);
+            window[1..m].copy_from_slice(&drafts[..m - 1]);
             let t = Instant::now();
             let g = exec.verify_greedy(&window[..m], pos, Some(tap_layers.as_slice())).map_err(gpu)?;
             *hi = (*hi).max(pos + m);
