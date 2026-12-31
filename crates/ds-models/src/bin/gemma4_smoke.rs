@@ -367,6 +367,17 @@ fn run() -> Result<(), String> {
         let (mut proposed, mut accepted, mut rounds) = (0usize, 0usize, 0usize);
         let t = Instant::now();
         let mut pos = ids.len();
+        if mem.is_none() && dec_dump.is_none() && a.gen > 0 {
+            // HD-SURG-1: 순수 greedy AR은 GPU 2-Pass argmax + M=1 CUDA Graph(4B D2H, 1.05MB 로짓 D2H 제거).
+            let mut next = argmax(&logits);
+            drop(logits);
+            loop {
+                out.push(next);
+                if eos.contains(&next) || out.len() >= a.gen || pos >= a.max_ctx { break; }
+                next = exec.verify_greedy(&[next], pos, None)?[0];
+                pos += 1;
+            }
+        } else {
         while out.len() < a.gen {
             let next = argmax(&logits);
             out.push(next);
@@ -409,6 +420,7 @@ fn run() -> Result<(), String> {
                     .and_then(|mut f| f.write_all(&bytes)).map_err(|e| e.to_string())?;
             }
             pos += 1;
+        }
         }
         let dec_s = t.elapsed().as_secs_f64();
         if mem.is_some() {

@@ -32,7 +32,7 @@ use crate::gemma4_weights::{
     Gemma4LinearKind,
 };
 use crate::ops_ref::f16_to_f32;
-use crate::qwen4_fitq_gpu::{packed_nw, Qwen4Kernels};
+use crate::qwen4_fitq_gpu::Qwen4Kernels;
 use crate::qwen4_weights::tier_id;
 use crate::qwen4_fitq_ref::FitqTier;
 
@@ -568,10 +568,11 @@ pub struct MoeTablesHost {
     pub layers: Vec<Option<MoeLayerDispatch>>,
 }
 
-/// MoE 전문가 GEMV 블록 워프 수: 단일 GEMV와 같은 [`packed_nw`] 규칙(비트 동일),
-/// `qwen4_moe_gemv_*`에 없는 w32는 w16으로 대체한다.
-pub fn moe_gemv_nw(n: usize, k: usize) -> usize {
-    packed_nw(n, k).min(16)
+/// MoE 전문가 GEMV 블록 워프 수(HD-SURG-2): MoE는 `slots=8`로 CTA가 이미 704~1408개라 SM 포화보다
+/// 64원소 청크 균등 배분이 우선이다(`K<=1024`: 4워프, 그 외: 8워프). AR `p8_moe`와 Verify `p8_moeg`가
+/// 같은 NW를 써서 행별 비트 동일을 유지한다.
+pub fn moe_gemv_nw(_n: usize, k: usize) -> usize {
+    if k <= 1024 { 4 } else { 8 }
 }
 
 fn push_aligned(bytes: &mut Vec<u8>, data: impl IntoIterator<Item = u8>) -> u64 {
@@ -850,10 +851,12 @@ pub struct Gemma4GpuExec<'d> {
     /// HD-P3-D: 탭 버퍼 용량(행·탭 수). 검증 그래프가 주소를 굳히므로 그래프 캡처 전에 [`Self::reserve_taps`]로 확정한다.
     tap_cap: usize,
     tap_n: usize,
-    /// HD-P3-D: GPU argmax(`embed_lmhead`)와 검증 ID 출력 버퍼, [밀집/희소][M-1] 검증 그래프(탭 층 키).
-    argmax_mod: Option<Gemma4Kernels<'d>>,
+    /// HD-P3-D + HD-SURG-1: GPU argmax 출력/중간 버퍼 및 [밀집/희소][M-1] 검증/AR 그래프(탭 층 키).
     verify_ids: Option<DeviceBuf<'d>>,
     verify_graph: [[Option<(CudaGraphExec<'d>, Vec<usize>)>; VERIFY]; 2],
+    /// HD-SURG-1: 디코드(M=1..8) 호스트 임베딩 재사용 버퍼(매 토큰 힙 할당 제거) 및 1-Pass 융합 토글(`HD_DEC_FUSE`).
+    embed_host: Vec<f32>,
+    dec_fuse: bool,
     /// HD-DEC-LONG: 장문 디코드·검증 희소 전역 어텐션 설정·버퍼와 요약 완료 타일 수([`sparse_dec`]).
     sdec: SparseDecCfg,
     sdec_lay: Option<sparse_dec::SdecLayout>,
@@ -1190,6 +1193,7 @@ impl<'d> Gemma4GpuExec<'d> {
             Some(l) => Some(alloc(l.total, "희소 디코드 버퍼")?),
             None => None,
         };
+        let embed_host = vec![0.0f32; VERIFY * cfg.hidden_size];
         Ok(Self {
             drv: driver,
             stream,
@@ -1227,7 +1231,12 @@ impl<'d> Gemma4GpuExec<'d> {
             chunk,
             batch, taps: None, tap_rows: 0, rewind_floor: 0,
             graphs: [[None, None], [None, None]],
-            tap_cap: 0, tap_n: 0, argmax_mod: None, verify_ids: None, verify_graph: Default::default(),
+            tap_cap: 0, tap_n: 0, verify_ids: None, verify_graph: Default::default(),
+            embed_host,
+            dec_fuse: !matches!(
+                std::env::var("HD_DEC_FUSE").ok().as_deref().map(str::trim),
+                Some("0") | Some("off") | Some("false")
+            ),
             sdec, sdec_lay, sdec_buf, sum_hi: 0,
         })
     }
@@ -1330,17 +1339,36 @@ impl<'d> Gemma4GpuExec<'d> {
         items: &[(&FitqMatDesc, u64)],
         m: usize,
     ) -> Result<(), String> {
+        self.run_linears_shared_opts(x, items, m, false, false)
+    }
+
+    fn run_linears_shared_opts(
+        &self,
+        x: u64,
+        items: &[(&FitqMatDesc, u64)],
+        m: usize,
+        skip_rot_out: bool,
+        pre_a8: bool,
+    ) -> Result<(), String> {
         if m > self.scratch.rows { return Err("배치 행 수 초과".into()); }
         if m > VERIFY {
             return self.chunk_linears(x, items, m, None);
         }
         if let Some((kernels, counters)) = &self.fitq2 {
-            return self.fitq2_linears(kernels, counters.as_raw(), x, items, m as u32);
+            return self.fitq2_linears(kernels, counters.as_raw(), x, items, m as u32, None);
         }
         let mut rotated: Option<&FitqMatDesc> = None;
         // HD-P3-B2: A8 버퍼에 양자화된 입력의 주소(같은 회전 입력을 쓰는 묶음에서 1회만 양자화).
         let mut quant_src: Option<u64> = None;
         let (a8_q, a8_s) = self.a8_ptrs();
+        // 묶음 전체가 A8을 쓰면 f32 lin_rot_in 출력(y)을 아무도 안 읽으므로 y=0(0-SMEM 워프 패스트패스).
+        let all_a8 = self.a8 && items.iter().all(|&(d, _)| {
+            a8_k_supported(d.k) && match plan_linear_dispatch(d) {
+                Ok(p) => matches!(p.kernel, LinearDispatchKernel::PackedGemv(_))
+                    || (p.kernel == LinearDispatchKernel::Plain8Gemv && d.data % 16 == 0),
+                Err(_) => false,
+            }
+        });
         for &(desc, y) in items {
             let plan = plan_linear_dispatch(desc)?;
             if plan.kernel == LinearDispatchKernel::Bf16Gemv {
@@ -1355,6 +1383,10 @@ impl<'d> Gemma4GpuExec<'d> {
                     LinearDispatchKernel::Plain8Gemv => desc.data % 16 == 0,
                     LinearDispatchKernel::Bf16Gemv | LinearDispatchKernel::Fitq2Mma => false,
                 };
+            if pre_a8 && use_a8 {
+                self.gemv_rotated(desc, plan, x, Some((a8_q, a8_s)), y, m, skip_rot_out)?;
+                continue;
+            }
             let x_in = if plan.rotate_in {
                 let dst = self.aux_ptr(self.aux.lin_rot_in);
                 if !rotated.is_some_and(|r| shares_rotated_input(r, desc)) {
@@ -1369,9 +1401,9 @@ impl<'d> Gemma4GpuExec<'d> {
                         ));
                     }
                     if use_a8 && desc.rot_in >= GEMMA4_A8_BLOCK {
-                        // y(f32)는 qwen4_rht_in_f32와 비트 동일 + A8 양자화 융합.
+                        let y_out = if all_a8 { 0 } else { dst };
                         self.kernels.rht_in_q8(
-                            &self.stream, x, desc.sign_in, dst, a8_q, a8_s, m, desc.k, desc.rot_in,
+                            &self.stream, x, desc.sign_in, y_out, a8_q, a8_s, m, desc.k, desc.rot_in,
                         )?;
                         quant_src = Some(dst);
                     } else {
@@ -1394,15 +1426,16 @@ impl<'d> Gemma4GpuExec<'d> {
             } else {
                 None
             };
-            self.gemv_rotated(desc, plan, x_in, a8, y, m)?;
+            self.gemv_rotated(desc, plan, x_in, a8, y, m, skip_rot_out)?;
         }
         Ok(())
     }
 
     // M=1..8 모두 같은 입력 양자화와 K 분할을 사용한다. 청크 언팩 공간은 이 구간에 비어 있다.
+    // `pre_sign`: 앞 융합 커널이 이미 A8(q, sx, sum)을 채워둔 sign_in 주소(일치하는 첫 그룹은 quant_a8 생략).
     fn fitq2_linears(
         &self, kernels: &crate::fitq2_exec::Fitq2Kernels<'_>, counters: u64,
-        x: u64, items: &[(&FitqMatDesc, u64)], m: u32,
+        x: u64, items: &[(&FitqMatDesc, u64)], m: u32, pre_sign: Option<u64>,
     ) -> Result<(), String> {
         let (q, sx) = self.a8_ptrs();
         // 31B의 o/down은 N=5376, 42타일이다. 3분할 126 CTA는 82 SM × 2 CTA 안에 들어간다.
@@ -1410,6 +1443,7 @@ impl<'d> Gemma4GpuExec<'d> {
         const TARGET_CTAS: u32 = 126;
         let work = &self.batch.work;
         let st = &self.stream;
+        let mut pre = pre_sign;
         let mut i = 0;
         while i < items.len() {
             let (d, y) = items[i];
@@ -1420,7 +1454,11 @@ impl<'d> Gemma4GpuExec<'d> {
             }
             let p = d.binding().ok_or("FITQ2 선형 바인딩 누락")?;
             let sum = sx + (m * (p.k / 128) * 4) as u64;
-            kernels.quant_a8_b128_f32(st, x, p.sign_in, q, sx, sum, m, p.k, p.rot_in)?;
+            if pre == Some(p.sign_in) {
+                pre = None;
+            } else {
+                kernels.quant_a8_b128_f32(st, x, p.sign_in, q, sx, sum, m, p.k, p.rot_in)?;
+            }
             if p.code_id == ds_core::fitq2_pack::FQ2_CODE_PLAIN8 {
                 kernels.plain8_lmhead_m16(st, &p, q, sx, y, m, 1., 0.)?;
                 continue;
@@ -1491,8 +1529,10 @@ impl<'d> Gemma4GpuExec<'d> {
         a8: Option<(u64, u64)>,
         y: u64,
         m: usize,
+        skip_rot_out: bool,
     ) -> Result<(), String> {
-        let y_dst = if plan.rotate_out {
+        let do_rot_out = plan.rotate_out && !skip_rot_out;
+        let y_dst = if do_rot_out {
             let bytes = (m as u64)
                 .checked_mul(desc.n as u64)
                 .and_then(|v| v.checked_mul(4))
@@ -1557,7 +1597,7 @@ impl<'d> Gemma4GpuExec<'d> {
                 return Err(format!("{}: FITQ1 회전 GEMV 대상이 아니다", desc.name))
             }
         }
-        if plan.rotate_out {
+        if do_rot_out {
             // rot_out=128은 워프 셔플 고속 경로, 그 외 2의 거듭제곱(26B gate/up 64)은 범용 smem FWHT.
             if desc.rot_out == 128 {
                 self.qwen
@@ -1749,6 +1789,19 @@ impl<'d> Gemma4GpuExec<'d> {
         let stream = &self.stream;
         // HD-P3-C: 앞 층 끝 잔차·norm이 만든 이 층 qkv 입력 A8(청크 Dense만).
         let mut pre_qkv: Option<(u64, u64, u64)> = None;
+        let dec_fq2_fuse = m <= VERIFY && self.dec_fuse && self.fitq2.is_some();
+        let fq2_group_sign = |items: &[&FitqMatDesc]| -> Option<(u64, usize)> {
+            let first = *items.first()?;
+            let b0 = first.binding()?;
+            if !matches!(first.kind, Gemma4LinearKind::Fitq2(_)) || !(b0.rot_in == 1 || b0.rot_in == 128) {
+                return None;
+            }
+            if items[1..].iter().all(|d| matches!(d.kind, Gemma4LinearKind::Fitq2(_)) && shares_rotated_input(first, d)) {
+                Some((b0.sign_in, b0.rot_in as usize))
+            } else {
+                None
+            }
+        };
         let mut gl = 0usize;
 
         for (li, layer) in self.layers.iter().enumerate() {
@@ -1828,8 +1881,15 @@ impl<'d> Gemma4GpuExec<'d> {
                 })?;
                 qkv.push((v_desc, v_ptr));
             }
+            // HD-SURG-2: FITQ1 디코드(M<=8)에서 q/k/v가 모두 rot_out=128이면 rht_out을 소비 커널(qk_norm/kv_fused)에 융합.
+            let fuse_qkv_rht = m <= VERIFY
+                && self.dec_fuse
+                && self.fitq2.is_none()
+                && (hd == 256 || hd == 512)
+                && qkv.iter().all(|&(d, _)| d.rot_out == 128 && d.out_signs != 0);
             match pre_qkv.take() {
                 Some(p) => self.chunk_linears(normed_ptr, &qkv, m, Some(p))?,
+                None if fuse_qkv_rht => self.run_linears_shared_opts(normed_ptr, &qkv, m, true, false)?,
                 None => self.run_linears_shared_input(normed_ptr, &qkv, m)?,
             }
             // HD-P3-C2: 청크 IMMA 경로면 질의 norm·RoPE·A8 1-Pass(f32 질의 왕복 제거).
@@ -1837,34 +1897,48 @@ impl<'d> Gemma4GpuExec<'d> {
                 && self.q_norm_rope_a8(q_ptr, layer.attention.q_norm.ptr, cos_ptr, sin_ptr, positions_ptr,
                     m, hd, n_kv, rot_pairs)?;
             if !q_ready {
-                self.kernels.qk_norm_rope(
-                    stream,
-                    q_ptr,
-                    layer.attention.q_norm.ptr,
-                    cos_ptr,
-                    sin_ptr,
-                    positions_ptr,
-                    m,
-                    n_q,
-                    hd,
-                    rot_pairs,
-                    eps,
-                )?;
+                if fuse_qkv_rht {
+                    self.kernels.qk_norm_rope_rht128(
+                        stream, q_ptr, layer.attention.q_proj.out_signs, layer.attention.q_norm.ptr,
+                        cos_ptr, sin_ptr, positions_ptr, m, n_q, hd, rot_pairs, eps,
+                    )?;
+                } else {
+                    self.kernels.qk_norm_rope(
+                        stream,
+                        q_ptr,
+                        layer.attention.q_norm.ptr,
+                        cos_ptr,
+                        sin_ptr,
+                        positions_ptr,
+                        m,
+                        n_q,
+                        hd,
+                        rot_pairs,
+                        eps,
+                    )?;
+                }
             }
             if is_global {
                 // Global `attention_k_eq_v`: raw Wk x를 그대로 캐시에 저장하고 어텐션 시 재구성.
-                self.kernels.kv_append_rawwk_i8(
-                    stream,
-                    k_ptr,
-                    slot_base,
-                    positions_ptr,
-                    m,
-                    n_kv,
-                    hd,
-                    self.cfg.max_ctx,
-                    slot.cell.cell_bytes,
-                    slot.cell.meta_offset,
-                )?;
+                if fuse_qkv_rht {
+                    self.kernels.kv_append_rawwk_rht128(
+                        stream, k_ptr, layer.attention.k_proj.out_signs, slot_base, positions_ptr,
+                        m, n_kv, hd, self.cfg.max_ctx, slot.cell.cell_bytes, slot.cell.meta_offset,
+                    )?;
+                } else {
+                    self.kernels.kv_append_rawwk_i8(
+                        stream,
+                        k_ptr,
+                        slot_base,
+                        positions_ptr,
+                        m,
+                        n_kv,
+                        hd,
+                        self.cfg.max_ctx,
+                        slot.cell.cell_bytes,
+                        slot.cell.meta_offset,
+                    )?;
+                }
                 if m > VERIFY {
                     self.tile_attention(q_ready, q_ptr, slot_base, layer.attention.k_norm.ptr, cos_ptr, sin_ptr,
                         positions_ptr, attn_ptr, m, hd, n_kv, slot, None, logits_rows > 0)?;
@@ -1892,9 +1966,8 @@ impl<'d> Gemma4GpuExec<'d> {
                 }
                 gl += 1;
             } else {
-                // HD-PF-2000: 청크(M>8)는 K norm·RoPE + V unit norm + INT8 셀 기록을 1-Pass로(같은 식·같은 바이트,
-                // HD_KV_FUSE=0이면 기존 3커널).
-                let fuse = m > VERIFY && hd == 256 && std::env::var("HD_KV_FUSE").as_deref() != Ok("0");
+                // HD-PF-2000 + HD-SURG-1: K norm·RoPE + V unit norm + INT8 셀 기록 1-Pass(청크·디코드 공통, 비트 동일).
+                let fuse = hd == 256 && std::env::var("HD_KV_FUSE").as_deref() != Ok("0");
                 if !fuse {
                     self.kernels.qk_norm_rope(
                         stream,
@@ -1927,7 +2000,14 @@ impl<'d> Gemma4GpuExec<'d> {
                     Some(t) => (t - self.kv_pos as u64 * cell, i32::MAX as usize),
                     None => (slot_base, slot.capacity),
                 };
-                if fuse {
+                if fuse_qkv_rht {
+                    let sg_v = layer.attention.v_proj.as_ref().map_or(0, |v| v.out_signs);
+                    self.kernels.kv_swa_fused_rht128(
+                        stream, k_ptr, v_ptr, layer.attention.k_proj.out_signs, sg_v,
+                        layer.attention.k_norm.ptr, cos_ptr, sin_ptr, dst, positions_ptr,
+                        m, n_kv, rot_pairs, ring_len, cell, vo, meta, eps,
+                    )?;
+                } else if fuse {
                     let (kn, mi, nki, rpi, rl) = (layer.attention.k_norm.ptr, m as i32, n_kv as i32, rot_pairs as i32,
                         ring_len as i32);
                     let (cb, vo64, mo) = (cell as i64, vo as i64, meta as i64);
@@ -1980,7 +2060,17 @@ impl<'d> Gemma4GpuExec<'d> {
                     )?;
                 }
             }
-            self.run_linear(&layer.attention.o_proj, attn_ptr, branch_ptr, m)?;
+            let fuse_o_rht = m <= VERIFY
+                && self.dec_fuse
+                && self.fitq2.is_none()
+                && (h == 2816 || h == 3840)
+                && layer.attention.o_proj.rot_out == 128
+                && layer.attention.o_proj.out_signs != 0;
+            if fuse_o_rht {
+                self.run_linears_shared_opts(attn_ptr, &[(&layer.attention.o_proj, branch_ptr)], m, true, false)?;
+            } else {
+                self.run_linear(&layer.attention.o_proj, attn_ptr, branch_ptr, m)?;
+            }
             // post_attention residual + pre_feedforward_layernorm(dense/MoE 공통) 융합.
             // HD-P3-C: 청크 Dense 1-Pass FFN이면 gate 입력 A8까지 이 커널이 낸다(normed f32 왕복·row_a8 제거).
             let ffn_pre = if m > VERIFY
@@ -1998,6 +2088,13 @@ impl<'d> Gemma4GpuExec<'d> {
                     &layer.mlp.gate_proj,
                     m,
                 )?)
+            } else if fuse_o_rht {
+                self.kernels.res_norm_rht128(
+                    stream, branch_ptr, layer.attention.o_proj.out_signs,
+                    layer.post_attention_layernorm.ptr, x_ptr, 0, x_ptr,
+                    layer.pre_feedforward_layernorm.ptr, normed_ptr, h, eps, m,
+                )?;
+                None
             } else {
                 self.kernels.residual_norm(
                     stream,
@@ -2018,19 +2115,76 @@ impl<'d> Gemma4GpuExec<'d> {
             match &layer.moe {
                 None => {
                     let inter = self.cfg.dense_inter;
+                    let fuse_dn_rht = m <= VERIFY
+                        && self.dec_fuse
+                        && self.fitq2.is_none()
+                        && (h == 2816 || h == 3840)
+                        && layer.mlp.down_proj.rot_out == 128
+                        && layer.mlp.down_proj.out_signs != 0;
                     // HD-P3-C: 청크는 gate/up → down 입력 A8까지 1-Pass(조건 밖이면 기존 경로).
                     if !(m > VERIFY && self.chunk_ffn(normed_ptr, &layer.mlp, gate_up_ptr, branch_ptr, m, ffn_pre)?) {
-                        self.run_linears_shared_input(
-                            normed_ptr,
-                            &[
-                                (&layer.mlp.gate_proj, gate_up_ptr),
-                                (&layer.mlp.up_proj, gate_up_ptr + (m * inter * 4) as u64),
-                            ],
-                            m,
-                        )?;
-                        self.kernels
-                            .geglu(stream, gate_up_ptr, gate_up_ptr + (m * inter * 4) as u64, ffn_act_ptr, m * inter)?;
-                        self.run_linear(&layer.mlp.down_proj, ffn_act_ptr, branch_ptr, m)?;
+                        let gu_items = [
+                            (&layer.mlp.gate_proj, gate_up_ptr),
+                            (&layer.mlp.up_proj, gate_up_ptr + (m * inter * 4) as u64),
+                        ];
+                        // HD-SURG-2: 12B FITQ1 Dense MLP 4커널→1커널(rht_out(128)×2 + GeGLU + rht_in_q8(down, 1024)).
+                        let fuse_rht128_1024 = m <= VERIFY
+                            && self.dec_fuse
+                            && self.a8
+                            && self.fitq2.is_none()
+                            && inter % 1024 == 0
+                            && a8_k_supported(layer.mlp.down_proj.k)
+                            && layer.mlp.gate_proj.rot_out == 128
+                            && layer.mlp.up_proj.rot_out == 128
+                            && layer.mlp.down_proj.rot_in == 1024
+                            && (matches!(layer.mlp.down_proj.kind, Gemma4LinearKind::Packed(_))
+                                || (layer.mlp.down_proj.kind == Gemma4LinearKind::Plain8 && layer.mlp.down_proj.data % 16 == 0));
+                        let fuse_rht128 = !fuse_rht128_1024
+                            && m <= VERIFY
+                            && self.dec_fuse
+                            && self.fitq2.is_none()
+                            && inter % 128 == 0
+                            && layer.mlp.gate_proj.rot_out == 128
+                            && layer.mlp.up_proj.rot_out == 128;
+                        if fuse_rht128_1024 {
+                            self.run_linears_shared_opts(normed_ptr, &gu_items, m, true, false)?;
+                            let (a8_q, a8_s) = self.a8_ptrs();
+                            self.kernels.geglu_rht128_in1024_q8(
+                                stream, gate_up_ptr, gate_up_ptr + (m * inter * 4) as u64,
+                                layer.mlp.gate_proj.out_signs, layer.mlp.up_proj.out_signs,
+                                layer.mlp.down_proj.sign_in, a8_q, a8_s, inter, m,
+                            )?;
+                            self.run_linears_shared_opts(ffn_act_ptr, &[(&layer.mlp.down_proj, branch_ptr)], m, fuse_dn_rht, true)?;
+                        } else if fuse_rht128 {
+                            self.run_linears_shared_opts(normed_ptr, &gu_items, m, true, false)?;
+                            self.kernels.geglu_rht128(
+                                stream, gate_up_ptr, gate_up_ptr + (m * inter * 4) as u64,
+                                layer.mlp.gate_proj.out_signs, layer.mlp.up_proj.out_signs,
+                                ffn_act_ptr, inter, m,
+                            )?;
+                            self.run_linears_shared_opts(ffn_act_ptr, &[(&layer.mlp.down_proj, branch_ptr)], m, fuse_dn_rht, false)?;
+                        } else {
+                            self.run_linears_shared_input(normed_ptr, &gu_items, m)?;
+                            if dec_fq2_fuse && inter % 128 == 0 {
+                                if let Some((sig, rot)) = fq2_group_sign(&[&layer.mlp.down_proj]) {
+                                    let (q, sx) = self.a8_ptrs();
+                                    let sum = sx + (m * (inter / 128) * 4) as u64;
+                                    self.kernels.geglu_q128(
+                                        stream, gate_up_ptr, gate_up_ptr + (m * inter * 4) as u64,
+                                        sig, q, sx, sum, inter, rot, m,
+                                    )?;
+                                    let (kernels, counters) = self.fitq2.as_ref().ok_or("FITQ2 누락")?;
+                                    self.fitq2_linears(kernels, counters.as_raw(), ffn_act_ptr, &[(&layer.mlp.down_proj, branch_ptr)], m as u32, Some(sig))?;
+                                } else {
+                                    self.kernels.geglu(stream, gate_up_ptr, gate_up_ptr + (m * inter * 4) as u64, ffn_act_ptr, m * inter)?;
+                                    self.run_linear(&layer.mlp.down_proj, ffn_act_ptr, branch_ptr, m)?;
+                                }
+                            } else {
+                                self.kernels
+                                    .geglu(stream, gate_up_ptr, gate_up_ptr + (m * inter * 4) as u64, ffn_act_ptr, m * inter)?;
+                                self.run_linears_shared_opts(ffn_act_ptr, &[(&layer.mlp.down_proj, branch_ptr)], m, fuse_dn_rht, false)?;
+                            }
+                        }
                     }
                     // HD-P3-C: 다음 층 qkv가 회전 입력을 공유하면 그 A8까지 낸다(마지막 층·MoE 제외).
                     let next_qkv = self.layers.get(li + 1).filter(|nl| {
@@ -2052,6 +2206,12 @@ impl<'d> Gemma4GpuExec<'d> {
                             &nl.attention.q_proj,
                             m,
                         )?);
+                    } else if fuse_dn_rht {
+                        self.kernels.res_norm_rht128(
+                            stream, branch_ptr, layer.mlp.down_proj.out_signs,
+                            layer.post_feedforward_layernorm.ptr, x_ptr,
+                            layer.layer_scalar.ptr, x_ptr, next_norm, normed_ptr, h, eps, m,
+                        )?;
                     } else {
                         self.kernels.residual_norm(
                             stream,
@@ -2085,31 +2245,65 @@ impl<'d> Gemma4GpuExec<'d> {
 
                     // Dense 분기: pre_feedforward_layernorm(post-attn residual에서 융합) -> MLP -> post_ffn_1 -> branch_tmp.
                     let dense_inter = self.cfg.dense_inter;
-                    self.run_linears_shared_input(
-                        normed_ptr,
-                        &[
-                            (&layer.mlp.gate_proj, gate_up_ptr),
-                            (&layer.mlp.up_proj, gate_up_ptr + (m * dense_inter * 4) as u64),
-                        ],
-                        m,
-                    )?;
-                    self.kernels.geglu(stream, gate_up_ptr, gate_up_ptr + (m * dense_inter * 4) as u64, ffn_act_ptr, m * dense_inter)?;
-                    // 원시 Dense MLP 출력은 moe_tmp_h에 두고, post_ffn_1 결과를 branch_tmp에 보관.
-                    self.run_linear(&layer.mlp.down_proj, ffn_act_ptr, moe_tmp_ptr, m)?;
+                    let gu_items = [
+                        (&layer.mlp.gate_proj, gate_up_ptr),
+                        (&layer.mlp.up_proj, gate_up_ptr + (m * dense_inter * 4) as u64),
+                    ];
+                    let fuse_moe_dn_rht = m <= VERIFY
+                        && self.dec_fuse
+                        && self.fitq2.is_none()
+                        && h == 2816
+                        && layer.mlp.down_proj.rot_out == 128
+                        && layer.mlp.down_proj.out_signs != 0;
+                    // HD-SURG-2: 26B Dense MLP 4커널→1커널(rht_out(64)×2 + GeGLU + rht_in_q8(down, 64)).
+                    let fuse_rht64 = m <= VERIFY
+                        && self.dec_fuse
+                        && self.a8
+                        && self.fitq2.is_none()
+                        && dense_inter % 64 == 0
+                        && a8_k_supported(layer.mlp.down_proj.k)
+                        && layer.mlp.gate_proj.rot_out == 64
+                        && layer.mlp.up_proj.rot_out == 64
+                        && layer.mlp.down_proj.rot_in == 64
+                        && (matches!(layer.mlp.down_proj.kind, Gemma4LinearKind::Packed(_))
+                            || (layer.mlp.down_proj.kind == Gemma4LinearKind::Plain8 && layer.mlp.down_proj.data % 16 == 0));
+                    if fuse_rht64 {
+                        self.run_linears_shared_opts(normed_ptr, &gu_items, m, true, false)?;
+                        let (a8_q, a8_s) = self.a8_ptrs();
+                        self.kernels.geglu_rht64_q8(
+                            stream, gate_up_ptr, gate_up_ptr + (m * dense_inter * 4) as u64,
+                            layer.mlp.gate_proj.out_signs, layer.mlp.up_proj.out_signs,
+                            layer.mlp.down_proj.sign_in, a8_q, a8_s, dense_inter, m,
+                        )?;
+                        self.run_linears_shared_opts(ffn_act_ptr, &[(&layer.mlp.down_proj, moe_tmp_ptr)], m, fuse_moe_dn_rht, true)?;
+                    } else {
+                        self.run_linears_shared_input(normed_ptr, &gu_items, m)?;
+                        self.kernels.geglu(stream, gate_up_ptr, gate_up_ptr + (m * dense_inter * 4) as u64, ffn_act_ptr, m * dense_inter)?;
+                        // 원시 Dense MLP 출력은 moe_tmp_h에 두고, post_ffn_1 결과를 branch_tmp에 보관.
+                        self.run_linears_shared_opts(ffn_act_ptr, &[(&layer.mlp.down_proj, moe_tmp_ptr)], m, fuse_moe_dn_rht, false)?;
+                    }
                     // HD-P3-B 융합(비트 동일): post_ffn_1(moe_tmp → branch) + router_prep(x → normed)
                     // + pre_feedforward_layernorm_2(x → moe_tmp, 전문가 입력).
-                    self.kernels.moe_pre(
-                        stream,
-                        moe_tmp_ptr,
-                        x_ptr,
-                        moe.post_feedforward_layernorm_1.ptr,
-                        moe.router.scale.ptr,
-                        moe.pre_feedforward_layernorm_2.ptr,
-                        branch_ptr,
-                        normed_ptr,
-                        h,
-                        eps, m,
-                    )?;
+                    if fuse_moe_dn_rht {
+                        self.kernels.moe_pre_rht128_n11(
+                            stream, moe_tmp_ptr, layer.mlp.down_proj.out_signs, x_ptr,
+                            moe.post_feedforward_layernorm_1.ptr, moe.router.scale.ptr,
+                            moe.pre_feedforward_layernorm_2.ptr, branch_ptr, normed_ptr, eps, m,
+                        )?;
+                    } else {
+                        self.kernels.moe_pre(
+                            stream,
+                            moe_tmp_ptr,
+                            x_ptr,
+                            moe.post_feedforward_layernorm_1.ptr,
+                            moe.router.scale.ptr,
+                            moe.pre_feedforward_layernorm_2.ptr,
+                            branch_ptr,
+                            normed_ptr,
+                            h,
+                            eps, m,
+                        )?;
+                    }
                     // Extra guard: ExactBf16 router도 무회전이지만 plan 경유를 강제한다.
                     let router_plan = plan_linear_dispatch(&moe.router.proj)?;
                     if !router_plan.direct_out {
@@ -2158,7 +2352,7 @@ impl<'d> Gemma4GpuExec<'d> {
                         }
                         if gu_a8 {
                             self.kernels.rht_in_q8(
-                                stream, moe_tmp_ptr, d.gu_sign_in, lin_rot_in_ptr, a8_q, a8_s, m, d.gu_k, d.gu_rot_in,
+                                stream, moe_tmp_ptr, d.gu_sign_in, 0, a8_q, a8_s, m, d.gu_k, d.gu_rot_in,
                             )?;
                             let tb = (d.gu.streams, d.gu.s_row, d.gu.tier, d.gu.unit);
                             let grouped = match grp {
@@ -3639,12 +3833,11 @@ mod tests {
 
     #[test]
     fn moe_gemv_nw_follows_single_gemv_rule_capped_at_16() {
-        // 26B 실측 형상: gate_up 1408x2816 → 16, down 2816x704 → 8 (단일 GEMV packed_nw와 동일 → 비트 동일).
-        assert_eq!(moe_gemv_nw(1408, 2816), packed_nw(1408, 2816));
-        assert_eq!(moe_gemv_nw(1408, 2816), 16);
-        assert_eq!(moe_gemv_nw(2816, 704), 8);
-        assert_eq!(packed_nw(1024, 2048), 32);
-        assert_eq!(moe_gemv_nw(1024, 2048), 16); // moe 커널에 w32 없음
+        // 26B 실측 형상(slots=8): gate_up 1408x2816 → 8, down 2816x704 → 4 (AR·Verify 동일 NW).
+        assert_eq!(moe_gemv_nw(1408, 2816), 8);
+        assert_eq!(moe_gemv_nw(2816, 704), 4);
+        assert_eq!(crate::qwen4_fitq_gpu::packed_nw(1024, 2048), 32);
+        assert_eq!(moe_gemv_nw(1024, 2048), 8);
     }
 
     #[test]

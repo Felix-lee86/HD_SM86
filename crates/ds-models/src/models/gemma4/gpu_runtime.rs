@@ -526,6 +526,31 @@ impl Gemma4GpuRuntime {
         on_text: &mut F,
     ) -> Result<()> {
         let mut pos = ids.len();
+        if !sampled && masker.is_none() {
+            // HD-SURG-1: 순수 greedy AR은 GPU 2-Pass argmax + M=1 CUDA Graph(1.05MB 로짓 D2H 제거).
+            let mut tok = argmax_first(&logits);
+            drop(logits);
+            loop {
+                if is_cancelled() {
+                    st.cancelled = true;
+                    return Ok(());
+                }
+                if !emit_token(&self.tokenizer, st, tok, on_text)? {
+                    return Ok(());
+                }
+                if pos + 1 >= self.max_ctx {
+                    st.ctx_full = true;
+                    return Ok(());
+                }
+                let t = Instant::now();
+                tok = self.exec.verify_greedy(&[tok], pos, None).map_err(gpu)?[0];
+                st.engine_secs += t.elapsed().as_secs_f64();
+                st.rounds += 1;
+                self.kv_tokens.push(tok);
+                pos += 1;
+                *hi = (*hi).max(pos);
+            }
+        }
         loop {
             if is_cancelled() {
                 st.cancelled = true;

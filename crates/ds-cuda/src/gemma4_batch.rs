@@ -1188,27 +1188,30 @@ impl<'d> Gemma4GpuExec<'d> {
             }
             self.reserve_taps(VERIFY, ids.len())?;
         }
-        if self.argmax_mod.is_none() {
-            self.argmax_mod = Some(Gemma4Kernels::load_module(self.drv, "embed_lmhead")?);
-        }
         if self.verify_ids.is_none() {
-            self.verify_ids = Some(self.drv.mem_alloc(256).map_err(|e| e.to_string())?);
+            // [0..32]: out_ids[8], [256..2304]: part_v[8*64], [2304..4352]: part_i[8*64]
+            self.verify_ids = Some(self.drv.mem_alloc(4608).map_err(|e| e.to_string())?);
         }
         let h = self.cfg.hidden_size;
-        let mut pos = Vec::with_capacity(4 * m);
+        let mut pos_buf = [0u8; 4 * VERIFY];
         for i in 0..m {
-            pos.extend_from_slice(&((start_pos + i) as i32).to_le_bytes());
+            pos_buf[4 * i..4 * i + 4].copy_from_slice(&((start_pos + i) as i32).to_le_bytes());
         }
         let sqrt_h = (h as f32).sqrt();
-        let mut emb = vec![0f32; m * h];
+        if self.embed_host.len() < m * h {
+            self.embed_host.resize(m * h, 0.0);
+        }
         for (i, &token) in tokens.iter().enumerate() {
-            self.embed_row(token, sqrt_h, &mut emb[i * h..(i + 1) * h])?;
+            let mut row = std::mem::take(&mut self.embed_host);
+            let res = self.embed_row(token, sqrt_h, &mut row[i * h..(i + 1) * h]);
+            self.embed_host = row;
+            res?;
         }
         self.drv
-            .memcpy_h2d_async_at(self.aux_ptr(self.aux.positions_dev), &pos, &self.stream)
+            .memcpy_h2d_async_at(self.aux_ptr(self.aux.positions_dev), &pos_buf[..4 * m], &self.stream)
             .map_err(|e| e.to_string())?;
         self.drv
-            .memcpy_h2d_async_at(self.scratch_ptr(self.scratch.x), f32_bytes(&emb), &self.stream)
+            .memcpy_h2d_async_at(self.scratch_ptr(self.scratch.x), f32_bytes(&self.embed_host[..m * h]), &self.stream)
             .map_err(|e| e.to_string())?;
         self.kv_pos = start_pos;
         let tap_arg = taps.map(|t| (t, 0usize));
@@ -1216,7 +1219,9 @@ impl<'d> Gemma4GpuExec<'d> {
         self.sdec_invalidate(start_pos);
         let sparse = self.sdec_prepare(start_pos, end - 1)?;
         let si = usize::from(sparse.on());
-        let cached = self.use_graph && (4..=VERIFY).contains(&m) && taps.is_some() && sparse != SdecMode::Mixed;
+        let cached = self.use_graph
+            && ((m == 1 && taps.is_none()) || ((4..=VERIFY).contains(&m) && taps.is_some()))
+            && sparse != SdecMode::Mixed;
         if cached {
             let key = taps.unwrap_or(&[]).to_vec();
             if self.verify_graph[si][m - 1].as_ref().map_or(true, |(_, k)| *k != key) {
@@ -1244,20 +1249,19 @@ impl<'d> Gemma4GpuExec<'d> {
             .memcpy_d2h_async_at(&mut raw[..4 * m], ids_dev, &self.stream)
             .map_err(|e| e.to_string())?;
         self.stream.synchronize().map_err(|e| e.to_string())?;
-        drop(emb);
         self.kv_pos = end;
         self.tap_rows = if taps.is_some() { m } else { 0 };
         self.rewind_floor = start_pos + 1;
         Ok(raw[..4 * m].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
     }
 
-    /// 검증 로짓 행별 argmax(`enqueue_rows`가 쓴 로짓 버퍼: M>1이면 공용 작업 공간, M=1이면 스크래치).
+    /// 검증 로짓 행별 argmax(HD-SURG-1: 64블록 2-Pass 병렬 argmax, `M=1..8` 공용).
     fn enqueue_argmax(&self, m: usize) -> Result<(), String> {
         let logits = if m > 1 { self.batch.work.as_raw() } else { self.scratch_ptr(self.scratch.logits) };
-        let out = self.verify_ids.as_ref().ok_or("검증 ID 버퍼 없음")?.as_raw();
-        let k = self.argmax_mod.as_ref().ok_or("argmax 모듈 없음")?;
-        let (ld, vocab, rows) = (self.cfg.vocab_size as u32, self.cfg.vocab_size as u32, m as i32);
-        unsafe { k.launch("argmax_f32_kernel", plan(m, 1, 256), &self.stream, &mut kargs![logits, ld, vocab, out, rows]) }
+        let base = self.verify_ids.as_ref().ok_or("검증 ID 버퍼 없음")?.as_raw();
+        let (part_v, part_i) = (base + 256, base + 2304);
+        let vocab = self.cfg.vocab_size as u32;
+        self.kernels.argmax_2pass(&self.stream, logits, vocab, vocab, base, part_v, part_i, m)
     }
 
     /// HD-P3-D: [`Self::prefill_tokens`]와 같은 분할(청크/M=1)·같은 커널로 프리필하면서 위치 `tap_from` 이후 행의

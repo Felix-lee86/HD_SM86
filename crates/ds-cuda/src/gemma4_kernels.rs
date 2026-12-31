@@ -1239,6 +1239,271 @@ impl<'d> Gemma4Kernels<'d> {
         self.attn_splitkv_reduce(stream, partial, out_f32, positions, m, n_q, GEMMA4_HEAD_DIM_SWA, sliding_window)
     }
 
+    /// HD-SURG-1: 64블록 2-Pass GPU argmax(`gemma4_argmax_s1_f32` + `gemma4_argmax_s2_f32`).
+    /// `out_ids`는 `m*4` B, `part_v`는 `m*64*4` B, `part_i`는 `m*64*4` B(전부 4B 정렬).
+    #[allow(clippy::too_many_arguments)]
+    pub fn argmax_2pass(
+        &self,
+        stream: &CudaStream<'_>,
+        logits: u64,
+        ld: u32,
+        vocab: u32,
+        out_ids: u64,
+        part_v: u64,
+        part_i: u64,
+        m: usize,
+    ) -> Result<(), String> {
+        const NBLK: u32 = 64;
+        ensure_dim("M", m)?;
+        check_f32_ptr("logits", logits)?;
+        check_device_ptr("out_ids", out_ids, 4)?;
+        check_f32_ptr("part_v", part_v)?;
+        check_device_ptr("part_i", part_i, 4)?;
+        let rows = to_i32("M", m)?;
+        let nblki = NBLK as i32;
+        let p1 = Gemma4LaunchPlan { grid: [NBLK, to_u32("M", m)?, 1], block: 256, smem: 0 };
+        let mut a1 = kargs![logits, ld, vocab, part_v, part_i, rows];
+        unsafe { self.launch("gemma4_argmax_s1_f32", p1, stream, &mut a1)? };
+        let p2 = Gemma4LaunchPlan { grid: [to_u32("M", m)?, 1, 1], block: 64, smem: 0 };
+        let mut a2 = kargs![part_v, part_i, out_ids, nblki, rows];
+        unsafe { self.launch("gemma4_argmax_s2_f32", p2, stream, &mut a2) }
+    }
+
+    /// HD-SURG-1: 31B FITQ2 GeGLU + RHT-128 + A8(b128) 1-Pass(`gemma4_geglu_q128_f32`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn geglu_q128(
+        &self,
+        stream: &CudaStream<'_>,
+        gate: u64,
+        up: u64,
+        sign_in: u64,
+        a: u64,
+        scales: u64,
+        sums: u64,
+        k: usize,
+        rot_in: usize,
+        m: usize,
+    ) -> Result<(), String> {
+        if k == 0 || k % 128 != 0 || !(rot_in == 1 || rot_in == 128) {
+            return Err(format!("geglu_q128: K {k}/rot_in {rot_in} 부적합"));
+        }
+        ensure_dim("M", m)?;
+        let (ki, ri) = (to_i32("K", k)?, to_i32("rot_in", rot_in)?);
+        let plan = Gemma4LaunchPlan { grid: [to_u32("K/128", k / 128)?, to_u32("M", m)?, 1], block: 32, smem: 0 };
+        let mut p = kargs![gate, up, sign_in, a, scales, sums, ki, ri];
+        unsafe { self.launch("gemma4_geglu_q128_f32", plan, stream, &mut p) }
+    }
+
+    /// HD-SURG-2: 12B FITQ1 Dense MLP 3커널→1커널(rht_out(gate,128)+rht_out(up,128)+GeGLU).
+    #[allow(clippy::too_many_arguments)]
+    pub fn geglu_rht128(
+        &self,
+        stream: &CudaStream<'_>,
+        gate_rot: u64,
+        up_rot: u64,
+        sg_g: u64,
+        sg_u: u64,
+        out: u64,
+        inter: usize,
+        m: usize,
+    ) -> Result<(), String> {
+        if inter == 0 || inter % 128 != 0 {
+            return Err(format!("geglu_rht128: inter {inter} 부적합"));
+        }
+        ensure_dim("M", m)?;
+        let ii = to_i32("inter", inter)?;
+        let plan = Gemma4LaunchPlan { grid: [to_u32("inter/128", inter / 128)?, to_u32("M", m)?, 1], block: 32, smem: 0 };
+        let mut p = kargs![gate_rot, up_rot, sg_g, sg_u, out, ii];
+        unsafe { self.launch("gemma4_geglu_rht128_f32", plan, stream, &mut p) }
+    }
+
+    /// HD-SURG-2: 12B Dense MLP 4커널→1커널(rht_out(128)×2 + GeGLU + rht_in_q8(down, 1024)).
+    #[allow(clippy::too_many_arguments)]
+    pub fn geglu_rht128_in1024_q8(
+        &self,
+        stream: &CudaStream<'_>,
+        gate_rot: u64,
+        up_rot: u64,
+        sg_g: u64,
+        sg_u: u64,
+        sg_dn: u64,
+        xq: u64,
+        xs: u64,
+        inter: usize,
+        m: usize,
+    ) -> Result<(), String> {
+        if inter == 0 || inter % 1024 != 0 {
+            return Err(format!("geglu_rht128_in1024_q8: inter {inter} 부적합"));
+        }
+        ensure_dim("M", m)?;
+        let ii = to_i32("inter", inter)?;
+        let plan = Gemma4LaunchPlan { grid: [to_u32("inter/1024", inter / 1024)?, to_u32("M", m)?, 1], block: 256, smem: 0 };
+        let mut p = kargs![gate_rot, up_rot, sg_g, sg_u, sg_dn, xq, xs, ii];
+        unsafe { self.launch("gemma4_geglu_rht128_in1024_q8", plan, stream, &mut p) }
+    }
+
+    /// HD-SURG-2: q_proj rht_out(128) + q_norm + RoPE 1-Pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_rope_rht128(
+        &self,
+        stream: &CudaStream<'_>,
+        qk: u64,
+        out_signs: u64,
+        norm_w_bf16: u64,
+        cos_compact: u64,
+        sin_compact: u64,
+        positions: u64,
+        m: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rot_pairs: usize,
+        eps: f32,
+    ) -> Result<(), String> {
+        let plan = plan_qk_norm_rope(m, n_heads, head_dim, rot_pairs)?;
+        let (mi, nhi, hdi, rpi) = (
+            to_i32("M", m)?, to_i32("n_heads", n_heads)?,
+            to_i32("head_dim", head_dim)?, to_i32("rot_pairs", rot_pairs)?,
+        );
+        let mut p = kargs![qk, out_signs, norm_w_bf16, cos_compact, sin_compact, positions, mi, nhi, hdi, rpi, eps];
+        unsafe { self.launch("gemma4_qk_norm_rope_rht128_f32", plan, stream, &mut p) }
+    }
+
+    /// HD-SURG-2: SWA K/V rht_out(128) + norm/RoPE + INT8 KV append 1-Pass(sg_k/sg_v=0이면 패스스루).
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_swa_fused_rht128(
+        &self,
+        stream: &CudaStream<'_>,
+        k_f32: u64,
+        v_f32: u64,
+        sg_k: u64,
+        sg_v: u64,
+        kn: u64,
+        cos_compact: u64,
+        sin_compact: u64,
+        dst: u64,
+        positions: u64,
+        m: usize,
+        n_kv: usize,
+        rot_pairs: usize,
+        ring_len: usize,
+        cell: u64,
+        vo: u64,
+        mo: u64,
+        eps: f32,
+    ) -> Result<(), String> {
+        let (mi, nki, rpi, rl) = (
+            to_i32("M", m)?, to_i32("n_kv", n_kv)?,
+            to_i32("rot_pairs", rot_pairs)?, to_i32("ring_len", ring_len)?,
+        );
+        let (cb, vo64, mo64) = (to_i64("cell", cell)?, to_i64("vo", vo)?, to_i64("mo", mo)?);
+        let plan = Gemma4LaunchPlan { grid: [to_u32("grid", (m * n_kv * 2).div_ceil(4))?, 1, 1], block: 128, smem: 0 };
+        let mut p = kargs![k_f32, v_f32, sg_k, sg_v, kn, cos_compact, sin_compact, dst, positions, mi, nki, rpi, rl, cb, vo64, mo64, eps];
+        unsafe { self.launch("gemma4_kv_swa_fused_rht128_i8", plan, stream, &mut p) }
+    }
+
+    /// HD-SURG-2: Global raw Wk rht_out(128) + INT8 KV append 1-Pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_append_rawwk_rht128(
+        &self,
+        stream: &CudaStream<'_>,
+        raw_k_rot: u64,
+        sg_k: u64,
+        kv_slot_base: u64,
+        positions: u64,
+        m: usize,
+        n_kv: usize,
+        head_dim: usize,
+        capacity: usize,
+        cell_bytes: u64,
+        meta_offset: u64,
+    ) -> Result<(), String> {
+        let (mi, nki, hdi, cap) = (
+            to_i32("M", m)?, to_i32("n_kv", n_kv)?,
+            to_i32("head_dim", head_dim)?, to_i32("capacity", capacity)?,
+        );
+        let (cb, mo) = (to_i64("cell", cell_bytes)?, to_i64("meta", meta_offset)?);
+        let plan = Gemma4LaunchPlan {
+            grid: [to_u32("chunks", (n_kv * head_dim) / 128)?, to_u32("M", m)?, 1],
+            block: 32,
+            smem: 0,
+        };
+        let mut p = kargs![raw_k_rot, sg_k, kv_slot_base, positions, mi, nki, hdi, cap, cb, mo];
+        unsafe { self.launch("gemma4_kv_append_rawwk_rht128_i8", plan, stream, &mut p) }
+    }
+
+    /// HD-SURG-2: o_proj/mlp.down rht_out(128) + residual_norm 1-Pass(H=2816/3840 전용).
+    #[allow(clippy::too_many_arguments)]
+    pub fn res_norm_rht128(
+        &self,
+        stream: &CudaStream<'_>,
+        x_rot: u64,
+        out_signs: u64,
+        w_bf16: u64,
+        res: u64,
+        ls_opt: u64,
+        out: u64,
+        w2_opt: u64,
+        y2: u64,
+        h: usize,
+        eps: f32,
+        m: usize,
+    ) -> Result<(), String> {
+        let name = match h {
+            2816 => "gemma4_res_norm_rht128_n11",
+            3840 => "gemma4_res_norm_rht128_n15",
+            _ => return Err(format!("res_norm_rht128: 미지원 H={h}")),
+        };
+        let plan = Gemma4LaunchPlan { grid: [to_u32("M", m)?, 1, 1], block: 256, smem: 0 };
+        let mut p = kargs![x_rot, out_signs, w_bf16, res, ls_opt, out, w2_opt, y2, eps];
+        unsafe { self.launch(name, plan, stream, &mut p) }
+    }
+
+    /// HD-SURG-2: 26B mlp.down rht_out(128) + moe_pre 1-Pass(H=2816 전용).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_pre_rht128_n11(
+        &self,
+        stream: &CudaStream<'_>,
+        dense_rot_expert_in: u64,
+        out_signs: u64,
+        x: u64,
+        w_pf1: u64,
+        router_scale: u64,
+        w_pre2: u64,
+        branch: u64,
+        router_in: u64,
+        eps: f32,
+        m: usize,
+    ) -> Result<(), String> {
+        let plan = Gemma4LaunchPlan { grid: [to_u32("M", m)?, 1, 1], block: 256, smem: 0 };
+        let mut p = kargs![dense_rot_expert_in, out_signs, x, w_pf1, router_scale, w_pre2, branch, router_in, eps];
+        unsafe { self.launch("gemma4_moe_pre_rht128_n11", plan, stream, &mut p) }
+    }
+
+    /// HD-SURG-2: 26B FITQ1 Dense MLP 4커널→1커널(rht_out(gate,64)+rht_out(up,64)+GeGLU+rht_in_q8(down,64)).
+    #[allow(clippy::too_many_arguments)]
+    pub fn geglu_rht64_q8(
+        &self,
+        stream: &CudaStream<'_>,
+        gate_rot: u64,
+        up_rot: u64,
+        sg_g: u64,
+        sg_u: u64,
+        sg_dn: u64,
+        xq: u64,
+        xs: u64,
+        inter: usize,
+        m: usize,
+    ) -> Result<(), String> {
+        if inter == 0 || inter % 64 != 0 {
+            return Err(format!("geglu_rht64_q8: inter {inter} 부적합"));
+        }
+        ensure_dim("M", m)?;
+        let ii = to_i32("inter", inter)?;
+        let plan = Gemma4LaunchPlan { grid: [to_u32("inter/64", inter / 64)?, to_u32("M", m)?, 1], block: 32, smem: 0 };
+        let mut p = kargs![gate_rot, up_rot, sg_g, sg_u, sg_dn, xq, xs, ii];
+        unsafe { self.launch("gemma4_geglu_rht64_q8_f32", plan, stream, &mut p) }
+    }
+
     /// Split-KV 축약(부분합 커널 직후 같은 스트림). `window=0`이면 Global 키 범위.
     #[allow(clippy::too_many_arguments)]
     fn attn_splitkv_reduce(
@@ -1603,10 +1868,32 @@ impl<'d> Gemma4Kernels<'d> {
         ensure_dim("m", m)?;
         check_f32_ptr("x", x)?;
         check_device_ptr("sign_bits", sign_bits, 4)?;
-        check_f32_ptr("y", y)?;
+        check_opt_device_ptr("y", y, 4)?;
         check_device_ptr("xq", xq, 16)?;
         check_device_ptr("xs", xs, 8)?;
-        let (ki, roti, scale) = (to_i32("K", k)?, to_i32("rot", rot)?, 1.0f32 / (rot as f32).sqrt());
+        let ki = to_i32("K", k)?;
+        // HD-SURG-2: y==0(A8 전용) + rot 64/256/4096/8192은 워프 패스트패스(비트 동일).
+        if y == 0 && rot == 256 {
+            let plan = Gemma4LaunchPlan { grid: [to_u32("K/256", k / 256)?, to_u32("m", m)?, 1], block: 32, smem: 0 };
+            let mut p = kargs![x, sign_bits, xq, xs, ki];
+            return unsafe { self.launch("gemma4_rht_in_q8_w256", plan, stream, &mut p) };
+        }
+        if y == 0 && rot == 64 {
+            let plan = Gemma4LaunchPlan { grid: [to_u32("K/64", k / 64)?, to_u32("m", m)?, 1], block: 32, smem: 0 };
+            let mut p = kargs![x, sign_bits, xq, xs, ki];
+            return unsafe { self.launch("gemma4_rht_in_q8_w64", plan, stream, &mut p) };
+        }
+        if y == 0 && rot == 4096 {
+            let plan = Gemma4LaunchPlan { grid: [to_u32("K/4096", k / 4096)?, to_u32("m", m)?, 1], block: 1024, smem: 0 };
+            let mut p = kargs![x, sign_bits, xq, xs, ki];
+            return unsafe { self.launch("gemma4_rht_in_q8_w4096", plan, stream, &mut p) };
+        }
+        if y == 0 && rot == 8192 {
+            let plan = Gemma4LaunchPlan { grid: [to_u32("K/8192", k / 8192)?, to_u32("m", m)?, 1], block: 1024, smem: 0 };
+            let mut p = kargs![x, sign_bits, xq, xs, ki];
+            return unsafe { self.launch("gemma4_rht_in_q8_w8192", plan, stream, &mut p) };
+        }
+        let (roti, scale) = (to_i32("rot", rot)?, 1.0f32 / (rot as f32).sqrt());
         let plan = Gemma4LaunchPlan {
             grid: [to_u32("K/rot", k / rot)?, to_u32("m", m)?, 1],
             block: (rot / 2).clamp(32, 1024) as u32,

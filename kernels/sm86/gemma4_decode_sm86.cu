@@ -1153,3 +1153,640 @@ gemma4_router_topk_e128(const float* __restrict__ scores, const __nv_bfloat16* _
     topk_w[(size_t)row * (size_t)top_k + (size_t)lane] = pk * g4_bf16_at(per_expert_scale_bf16, my_i);
   }
 }
+
+// ───────────── HD-SURG-1: 3종 공통 디코드 파이프라인 근본 수술 커널(비트 동일) ─────────────
+
+// 1) 다블록 2-Pass GPU argmax(64블록×256스레드 → 1블록×64스레드): NaN→-inf, 동점은 작은 ID 우선.
+// vocab==0 또는 전부 -inf/NaN이면 0 기록(argmax_f32_kernel·argmax_first와 동일 규약).
+__device__ __forceinline__ void g4d_argmax_upd(float v, uint32_t idx, float& bv, uint32_t& bi) {
+  if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+gemma4_argmax_s1_f32(const float* __restrict__ logits, uint32_t ld, uint32_t vocab,
+                     float* __restrict__ part_v, uint32_t* __restrict__ part_i, int rows) {
+  __shared__ float sv[8];
+  __shared__ uint32_t si[8];
+  const int row = (int)blockIdx.y;
+  if (row >= rows) return;
+  const uint32_t n = vocab < ld ? vocab : ld;
+  const uint32_t blk = blockIdx.x, nblk = gridDim.x, tid = threadIdx.x;
+  const float neg_inf = __int_as_float(0xff800000u);
+  float bv = neg_inf;
+  uint32_t bi = 0xffffffffu;
+  const float* base = logits + (size_t)row * (size_t)ld;
+  const uint32_t n4 = n >> 2;
+  const uint32_t chunk = (n4 + nblk - 1u) / nblk;
+  const uint32_t c0 = blk * chunk;
+  const uint32_t c1 = (c0 + chunk < n4) ? (c0 + chunk) : n4;
+  for (uint32_t c = c0 + tid; c < c1; c += 256u) {
+    const float4 f = reinterpret_cast<const float4*>(base)[c];
+    const uint32_t i0 = c << 2;
+    g4d_argmax_upd(f.x, i0, bv, bi);
+    g4d_argmax_upd(f.y, i0 + 1u, bv, bi);
+    g4d_argmax_upd(f.z, i0 + 2u, bv, bi);
+    g4d_argmax_upd(f.w, i0 + 3u, bv, bi);
+  }
+  if (blk == nblk - 1u) {
+    for (uint32_t i = (n4 << 2) + tid; i < n; i += 256u) {
+      g4d_argmax_upd(base[i], i, bv, bi);
+    }
+  }
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+    const uint32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
+    g4d_argmax_upd(ov, oi, bv, bi);
+  }
+  const uint32_t lane = tid & 31u, warp = tid >> 5;
+  if (lane == 0u) { sv[warp] = bv; si[warp] = bi; }
+  __syncthreads();
+  if (tid < 32u) {
+    bv = tid < 8u ? sv[tid] : neg_inf;
+    bi = tid < 8u ? si[tid] : 0xffffffffu;
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) {
+      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+      const uint32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
+      g4d_argmax_upd(ov, oi, bv, bi);
+    }
+    if (tid == 0u) {
+      part_v[(size_t)row * nblk + blk] = bv;
+      part_i[(size_t)row * nblk + blk] = bi;
+    }
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(64)
+gemma4_argmax_s2_f32(const float* __restrict__ part_v, const uint32_t* __restrict__ part_i,
+                     uint32_t* __restrict__ out_ids, int nblk, int rows) {
+  __shared__ float sv[2];
+  __shared__ uint32_t si[2];
+  const int row = (int)blockIdx.x;
+  if (row >= rows) return;
+  const int tid = (int)threadIdx.x;
+  const float neg_inf = __int_as_float(0xff800000u);
+  float bv = tid < nblk ? part_v[(size_t)row * nblk + tid] : neg_inf;
+  uint32_t bi = tid < nblk ? part_i[(size_t)row * nblk + tid] : 0xffffffffu;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+    const uint32_t oi = __shfl_xor_sync(0xffffffffu, bi, o);
+    g4d_argmax_upd(ov, oi, bv, bi);
+  }
+  const int lane = tid & 31, warp = tid >> 5;
+  if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
+  __syncthreads();
+  if (tid == 0) {
+    bv = sv[0]; bi = si[0];
+    g4d_argmax_upd(sv[1], si[1], bv, bi);
+    out_ids[row] = (bi == 0xffffffffu) ? 0u : bi;
+  }
+}
+
+// 2) FITQ2 디코드(M=1..8) 1-Pass RHT-128 + A8 양자화 헬퍼(fq2::rht·quant128과 연산 순서·비트 동일).
+__device__ __forceinline__ float4 g4d_fht128(float4 x) {
+  float a = x.x; x.x = a + x.y; x.y = a - x.y;
+  a = x.z; x.z = a + x.w; x.w = a - x.w;
+  a = x.x; x.x = a + x.z; x.z = a - x.z;
+  a = x.y; x.y = a + x.w; x.w = a - x.w;
+#pragma unroll
+  for (int d = 1; d < 32; d <<= 1) {
+    const int neg = threadIdx.x & d;
+    float y = __shfl_xor_sync(0xffffffffu, x.x, d); x.x = neg ? y - x.x : x.x + y;
+    y = __shfl_xor_sync(0xffffffffu, x.y, d); x.y = neg ? y - x.y : x.y + y;
+    y = __shfl_xor_sync(0xffffffffu, x.z, d); x.z = neg ? y - x.z : x.z + y;
+    y = __shfl_xor_sync(0xffffffffu, x.w, d); x.w = neg ? y - x.w : x.w + y;
+  }
+  return x;
+}
+
+__device__ __forceinline__ float4 g4d_signs4(float4 x, const uint32_t* bits, uint32_t i) {
+  if (bits) {
+    const uint32_t s = bits[i >> 5] >> (i & 31u);
+    if (s & 1u) x.x = -x.x;
+    if (s & 2u) x.y = -x.y;
+    if (s & 4u) x.z = -x.z;
+    if (s & 8u) x.w = -x.w;
+  }
+  return x;
+}
+
+__device__ __forceinline__ void g4d_quant128(float4 x, float norm, int8_t* a, float* scales, int* sums, size_t i) {
+  x.x *= norm; x.y *= norm; x.z *= norm; x.w *= norm;
+  float peak = fmaxf(fmaxf(fabsf(x.x), fabsf(x.y)), fmaxf(fabsf(x.z), fabsf(x.w)));
+#pragma unroll
+  for (int d = 16; d > 0; d >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffffu, peak, d));
+  peak = fmaxf(peak, 1e-8f);
+  const float inv = __fdiv_rn(127.0f, peak);
+  const int p = max(-127, min(127, __float2int_rn(x.x * inv)));
+  const int q = max(-127, min(127, __float2int_rn(x.y * inv)));
+  const int r = max(-127, min(127, __float2int_rn(x.z * inv)));
+  const int s = max(-127, min(127, __float2int_rn(x.w * inv)));
+  *reinterpret_cast<char4*>(a + i) = make_char4((signed char)p, (signed char)q, (signed char)r, (signed char)s);
+  const int sum = __reduce_add_sync(0xffffffffu, p + q + r + s);
+  if (!(threadIdx.x & 31)) {
+    scales[i >> 7] = __fdiv_rn(peak, 127.0f);
+    sums[i >> 7] = sum;
+  }
+}
+
+// 31B FITQ2 GeGLU + RHT-128 + A8(b128) 1-Pass: grid = (K/128, M), block = 32.
+extern "C" __global__ void __launch_bounds__(32)
+gemma4_geglu_q128_f32(const float* __restrict__ gate, const float* __restrict__ up,
+                      const uint32_t* __restrict__ sign_in, int8_t* __restrict__ a,
+                      float* __restrict__ scales, int* __restrict__ sums, int K, int rot_in) {
+  constexpr float kNorm128 = 0.08838834764831844f;
+  const size_t row = (size_t)blockIdx.y * (size_t)K;
+  const uint32_t i = 128u * blockIdx.x + 4u * threadIdx.x;
+  const float4 g = *reinterpret_cast<const float4*>(gate + row + i);
+  const float4 u = *reinterpret_cast<const float4*>(up + row + i);
+  float4 v = make_float4(g4_gelu_tanh(g.x) * u.x, g4_gelu_tanh(g.y) * u.y,
+                         g4_gelu_tanh(g.z) * u.z, g4_gelu_tanh(g.w) * u.w);
+  v = g4d_signs4(v, sign_in, i);
+  if (rot_in == 128) v = g4d_fht128(v);
+  g4d_quant128(v, rot_in == 128 ? kNorm128 : 1.0f, a, scales, sums, row + i);
+}
+
+// 12B FITQ1 Dense MLP 3커널→1커널: rht_out(gate,128) + rht_out(up,128) + GeGLU. grid=(inter/128, M), block=32.
+extern "C" __global__ void __launch_bounds__(32)
+gemma4_geglu_rht128_f32(const float* __restrict__ gate_rot, const float* __restrict__ up_rot,
+                        const uint32_t* __restrict__ sg_g, const uint32_t* __restrict__ sg_u,
+                        float* __restrict__ out, int inter) {
+  constexpr float kNorm128 = 0.08838834764831844f;
+  const size_t row = (size_t)blockIdx.y * (size_t)inter;
+  const uint32_t i = 128u * blockIdx.x + 4u * threadIdx.x;
+  float4 g = g4d_signs4(g4d_fht128(*reinterpret_cast<const float4*>(gate_rot + row + i)), sg_g, i);
+  float4 u = g4d_signs4(g4d_fht128(*reinterpret_cast<const float4*>(up_rot + row + i)), sg_u, i);
+  const float4 o = make_float4(
+      g4_gelu_tanh(g.x * kNorm128) * (u.x * kNorm128),
+      g4_gelu_tanh(g.y * kNorm128) * (u.y * kNorm128),
+      g4_gelu_tanh(g.z * kNorm128) * (u.z * kNorm128),
+      g4_gelu_tanh(g.w * kNorm128) * (u.w * kNorm128));
+  *reinterpret_cast<float4*>(out + row + i) = o;
+}
+
+// 워프 64-point FWHT(1워프 = 64원소, 레인 l이 [2l, 2l+1] 보유, h=1,2,4,8,16,32 정확 순서, SMEM 0 B).
+__device__ __forceinline__ float2 g4d_fht64(float2 v, int lane) {
+  float a = v.x;
+  v.x = a + v.y;
+  v.y = a - v.y;
+#pragma unroll
+  for (int d = 1; d < 32; d <<= 1) {
+    const int neg = lane & d;
+    const float ox = __shfl_xor_sync(0xffffffffu, v.x, d);
+    const float oy = __shfl_xor_sync(0xffffffffu, v.y, d);
+    v.x = neg ? (ox - v.x) : (v.x + ox);
+    v.y = neg ? (oy - v.y) : (v.y + oy);
+  }
+  return v;
+}
+
+__device__ __forceinline__ float2 g4d_signs2(float2 v, const uint32_t* bits, uint32_t i) {
+  if (bits) {
+    const uint32_t s = bits[i >> 5] >> (i & 31u);
+    if (s & 1u) v.x = -v.x;
+    if (s & 2u) v.y = -v.y;
+  }
+  return v;
+}
+
+// 26B FITQ1 Dense MLP 4커널→1커널: rht_out(gate,64)+rht_out(up,64)+GeGLU+rht_in_q8(down,64). grid=(inter/64, M), block=32.
+extern "C" __global__ void __launch_bounds__(32)
+gemma4_geglu_rht64_q8_f32(const float* __restrict__ gate_rot, const float* __restrict__ up_rot,
+                          const uint32_t* __restrict__ sg_g, const uint32_t* __restrict__ sg_u,
+                          const uint32_t* __restrict__ sg_dn, int8_t* __restrict__ xq,
+                          float2* __restrict__ xs, int inter) {
+  constexpr float kNorm64 = 0.125f;
+  const int lane = (int)threadIdx.x;
+  const size_t row = (size_t)blockIdx.y * (size_t)inter;
+  const uint32_t i = 64u * blockIdx.x + 2u * (uint32_t)lane;
+  float2 g = g4d_signs2(g4d_fht64(*reinterpret_cast<const float2*>(gate_rot + row + i), lane), sg_g, i);
+  float2 u = g4d_signs2(g4d_fht64(*reinterpret_cast<const float2*>(up_rot + row + i), lane), sg_u, i);
+  float2 a = make_float2(
+      g4_gelu_tanh(g.x * kNorm64) * (u.x * kNorm64),
+      g4_gelu_tanh(g.y * kNorm64) * (u.y * kNorm64));
+  a = g4d_fht64(g4d_signs2(a, sg_dn, i), lane);
+  const size_t sb = (row >> 6) + (size_t)blockIdx.x;
+  g4_quant64_warp(a.x * kNorm64, a.y * kNorm64, lane, xq + row + (size_t)blockIdx.x * 64u, xs + sb);
+}
+
+// 12B FITQ1 Dense MLP 4커널→1커널: rht_out(gate,128) + rht_out(up,128) + GeGLU + rht_in_q8(down,1024).
+// grid = (inter/1024, M), block = 256(8워프 = 8×128 = 1024원소), smem = 8*129*4 B(0-way 뱅크 충돌).
+extern "C" __global__ void __launch_bounds__(256)
+gemma4_geglu_rht128_in1024_q8(const float* __restrict__ gate_rot, const float* __restrict__ up_rot,
+                              const uint32_t* __restrict__ sg_g, const uint32_t* __restrict__ sg_u,
+                              const uint32_t* __restrict__ sg_dn, int8_t* __restrict__ xq,
+                              float2* __restrict__ xs, int inter) {
+  constexpr float kNorm128 = 0.08838834764831844f;
+  constexpr float kNorm1024 = 0.03125f;
+  constexpr int STR = 129;
+  __shared__ float sm[8 * STR];
+  const int tid = (int)threadIdx.x;
+  const int warp = tid >> 5, lane = tid & 31;
+  const size_t row = (size_t)blockIdx.y * (size_t)inter;
+  const uint32_t b1024 = blockIdx.x * 1024u;
+  const uint32_t i = b1024 + (uint32_t)warp * 128u + 4u * (uint32_t)lane;
+  float4 g = g4d_signs4(g4d_fht128(*reinterpret_cast<const float4*>(gate_rot + row + i)), sg_g, i);
+  float4 u = g4d_signs4(g4d_fht128(*reinterpret_cast<const float4*>(up_rot + row + i)), sg_u, i);
+  float4 a = make_float4(
+      g4_gelu_tanh(g.x * kNorm128) * (u.x * kNorm128),
+      g4_gelu_tanh(g.y * kNorm128) * (u.y * kNorm128),
+      g4_gelu_tanh(g.z * kNorm128) * (u.z * kNorm128),
+      g4_gelu_tanh(g.w * kNorm128) * (u.w * kNorm128));
+  a = g4d_fht128(g4d_signs4(a, sg_dn, i));
+  float* dst = sm + warp * STR + lane * 4;
+  dst[0] = a.x; dst[1] = a.y; dst[2] = a.z; dst[3] = a.w;
+  __syncthreads();
+  // 8-point FWHT across the 8 rows for each of the 128 columns (tid < 128).
+  if (tid < 128) {
+    float v0 = sm[0 * STR + tid], v1 = sm[1 * STR + tid], v2 = sm[2 * STR + tid], v3 = sm[3 * STR + tid];
+    float v4 = sm[4 * STR + tid], v5 = sm[5 * STR + tid], v6 = sm[6 * STR + tid], v7 = sm[7 * STR + tid];
+    float t;
+    t = v0; v0 = t + v1; v1 = t - v1;  t = v2; v2 = t + v3; v3 = t - v3;
+    t = v4; v4 = t + v5; v5 = t - v5;  t = v6; v6 = t + v7; v7 = t - v7;
+    t = v0; v0 = t + v2; v2 = t - v2;  t = v1; v1 = t + v3; v3 = t - v3;
+    t = v4; v4 = t + v6; v6 = t - v6;  t = v5; v5 = t + v7; v7 = t - v7;
+    sm[0 * STR + tid] = v0 + v4; sm[4 * STR + tid] = v0 - v4;
+    sm[1 * STR + tid] = v1 + v5; sm[5 * STR + tid] = v1 - v5;
+    sm[2 * STR + tid] = v2 + v6; sm[6 * STR + tid] = v2 - v6;
+    sm[3 * STR + tid] = v3 + v7; sm[7 * STR + tid] = v3 - v7;
+  }
+  __syncthreads();
+  // 16개 64-블록(8워프 × 2블록) 양자화.
+  const float* rptr = sm + warp * STR;
+  const size_t qbase = row + (size_t)b1024 + (size_t)warp * 128u;
+  g4_quant64_warp(rptr[2 * lane] * kNorm1024, rptr[2 * lane + 1] * kNorm1024, lane, xq + qbase, xs + (qbase >> 6));
+  g4_quant64_warp(rptr[64 + 2 * lane] * kNorm1024, rptr[64 + 2 * lane + 1] * kNorm1024, lane,
+                  xq + qbase + 64u, xs + ((qbase + 64u) >> 6));
+}
+
+// 4) HD-SURG-2: q_proj rht_out(128) + q_norm + RoPE 1-Pass(SMEM 0 B, head_dim = 256 또는 512).
+// grid = (ceil(M * n_heads / 4), 1, 1), block = 128(4워프).
+extern "C" __global__ void __launch_bounds__(128)
+gemma4_qk_norm_rope_rht128_f32(float* __restrict__ qk, const uint32_t* __restrict__ out_signs,
+                               const __nv_bfloat16* __restrict__ norm_w_bf16,
+                               const float* __restrict__ cos_compact, const float* __restrict__ sin_compact,
+                               const int* __restrict__ positions, int M, int n_heads, int head_dim,
+                               int rot_pairs, float eps) {
+  constexpr float kNorm128 = 0.08838834764831844f;
+  const int lane = (int)(threadIdx.x & 31u);
+  const int warp = (int)(threadIdx.x >> 5);
+  const int head_idx = (int)blockIdx.x * 4 + warp;
+  if (head_idx >= M * n_heads) return;
+  const int m = head_idx / n_heads;
+  const int h = head_idx - m * n_heads;
+  const int pos = positions[m];
+  float* base = qk + ((size_t)m * (size_t)n_heads + (size_t)h) * (size_t)head_dim;
+  const uint32_t ghead = (uint32_t)(h * head_dim);
+  const float* cp = cos_compact + (size_t)pos * (size_t)rot_pairs;
+  const float* sp = sin_compact + (size_t)pos * (size_t)rot_pairs;
+
+  if (head_dim == 256) {
+    const uint32_t c0 = 4u * (uint32_t)lane;
+    const uint32_t c1 = 128u + c0;
+    float4 a = g4d_signs4(g4d_fht128(*reinterpret_cast<const float4*>(base + c0)), out_signs, ghead + c0);
+    float4 b = g4d_signs4(g4d_fht128(*reinterpret_cast<const float4*>(base + c1)), out_signs, ghead + c1);
+    a.x *= kNorm128; a.y *= kNorm128; a.z *= kNorm128; a.w *= kNorm128;
+    b.x *= kNorm128; b.y *= kNorm128; b.z *= kNorm128; b.w *= kNorm128;
+    float sq = a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w + b.x * b.x + b.y * b.y + b.z * b.z + b.w * b.w;
+    const float inv = rsqrtf(g4_warp_sum(sq) / 256.0f + eps);
+    float4 oa, ob;
+    const float ax[4] = {a.x, a.y, a.z, a.w};
+    const float bx[4] = {b.x, b.y, b.z, b.w};
+    float ra[4], rb[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int i = (int)c0 + j;
+      const float y1 = (ax[j] * inv) * g4_bf16_at(norm_w_bf16, i);
+      const float y2 = (bx[j] * inv) * g4_bf16_at(norm_w_bf16, i + 128);
+      if (i < rot_pairs) {
+        const float c = cp[i], s = sp[i];
+        ra[j] = y1 * c - y2 * s;
+        rb[j] = y2 * c + y1 * s;
+      } else {
+        ra[j] = y1; rb[j] = y2;
+      }
+    }
+    oa = make_float4(ra[0], ra[1], ra[2], ra[3]);
+    ob = make_float4(rb[0], rb[1], rb[2], rb[3]);
+    *reinterpret_cast<float4*>(base + c0) = oa;
+    *reinterpret_cast<float4*>(base + c1) = ob;
+  } else {
+    // head_dim == 512 (Global: half=256, rot_pairs=64 → b=0과 b=2만 회전)
+    const uint32_t c0 = 4u * (uint32_t)lane;
+    float4 v[4];
+    float sq = 0.0f;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      const uint32_t off = (uint32_t)b * 128u + c0;
+      float4 t = g4d_signs4(g4d_fht128(*reinterpret_cast<const float4*>(base + off)), out_signs, ghead + off);
+      t.x *= kNorm128; t.y *= kNorm128; t.z *= kNorm128; t.w *= kNorm128;
+      sq += t.x * t.x + t.y * t.y + t.z * t.z + t.w * t.w;
+      v[b] = t;
+    }
+    const float inv = rsqrtf(g4_warp_sum(sq) / 512.0f + eps);
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+      const float ax[4] = {v[p].x, v[p].y, v[p].z, v[p].w};
+      const float bx[4] = {v[p + 2].x, v[p + 2].y, v[p + 2].z, v[p + 2].w};
+      float ra[4], rb[4];
+      const int base_i = p * 128 + (int)c0;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int i = base_i + j;
+        const float y1 = (ax[j] * inv) * g4_bf16_at(norm_w_bf16, i);
+        const float y2 = (bx[j] * inv) * g4_bf16_at(norm_w_bf16, i + 256);
+        if (i < rot_pairs) {
+          const float c = cp[i], s = sp[i];
+          ra[j] = y1 * c - y2 * s;
+          rb[j] = y2 * c + y1 * s;
+        } else {
+          ra[j] = y1; rb[j] = y2;
+        }
+      }
+      *reinterpret_cast<float4*>(base + base_i) = make_float4(ra[0], ra[1], ra[2], ra[3]);
+      *reinterpret_cast<float4*>(base + base_i + 256) = make_float4(rb[0], rb[1], rb[2], rb[3]);
+    }
+  }
+}
+
+// 5) HD-SURG-2: SWA K/V rht_out(128) + K norm/RoPE + V unit norm + INT8 KV 셀 기록 1-Pass(SMEM 0 B).
+// sg_k/sg_v가 null이면 역회전 없이 패스스루. grid = ceil(M*n_kv*2/4), block = 128.
+extern "C" __global__ void __launch_bounds__(128)
+gemma4_kv_swa_fused_rht128_i8(const float* __restrict__ k_f32, const float* __restrict__ v_f32,
+                              const uint32_t* __restrict__ sg_k, const uint32_t* __restrict__ sg_v,
+                              const __nv_bfloat16* __restrict__ kn, const float* __restrict__ cos_compact,
+                              const float* __restrict__ sin_compact, uint8_t* __restrict__ kv_slot_base,
+                              const int* __restrict__ positions, int M, int n_kv, int rot_pairs, int ring,
+                              int64_t cell_bytes, int64_t v_offset, int64_t meta_offset, float eps) {
+  constexpr int HD = 256;
+  constexpr float kNorm128 = 0.08838834764831844f;
+  const int lane = (int)(threadIdx.x & 31u);
+  const int wid = (int)blockIdx.x * 4 + (int)(threadIdx.x >> 5);
+  if (wid >= M * n_kv * 2) return;
+  const int is_v = wid & 1, unit = wid >> 1, m = unit / n_kv, h = unit - m * n_kv;
+  const int pos = positions[m];
+  if (pos < 0) return;
+  const float* base = (is_v ? v_f32 : k_f32) + ((size_t)m * (size_t)n_kv + (size_t)h) * HD;
+  const uint32_t* sg = is_v ? sg_v : sg_k;
+  const uint32_t ghead = (uint32_t)(h * HD);
+  const uint32_t c0 = 4u * (uint32_t)lane;
+  float4 a = *reinterpret_cast<const float4*>(base + c0);
+  float4 b = *reinterpret_cast<const float4*>(base + 128u + c0);
+  if (sg != nullptr) {
+    a = g4d_signs4(g4d_fht128(a), sg, ghead + c0);
+    b = g4d_signs4(g4d_fht128(b), sg, ghead + 128u + c0);
+    a.x *= kNorm128; a.y *= kNorm128; a.z *= kNorm128; a.w *= kNorm128;
+    b.x *= kNorm128; b.y *= kNorm128; b.z *= kNorm128; b.w *= kNorm128;
+  }
+  const float sq = a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w + b.x * b.x + b.y * b.y + b.z * b.z + b.w * b.w;
+  const float inv = rsqrtf(g4_warp_sum(sq) / (float)HD + eps);
+  float y0[4], y1[4];
+  if (is_v) {
+    y0[0] = a.x * inv; y0[1] = a.y * inv; y0[2] = a.z * inv; y0[3] = a.w * inv;
+    y1[0] = b.x * inv; y1[1] = b.y * inv; y1[2] = b.z * inv; y1[3] = b.w * inv;
+  } else {
+    const float* cp = cos_compact + (size_t)pos * (size_t)rot_pairs;
+    const float* sp = sin_compact + (size_t)pos * (size_t)rot_pairs;
+    const float ax[4] = {a.x, a.y, a.z, a.w};
+    const float bx[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int i = (int)c0 + j;
+      const float t1 = (ax[j] * inv) * g4_bf16_at(kn, i);
+      const float t2 = (bx[j] * inv) * g4_bf16_at(kn, i + 128);
+      if (i < rot_pairs) {
+        const float c = cp[i], s = sp[i];
+        y0[j] = t1 * c - t2 * s;
+        y1[j] = t2 * c + t1 * s;
+      } else {
+        y0[j] = t1; y1[j] = t2;
+      }
+    }
+  }
+  uint8_t* cell = kv_slot_base + (int64_t)(pos % ring) * cell_bytes;
+  int8_t* dst = reinterpret_cast<int8_t*>(cell + (is_v ? v_offset : 0)) + h * HD;
+  for (int half = 0; half < 2; ++half) {
+    const float* yp = half == 0 ? y0 : y1;
+    const float mx = fmaxf(fmaxf(fabsf(yp[0]), fabsf(yp[1])), fmaxf(fabsf(yp[2]), fabsf(yp[3])));
+    const float scale = fmaxf(g4_warp_max(mx), 1e-8f) / 127.0f;
+    const int q0 = max(-127, min(127, __float2int_rn(yp[0] / scale)));
+    const int q1 = max(-127, min(127, __float2int_rn(yp[1] / scale)));
+    const int q2 = max(-127, min(127, __float2int_rn(yp[2] / scale)));
+    const int q3 = max(-127, min(127, __float2int_rn(yp[3] / scale)));
+    *reinterpret_cast<char4*>(dst + half * 128 + (int)c0) =
+        make_char4((signed char)q0, (signed char)q1, (signed char)q2, (signed char)q3);
+    if (lane == 0) {
+      const int chunk = (is_v ? n_kv * 2 : 0) + h * 2 + half;
+      *reinterpret_cast<__half*>(cell + meta_offset + (int64_t)chunk * 2) = __float2half_rn(scale);
+    }
+  }
+}
+
+// 6) HD-SURG-2: Global raw Wk rht_out(128) + INT8 KV append 1-Pass(SMEM 0 B).
+// grid = (n_kv * head_dim / 128, M), block = 32(1워프 = 128원소 블록 1개).
+extern "C" __global__ void __launch_bounds__(32)
+gemma4_kv_append_rawwk_rht128_i8(const float* __restrict__ raw_k_rot, const uint32_t* __restrict__ sg_k,
+                                 uint8_t* __restrict__ kv_slot_base, const int* __restrict__ positions,
+                                 int M, int n_kv, int head_dim, int capacity, int64_t cell_bytes,
+                                 int64_t meta_offset) {
+  constexpr float kNorm128 = 0.08838834764831844f;
+  const int lane = (int)threadIdx.x;
+  const int chunk = (int)blockIdx.x;
+  const int m = (int)blockIdx.y;
+  if (m >= M) return;
+  const int pos = positions[m];
+  if (pos < 0 || pos >= capacity) return;
+  const int vec_elems = n_kv * head_dim;
+  const uint32_t elem0 = (uint32_t)chunk * 128u + 4u * (uint32_t)lane;
+  const float* src = raw_k_rot + (size_t)m * (size_t)vec_elems + elem0;
+  float4 v = g4d_signs4(g4d_fht128(*reinterpret_cast<const float4*>(src)), sg_k, elem0);
+  v.x *= kNorm128; v.y *= kNorm128; v.z *= kNorm128; v.w *= kNorm128;
+  const float mx = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+  const float scale = fmaxf(g4_warp_max(mx), 1e-8f) / 127.0f;
+  const int q0 = max(-127, min(127, __float2int_rn(v.x / scale)));
+  const int q1 = max(-127, min(127, __float2int_rn(v.y / scale)));
+  const int q2 = max(-127, min(127, __float2int_rn(v.z / scale)));
+  const int q3 = max(-127, min(127, __float2int_rn(v.w / scale)));
+  uint8_t* cell = kv_slot_base + (int64_t)pos * cell_bytes;
+  *reinterpret_cast<char4*>(cell + elem0) =
+      make_char4((signed char)q0, (signed char)q1, (signed char)q2, (signed char)q3);
+  if (lane == 0) {
+    *reinterpret_cast<__half*>(cell + meta_offset + (int64_t)chunk * 2) = __float2half_rn(scale);
+  }
+}
+
+// 7) HD-SURG-2: o_proj/mlp.down rht_out(128) + residual_norm 1-Pass(SMEM 64 B, H = NB * 128, NB <= 32).
+// 모든 전역 읽기(x_rot·res·w·w2)를 맨 앞 루프에서 한 번에 발행(ILP)해 메모리 지연 직렬화를 제거한다.
+template <int NB>
+__device__ __forceinline__ void g4f_res_norm_rht128(const float* __restrict__ x_rot,
+                                                    const uint32_t* __restrict__ out_signs,
+                                                    const __nv_bfloat16* __restrict__ w,
+                                                    const float* res, const __nv_bfloat16* ls, float* out,
+                                                    const __nv_bfloat16* __restrict__ w2, float* __restrict__ y2,
+                                                    float eps) {
+  constexpr int H = NB * 128;
+  constexpr int B_PER_W = (NB + 7) / 8;
+  constexpr float kNorm128 = 0.08838834764831844f;
+  __shared__ float sm[8];
+  const int tid = (int)threadIdx.x;
+  const int warp = tid >> 5, lane = tid & 31;
+  float4 xv[B_PER_W], rv[B_PER_W];
+  uint2 w1b[B_PER_W], w2b[B_PER_W];
+  uint32_t sw[B_PER_W];
+  // 1) 전역 메모리 일괄 발행(ILP 극대화)
+#pragma unroll
+  for (int k = 0; k < B_PER_W; ++k) {
+    const int b = warp + 8 * k;
+    if (b < NB) {
+      const uint32_t c = (uint32_t)b * 128u + 4u * (uint32_t)lane;
+      xv[k] = *reinterpret_cast<const float4*>(x_rot + c);
+      rv[k] = *reinterpret_cast<const float4*>(res + c);
+      w1b[k] = *reinterpret_cast<const uint2*>(w + c);
+      w2b[k] = (w2 != nullptr) ? *reinterpret_cast<const uint2*>(w2 + c) : make_uint2(0u, 0u);
+      sw[k] = __ldg(out_signs + (c >> 5));
+    }
+  }
+  const float scale = (ls != nullptr) ? __bfloat162float(*ls) : 1.0f;
+  // 2) 워프 fht128 + out_signs + sq 합산
+  float sq = 0.0f;
+#pragma unroll
+  for (int k = 0; k < B_PER_W; ++k) {
+    const int b = warp + 8 * k;
+    if (b < NB) {
+      const uint32_t c = (uint32_t)b * 128u + 4u * (uint32_t)lane;
+      float4 v = g4d_fht128(xv[k]);
+      const uint32_t s = sw[k] >> (c & 31u);
+      v.x = (s & 1u ? -v.x : v.x) * kNorm128;
+      v.y = (s & 2u ? -v.y : v.y) * kNorm128;
+      v.z = (s & 4u ? -v.z : v.z) * kNorm128;
+      v.w = (s & 8u ? -v.w : v.w) * kNorm128;
+      sq = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sq))));
+      xv[k] = v;
+    }
+  }
+  const float inv = rsqrtf(g4_block_sum<256>(sq, sm) / (float)H + eps);
+  float sq2 = 0.0f;
+#pragma unroll
+  for (int k = 0; k < B_PER_W; ++k) {
+    const int b = warp + 8 * k;
+    if (b < NB) {
+      const uint32_t c = (uint32_t)b * 128u + 4u * (uint32_t)lane;
+      const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w1b[k].x));
+      const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w1b[k].y));
+      xv[k].x = (rv[k].x + (xv[k].x * inv) * f0.x) * scale;
+      xv[k].y = (rv[k].y + (xv[k].y * inv) * f0.y) * scale;
+      xv[k].z = (rv[k].z + (xv[k].z * inv) * f1.x) * scale;
+      xv[k].w = (rv[k].w + (xv[k].w * inv) * f1.y) * scale;
+      *reinterpret_cast<float4*>(out + c) = xv[k];
+      sq2 = fmaf(xv[k].x, xv[k].x, fmaf(xv[k].y, xv[k].y, fmaf(xv[k].z, xv[k].z, fmaf(xv[k].w, xv[k].w, sq2))));
+    }
+  }
+  if (w2 == nullptr) return;
+  const float inv2 = rsqrtf(g4_block_sum<256>(sq2, sm) / (float)H + eps);
+#pragma unroll
+  for (int k = 0; k < B_PER_W; ++k) {
+    const int b = warp + 8 * k;
+    if (b < NB) {
+      const uint32_t c = (uint32_t)b * 128u + 4u * (uint32_t)lane;
+      const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w2b[k].x));
+      const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w2b[k].y));
+      *reinterpret_cast<float4*>(y2 + c) = make_float4(
+          (xv[k].x * inv2) * f0.x, (xv[k].y * inv2) * f0.y,
+          (xv[k].z * inv2) * f1.x, (xv[k].w * inv2) * f1.y);
+    }
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+gemma4_res_norm_rht128_n11(const float* x_rot, const uint32_t* out_signs, const __nv_bfloat16* w,
+                           const float* res, const __nv_bfloat16* ls, float* out,
+                           const __nv_bfloat16* w2, float* y2, float eps) {
+  const size_t off = (size_t)blockIdx.x * 2816u;
+  g4f_res_norm_rht128<22>(x_rot + off, out_signs, w, res + off, ls, out + off, w2, y2 + off, eps);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+gemma4_res_norm_rht128_n15(const float* x_rot, const uint32_t* out_signs, const __nv_bfloat16* w,
+                           const float* res, const __nv_bfloat16* ls, float* out,
+                           const __nv_bfloat16* w2, float* y2, float eps) {
+  const size_t off = (size_t)blockIdx.x * 3840u;
+  g4f_res_norm_rht128<30>(x_rot + off, out_signs, w, res + off, ls, out + off, w2, y2 + off, eps);
+}
+
+// 8) HD-SURG-2: 26B mlp.down rht_out(128) + moe_pre_n11 1-Pass(H = 2816 = 22*128, 전역 읽기 일괄 발행).
+extern "C" __global__ void __launch_bounds__(256)
+gemma4_moe_pre_rht128_n11(float* dense_rot_expert_in, const uint32_t* __restrict__ out_signs,
+                          const float* __restrict__ x, const __nv_bfloat16* __restrict__ w_pf1,
+                          const __nv_bfloat16* __restrict__ router_scale,
+                          const __nv_bfloat16* __restrict__ w_pre2, float* __restrict__ branch,
+                          float* __restrict__ router_in, float eps) {
+  constexpr int NB = 22;
+  constexpr int H = 2816;
+  constexpr float kNorm128 = 0.08838834764831844f;
+  __shared__ float sm[16];
+  const size_t off = (size_t)blockIdx.x * H;
+  dense_rot_expert_in += off; x += off; branch += off; router_in += off;
+  const int tid = (int)threadIdx.x;
+  const int warp = tid >> 5, lane = tid & 31;
+  float4 dv[3], xv[3];
+  uint2 wb1[3], wrs[3], wb2[3];
+  uint32_t sw[3];
+#pragma unroll
+  for (int k = 0; k < 3; ++k) {
+    const int b = warp + 8 * k;
+    if (b < NB) {
+      const uint32_t c = (uint32_t)b * 128u + 4u * (uint32_t)lane;
+      dv[k] = *reinterpret_cast<const float4*>(dense_rot_expert_in + c);
+      xv[k] = *reinterpret_cast<const float4*>(x + c);
+      wb1[k] = *reinterpret_cast<const uint2*>(w_pf1 + c);
+      wrs[k] = *reinterpret_cast<const uint2*>(router_scale + c);
+      wb2[k] = *reinterpret_cast<const uint2*>(w_pre2 + c);
+      sw[k] = __ldg(out_signs + (c >> 5));
+    }
+  }
+  float sq1 = 0.0f, sq2 = 0.0f;
+#pragma unroll
+  for (int k = 0; k < 3; ++k) {
+    const int b = warp + 8 * k;
+    if (b < NB) {
+      const uint32_t c = (uint32_t)b * 128u + 4u * (uint32_t)lane;
+      float4 d = g4d_fht128(dv[k]);
+      const uint32_t s = sw[k] >> (c & 31u);
+      d.x = (s & 1u ? -d.x : d.x) * kNorm128;
+      d.y = (s & 2u ? -d.y : d.y) * kNorm128;
+      d.z = (s & 4u ? -d.z : d.z) * kNorm128;
+      d.w = (s & 8u ? -d.w : d.w) * kNorm128;
+      sq1 = fmaf(d.x, d.x, fmaf(d.y, d.y, fmaf(d.z, d.z, fmaf(d.w, d.w, sq1))));
+      sq2 = fmaf(xv[k].x, xv[k].x, fmaf(xv[k].y, xv[k].y, fmaf(xv[k].z, xv[k].z, fmaf(xv[k].w, xv[k].w, sq2))));
+      dv[k] = d;
+    }
+  }
+  const float2 sq = g4f_block_sum2(sq1, sq2, sm);
+  const float inv1 = rsqrtf(sq.x / (float)H + eps);
+  const float inv2 = rsqrtf(sq.y / (float)H + eps);
+  const float root_size = rsqrtf((float)H);
+#pragma unroll
+  for (int k = 0; k < 3; ++k) {
+    const int b = warp + 8 * k;
+    if (b < NB) {
+      const uint32_t c = (uint32_t)b * 128u + 4u * (uint32_t)lane;
+      const float2 p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb1[k].x));
+      const float2 p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb1[k].y));
+      const float2 r0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wrs[k].x));
+      const float2 r1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wrs[k].y));
+      const float2 e0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb2[k].x));
+      const float2 e1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wb2[k].y));
+      *reinterpret_cast<float4*>(branch + c) = make_float4(
+          (dv[k].x * inv1) * p0.x, (dv[k].y * inv1) * p0.y,
+          (dv[k].z * inv1) * p1.x, (dv[k].w * inv1) * p1.y);
+      *reinterpret_cast<float4*>(router_in + c) = make_float4(
+          (xv[k].x * inv2) * r0.x * root_size, (xv[k].y * inv2) * r0.y * root_size,
+          (xv[k].z * inv2) * r1.x * root_size, (xv[k].w * inv2) * r1.y * root_size);
+      *reinterpret_cast<float4*>(dense_rot_expert_in + c) = make_float4(
+          (xv[k].x * inv2) * e0.x, (xv[k].y * inv2) * e0.y,
+          (xv[k].z * inv2) * e1.x, (xv[k].w * inv2) * e1.y);
+    }
+  }
+}
