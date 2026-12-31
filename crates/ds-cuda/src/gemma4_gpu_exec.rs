@@ -3908,7 +3908,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "SM86 GPU + 임베디드 gemma4_sm86/qwen4_fitq_sm86 cubin 필요"]
+    #[ignore = "SM86 GPU + 임베디드 gemma4_*_sm86/qwen4_fitq_sm86 cubin 필요"]
     fn gpu_exec_synthetic_2layer_matches_cpu_ref() {
         run_gpu_vs_cpu(false, "dense");
         run_gpu_vs_cpu(true, "moe");

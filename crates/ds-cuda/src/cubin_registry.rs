@@ -28,8 +28,45 @@ pub const BUILD_MANIFEST: &str = env!("DS_SM86_CUBIN_MANIFEST");
 // `build.rs`가 생성한 내장 cubin 테이블(`EMBEDDED_CUBINS`, mock 빌드는 빈 배열).
 include!(concat!(env!("OUT_DIR"), "/embedded_cubins.rs"));
 
-/// 빌드 시 바이너리에 내장된 cubin 바이트(stem 기준). 외부 경로 없이 로드 가능하다.
+/// 런타임 cubin 오버라이드 디렉터리 환경 변수(개발용). 미설정이면 내장 cubin만 쓴다.
+pub const CUBIN_DIR_ENV: &str = "HD_CUBIN_DIR";
+
+/// `HD_CUBIN_DIR` 값 `dir`에 `<stem>.cubin` 파일이 있으면 그 경로(없거나 디렉터리가 비면 `None`).
+pub fn runtime_cubin_path(dir: Option<&std::ffi::OsStr>, stem: &str) -> Option<std::path::PathBuf> {
+    let path = std::path::Path::new(dir.filter(|d| !d.is_empty())?).join(format!("{stem}.cubin"));
+    path.is_file().then_some(path)
+}
+
+/// 디스크 cubin을 읽어 프로세스 수명 동안 보관한다(경로당 1회 읽기, stem 수만큼만 누수).
+fn leak_cubin_file(path: &std::path::Path) -> Option<&'static [u8]> {
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<std::path::PathBuf, &'static [u8]>>> =
+        OnceLock::new();
+    let mut cache = CACHE.get_or_init(Default::default).lock().ok()?;
+    if let Some(&bytes) = cache.get(path) {
+        return Some(bytes);
+    }
+    let bytes: &'static [u8] = match std::fs::read(path) {
+        Ok(v) => Box::leak(v.into_boxed_slice()),
+        Err(e) => {
+            eprintln!("[{CUBIN_DIR_ENV}] {} 읽기 실패 → 내장 cubin 사용: {e}", path.display());
+            return None;
+        }
+    };
+    eprintln!("[{CUBIN_DIR_ENV}] {} 사용(내장 cubin 무시)", path.display());
+    cache.insert(path.to_path_buf(), bytes);
+    Some(bytes)
+}
+
+/// cubin 바이트(stem 기준). `HD_CUBIN_DIR/<stem>.cubin`이 있으면 디스크 파일을(Rust 재컴파일 없이
+/// `.cu`만 `nvcc`로 다시 빌드해 실행), 아니면 빌드 시 바이너리에 내장된 바이트를 돌려준다
+/// (미설정 시 기존 `include_bytes!` 동작 그대로 — 단일 바이너리 배포 무손실).
 pub fn embedded_cubin(stem: &str) -> Option<&'static [u8]> {
+    if let Some(dir) = std::env::var_os(CUBIN_DIR_ENV) {
+        if let Some(bytes) = runtime_cubin_path(Some(&dir), stem).and_then(|p| leak_cubin_file(&p)) {
+            return Some(bytes);
+        }
+    }
     EMBEDDED_CUBINS
         .iter()
         .find(|(s, _)| *s == stem)
@@ -677,6 +714,62 @@ mod tests {
             registry.validate(KernelId::RmsNormBf16),
             Err(CubinError::TooShort { len: 4 })
         );
+    }
+
+    /// `HD_CUBIN_DIR` 분기: 디렉터리 미설정·빈 값·파일 없음·디렉터리 이름 충돌은 `None`, 파일이 있으면 경로.
+    #[test]
+    fn runtime_cubin_path_branches() {
+        let dir = std::env::temp_dir().join(format!("hd_cubin_dir_branch_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("dir_stem.cubin")).unwrap();
+        std::fs::write(dir.join("gemma4_x_sm86.cubin"), synthetic_cubin()).unwrap();
+
+        let d = Some(dir.as_os_str());
+        assert_eq!(runtime_cubin_path(d, "gemma4_x_sm86"), Some(dir.join("gemma4_x_sm86.cubin")));
+        assert_eq!(runtime_cubin_path(d, "missing"), None);
+        assert_eq!(runtime_cubin_path(d, "dir_stem"), None, "디렉터리는 cubin 파일이 아니다");
+        assert_eq!(runtime_cubin_path(None, "gemma4_x_sm86"), None);
+        assert_eq!(runtime_cubin_path(Some(std::ffi::OsStr::new("")), "gemma4_x_sm86"), None);
+        assert_eq!(runtime_cubin_path(Some(dir.join("nope").as_os_str()), "gemma4_x_sm86"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 디스크 cubin은 경로당 1회만 읽어 같은 `'static` 바이트를 돌려준다(없으면 `None`).
+    #[test]
+    fn leak_cubin_file_reads_once_and_caches() {
+        let dir = std::env::temp_dir().join(format!("hd_cubin_dir_leak_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a_sm86.cubin");
+        std::fs::write(&path, synthetic_cubin()).unwrap();
+
+        let first = leak_cubin_file(&path).expect("읽기");
+        assert_eq!(first, synthetic_cubin().as_slice());
+        assert_eq!(validate_cubin(first), Ok(()));
+        // 파일이 바뀌어도 프로세스 수명 동안 첫 바이트를 유지한다(포인터 동일).
+        std::fs::write(&path, [0u8; 4]).unwrap();
+        let second = leak_cubin_file(&path).expect("캐시");
+        assert!(std::ptr::eq(first, second));
+        assert!(leak_cubin_file(&dir.join("absent.cubin")).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 환경 변수 경로 끝단: `HD_CUBIN_DIR/<stem>.cubin`이 있으면 `embedded_cubin`이 그 바이트를 돌려주고,
+    /// 변수를 해제하면 다시 내장 테이블만 본다(고유 stem이라 다른 테스트와 간섭하지 않는다).
+    #[test]
+    fn embedded_cubin_prefers_hd_cubin_dir_file() {
+        let pid = std::process::id();
+        let stem = format!("hd_env_probe_{pid}");
+        let dir = std::env::temp_dir().join(format!("hd_cubin_dir_env_{pid}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("{stem}.cubin")), synthetic_cubin()).unwrap();
+
+        std::env::remove_var(CUBIN_DIR_ENV);
+        assert!(embedded_cubin(&stem).is_none(), "미설정이면 내장 cubin만");
+        std::env::set_var(CUBIN_DIR_ENV, &dir);
+        let got = embedded_cubin(&stem);
+        std::env::remove_var(CUBIN_DIR_ENV);
+        assert_eq!(got, Some(synthetic_cubin().as_slice()));
+        assert!(embedded_cubin(&stem).is_none(), "해제 후엔 다시 내장만");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

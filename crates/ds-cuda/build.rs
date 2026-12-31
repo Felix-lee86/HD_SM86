@@ -3,12 +3,14 @@
 //! `kernels/sm86/*.cu`에 대응하는 cubin을 다음 순서로 준비한다.
 //! 1. `DS_CUBIN_DIR`가 설정되면 NVCC 없이 해당 디렉터리의 `<stem>.cubin`을 사용한다
 //!    (하나라도 누락/빈 파일이면 목록을 출력하며 빌드 실패).
-//! 2. 아니면 `nvcc -O3 -arch=sm_86 -cubin`으로 컴파일한다.
+//! 2. 아니면 `nvcc -O3 -arch=sm_86 -cubin`으로 컴파일한다(모듈별 병렬).
 //! 3. 둘 다 불가하면 경고 후 mock 모드(`DS_SM86_CUBIN_MOCK=1`)로 통과한다
 //!    (로컬 개발 PC `cargo check`/`cargo test` 허용).
 //!
 //! 준비된 cubin은 `OUT_DIR/embedded_cubins.rs`에 `include_bytes!`로 내장되어
 //! Windows MSVC 단일 바이너리·Docker에서도 외부 경로 없이 로드된다.
+//! 개발 중에는 `scripts/build_sm86_cubins.sh`(증분·병렬)로 만든 cubin 디렉터리를 런타임에
+//! `HD_CUBIN_DIR=<dir>`로 지정하면 `.cu` 1개 수정 후 Rust 재컴파일 없이 바로 실행된다.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -153,25 +155,44 @@ fn compile_with_nvcc(
     cu_files: &[PathBuf],
     out_dir: &Path,
 ) -> Vec<(String, PathBuf)> {
-    let mut built = Vec::new();
-    for cu in cu_files {
-        println!("cargo:rerun-if-changed={}", cu.display());
-        let stem = cu.file_stem().unwrap().to_string_lossy().into_owned();
-        let cubin = out_dir.join(format!("{stem}.cubin"));
-        let status = Command::new(nvcc)
-            .args(["-O3", "-arch=sm_86", "-cubin"])
-            .arg(format!("-I{}", kernel_dir.display()))
-            .arg(cu)
-            .arg("-o")
-            .arg(&cubin)
-            .status();
-        match status {
-            Ok(s) if s.success() => built.push((stem, cubin)),
-            Ok(s) => panic!("nvcc cubin 컴파일 실패({}): exit {s}", cu.display()),
-            Err(e) => panic!("nvcc 실행 실패({}): {e}", cu.display()),
+    // 모듈(.cu)은 서로 독립이므로 nvcc를 병렬로 돌린다(워커 수 = 코어 수, 최대 12).
+    // 결과는 입력 순서(파일명 정렬)대로 모아 매니페스트가 결정적이다.
+    let jobs: Vec<(String, &PathBuf, PathBuf)> = cu_files
+        .iter()
+        .map(|cu| {
+            println!("cargo:rerun-if-changed={}", cu.display());
+            let stem = cu.file_stem().unwrap().to_string_lossy().into_owned();
+            let cubin = out_dir.join(format!("{stem}.cubin"));
+            (stem, cu, cubin)
+        })
+        .collect();
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 12);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failures = std::sync::Mutex::new(Vec::<String>::new());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((_, cu, cubin)) = jobs.get(i) else { break };
+                let status = Command::new(nvcc)
+                    .args(["-O3", "-arch=sm_86", "-cubin"])
+                    .arg(format!("-I{}", kernel_dir.display()))
+                    .arg(cu)
+                    .arg("-o")
+                    .arg(cubin)
+                    .status();
+                let err = match status {
+                    Ok(s) if s.success() => continue,
+                    Ok(s) => format!("nvcc cubin 컴파일 실패({}): exit {s}", cu.display()),
+                    Err(e) => format!("nvcc 실행 실패({}): {e}", cu.display()),
+                };
+                failures.lock().unwrap().push(err);
+            });
         }
-    }
-    built
+    });
+    let failures = failures.into_inner().unwrap();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    jobs.into_iter().map(|(stem, _, cubin)| (stem, cubin)).collect()
 }
 
 fn collect_cu_files(dir: &Path) -> Vec<PathBuf> {

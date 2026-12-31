@@ -3,7 +3,7 @@
 //! - [`Gemma4DFlashConfig`]: 세 출처 스키마(`dflash_config`(z-lab) / `dflash2_config`(LEGOSpec) /
 //!   `speculators_config + transformer_layer_config`(vLLM speculators))를 1개 구조체로 정규화한다.
 //! - [`Gemma4Drafter`]: `fitq_manifest.json` 드래프터를 공용 FITQ2 아레나로 적재하고, 선형은 공용 `fitq2_sm86`
-//!   (RHT-128 + A8 → `mma_m16_fused`)로, 선형 사이 원소·norm·RoPE·어텐션은 `gemma4_sm86`의 `g4df_*`로 실행한다.
+//!   (RHT-128 + A8 → `mma_m16_fused`)로, 선형 사이 원소·norm·RoPE·어텐션은 `gemma4_dflash_sm86`의 `g4df_*`로 실행한다.
 //!   conv(`attention_conv`/`mlp_conv`)·선택기(`candidate_selector`)는 텐서 유무로 자동 판별한다(z-lab은 둘 다 없음 →
 //!   타깃 `lm_head` 로짓 argmax). 선택기 코드북 2개(BF16 256 MiB)는 핀 호스트(UVA)에 둔다.
 //! - [`gemma4_spec_generate`]: 공용 루프(검증 M=K+1 → 수락 → 컨텍스트 갱신 + 드래프트, ctx/draft CUDA Graph).

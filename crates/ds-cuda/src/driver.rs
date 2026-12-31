@@ -145,7 +145,7 @@ pub const fn driver_library_name() -> &'static str {
 }
 
 /// 필수로 로드하는 CUDA Driver API 심볼 목록(테스트·문서용).
-pub const REQUIRED_SYMBOLS: [&str; 39] = [
+pub const REQUIRED_SYMBOLS: [&str; 38] = [
     "cuInit",
     "cuDeviceGetCount",
     "cuDeviceGet",
@@ -171,7 +171,6 @@ pub const REQUIRED_SYMBOLS: [&str; 39] = [
     "cuEventRecordWithFlags",
     "cuEventSynchronize",
     "cuEventQuery",
-    "cuModuleLoad",
     "cuModuleLoadData",
     "cuModuleGetFunction",
     "cuLaunchKernel",
@@ -218,7 +217,6 @@ type FnCuEventRecordWithFlags = unsafe extern "C" fn(CUevent, CUstream, c_uint) 
 type FnCuEventSynchronize = unsafe extern "C" fn(CUevent) -> CUresult;
 type FnCuEventQuery = unsafe extern "C" fn(CUevent) -> CUresult;
 type FnCuEventDestroy = unsafe extern "C" fn(CUevent) -> CUresult;
-type FnCuModuleLoad = unsafe extern "C" fn(*mut CUmodule, *const c_char) -> CUresult;
 type FnCuModuleLoadData = unsafe extern "C" fn(*mut CUmodule, *const c_void) -> CUresult;
 type FnCuModuleGetFunction =
     unsafe extern "C" fn(*mut CUfunction, CUmodule, *const c_char) -> CUresult;
@@ -275,7 +273,6 @@ struct DriverSymbols {
     cu_event_synchronize: FnCuEventSynchronize,
     cu_event_query: FnCuEventQuery,
     cu_event_destroy_v2: FnCuEventDestroy,
-    cu_module_load: FnCuModuleLoad,
     cu_module_load_data: FnCuModuleLoadData,
     cu_module_get_function: FnCuModuleGetFunction,
     cu_module_unload: FnCuModuleUnload,
@@ -401,7 +398,6 @@ impl DriverSymbols {
                 "cuEventDestroy_v2",
                 FnCuEventDestroy
             ),
-            cu_module_load: load_symbol!(library, "cuModuleLoad", FnCuModuleLoad),
             cu_module_load_data: load_symbol!(
                 library,
                 "cuModuleLoadData",
@@ -916,15 +912,6 @@ impl CudaDriver {
         event.synchronize()
     }
 
-    /// 개발용 외부 cubin을 현재 컨텍스트에 적재한다.
-    pub(crate) fn module_load_file(&self, path: &std::path::Path) -> CudaResult<CudaModule<'_>> {
-        let name = CString::new(path.as_os_str().as_encoded_bytes())
-            .map_err(|_| CudaError::InvalidArgument("cubin 경로에 NUL 포함".into()))?;
-        let mut handle: CUmodule = ptr::null_mut();
-        check("cuModuleLoad", unsafe { (self.symbols.cu_module_load)(&mut handle, name.as_ptr()) })?;
-        Ok(CudaModule { driver: self, handle })
-    }
-
     /// `cuModuleLoadData` — cubin 이미지로 모듈 로드(RAII [`CudaModule`]).
     pub fn module_load_data(&self, image: &[u8]) -> CudaResult<CudaModule<'_>> {
         if image.is_empty() {
@@ -1430,7 +1417,7 @@ mod tests {
 
     #[test]
     fn symbol_table_is_well_formed() {
-        assert_eq!(REQUIRED_SYMBOLS.len(), 39);
+        assert_eq!(REQUIRED_SYMBOLS.len(), 38);
         let mut unique: Vec<&str> = REQUIRED_SYMBOLS.to_vec();
         unique.sort_unstable();
         unique.dedup();

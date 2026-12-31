@@ -1,20 +1,35 @@
-//! Gemma 4 sm_86 보조 커널 호스트 래퍼(`kernels/sm86/gemma4_sm86.cu`).
+//! Gemma 4 sm_86 보조 커널 호스트 래퍼(`kernels/sm86/gemma4_*_sm86.cu`, 공용 `gemma4_common.cuh`).
 //!
-//! `qwen4_fitq_gpu.rs`와 동일하게 `embedded_cubin("gemma4_sm86")`로 독립 로드한다.
+//! 커널 소스는 기능별 모듈([`GEMMA4_CUBIN_STEMS`])로 나뉘어 있고, `embedded_cubin(stem)`으로 각각
+//! 독립 로드한다(`HD_CUBIN_DIR`가 설정되면 디스크 cubin이 우선 — Rust 재컴파일 없이 `.cu` 1개만 재빌드).
+//! 호출부는 커널 이름만 넘기면 되며, 이름 → 모듈 라우팅은 [`Gemma4Kernels`]가 첫 조회 때 캐시한다.
 //! 선형 투영(GEMM/GEMV/RHT)은 `qwen4_fitq_gpu`를 재사용하며, 이 모듈은
 //! Gemma 4 고유 연산(RMSNorm·QK norm/RoPE·V unit norm·INT8 KV·SWA/Global
 //! attention·GeGLU·router·MoE 누적·logit softcap)만 감싼다.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::Mutex;
 
 use crate::cubin_registry::embedded_cubin;
-use crate::driver::{CudaDriver, CudaModule, CudaStream};
+use crate::driver::{CudaDriver, CudaFunc, CudaModule, CudaStream};
 use crate::gemma4_layout::kv_int8_meta_bytes;
 use crate::qwen4_fitq_gpu::{packed_nw, rows_wpr};
 use crate::qwen4_fitq_ref::FitqTier;
 
-/// `kernels/sm86/gemma4_sm86.cu` 내장 cubin 이름.
-pub const GEMMA4_CUBIN_STEM: &str = "gemma4_sm86";
+/// Gemma 4 커널 cubin 모듈 stem(= `kernels/sm86/<stem>.cu`). `Gemma4Kernels::load()`가 전부 로드한다.
+/// 모듈 추가/삭제는 이 목록과 `kernels/sm86`의 `.cu` 파일만 맞추면 된다(커널 이름 라우팅은 자동).
+pub const GEMMA4_CUBIN_STEMS: [&str; 9] = [
+    "gemma4_decode_sm86",
+    "gemma4_pk_sm86",
+    "gemma4_p8_sm86",
+    "gemma4_verify_sm86",
+    "gemma4_fq2_sm86",
+    "gemma4_prefill_sm86",
+    "gemma4_imma_sm86",
+    "gemma4_dflash_sm86",
+    "gemma4_sparse_dec_sm86",
+];
 /// SWA 어텐션 head_dim.
 pub const GEMMA4_HEAD_DIM_SWA: usize = 256;
 /// Global 어텐션 head_dim.
@@ -74,7 +89,7 @@ pub const GEMMA4_A8_MAX_CHUNKS: usize = 384;
 /// `gemma4_moe_dn_reduce_f32` 정적 smem `part[8][128]` 계약(최대 슬롯 수 = 블록 워프 수).
 pub const GEMMA4_MOE_MAX_TOP_K: usize = 8;
 
-/// `gemma4_sm86.cubin`의 전체 `extern "C"` 커널 심볼 목록.
+/// Gemma 4 cubin 모듈 중 기본 디코드 경로 커널 심볼 목록(26개; 전체 172개는 모듈별 cubin에 있다).
 pub const GEMMA4_KERNEL_SYMBOLS: [&str; 26] = [
     SYM_GEMMA4_RMSNORM_DIRECT_F32,
     SYM_GEMMA4_RMSNORM_RESIDUAL_SCALE_F32,
@@ -703,10 +718,28 @@ pub fn fused_norm_smem(h: usize, bufs: usize) -> Result<u32, String> {
 
 /// 커널 모듈 + 안전 런치 래퍼. 모든 포인터 인자는 디바이스 주소(`u64`)다.
 pub struct Gemma4Kernels<'d> {
-    module: CudaModule<'d>,
+    /// 로드된 cubin 모듈(`load()` = [`GEMMA4_CUBIN_STEMS`] 전부, `load_module()` = 1개).
+    modules: Vec<CudaModule<'d>>,
+    /// 커널 이름 → `modules` 인덱스. 첫 조회 때 채우는 라우팅 캐시(이름이 곧 라우팅 키).
+    routes: Mutex<HashMap<String, usize>>,
     /// HD-P3-B3: 단일 블록 norm·라우터 완전 전개판(`*_n{11,15,21}`, `gemma4_router_topk_e128`) 사용
     /// (`HD_FASTNORM`, 기본 ON). 원판과 비트 동일하다.
     fast: bool,
+}
+
+/// 커널 이름의 모듈 인덱스: 캐시 적중이면 그대로, 아니면 `has(i)`가 참인 첫 모듈을 찾아 캐시에 넣는다.
+fn resolve_route(
+    routes: &mut HashMap<String, usize>,
+    n_modules: usize,
+    name: &str,
+    mut has: impl FnMut(usize) -> bool,
+) -> Option<usize> {
+    if let Some(&i) = routes.get(name) {
+        return Some(i);
+    }
+    let i = (0..n_modules).find(|&i| has(i))?;
+    routes.insert(name.to_owned(), i);
+    Some(i)
 }
 
 /// `H = 256·NI` 완전 전개판이 있는 NI(26B 2816 → 11, 12B 3840 → 15, 31B 5376 → 21).
@@ -715,24 +748,47 @@ pub fn fast_norm_ni(h: usize) -> Option<usize> {
 }
 
 impl<'d> Gemma4Kernels<'d> {
-    /// 내장 cubin을 로드한다. mock 빌드(nvcc 없음)면 오류.
+    /// Gemma 4 cubin 모듈 전부([`GEMMA4_CUBIN_STEMS`])를 로드한다. mock 빌드(nvcc 없음)면 오류.
+    /// `HD_CUBIN_DIR/<stem>.cubin`이 있으면 내장 cubin 대신 그 파일을 쓴다.
     pub fn load(driver: &'d CudaDriver) -> Result<Self, String> {
-        Self::load_module(driver, GEMMA4_CUBIN_STEM)
+        Self::load_modules(driver, &GEMMA4_CUBIN_STEMS)
     }
 
+    /// cubin 1개(`dflash2`·`embed_lmhead`·`qwen4_prefill_sm86` 등 공용 모듈)를 같은 래퍼로 로드한다.
     pub(crate) fn load_module(driver: &'d CudaDriver, stem: &str) -> Result<Self, String> {
-        let module = if let Some(dir) = std::env::var_os("HD_CUBIN_DIR").filter(|s| !s.is_empty()) {
-            let path = std::path::PathBuf::from(dir).join(format!("{stem}.cubin"));
-            driver.module_load_file(&path).map_err(|e| format!("{} 적재 실패: {e}", path.display()))?
-        } else {
-            let image = embedded_cubin(stem).ok_or_else(|| format!("내장 cubin `{stem}` 없음(nvcc 또는 DS_CUBIN_DIR 필요)"))?;
-            driver.module_load_data(image).map_err(|e| format!("{stem} 모듈 적재 실패: {e}"))?
-        };
+
+        Self::load_modules(driver, &[stem])
+    }
+
+    fn load_modules(driver: &'d CudaDriver, stems: &[&str]) -> Result<Self, String> {
+        let mut modules = Vec::with_capacity(stems.len());
+        for stem in stems {
+            let image = embedded_cubin(stem).ok_or_else(|| {
+                format!(
+                    "내장 cubin `{stem}`이 없다(mock 빌드: nvcc 필요, DS_CUBIN_DIR 또는 HD_CUBIN_DIR 지정)"
+                )
+            })?;
+            modules.push(
+                driver
+                    .module_load_data(image)
+                    .map_err(|e| format!("cubin 모듈 `{stem}` 로드 실패: {e}"))?,
+            );
+        }
         let fast = !matches!(
             std::env::var("HD_FASTNORM").ok().as_deref().map(str::trim),
             Some("0") | Some("off") | Some("false")
         );
-        Ok(Self { module, fast })
+        Ok(Self { modules, routes: Mutex::new(HashMap::new()), fast })
+    }
+
+    /// 커널 이름으로 소속 모듈의 함수를 조회한다(첫 조회 때 모듈을 찾아 라우팅 캐시에 기록).
+    fn function(&self, name: &str) -> Result<CudaFunc<'_, 'd>, String> {
+        let idx = {
+            let mut routes = self.routes.lock().unwrap_or_else(|e| e.into_inner());
+            resolve_route(&mut routes, self.modules.len(), name, |i| self.modules[i].function(name).is_ok())
+        }
+        .ok_or_else(|| format!("{name} 조회 실패: 로드된 cubin {}개 어디에도 없다", self.modules.len()))?;
+        self.modules[idx].function(name).map_err(|e| format!("{name} 조회 실패: {e}"))
     }
 
     pub(crate) unsafe fn launch(
@@ -742,10 +798,7 @@ impl<'d> Gemma4Kernels<'d> {
         stream: &CudaStream<'_>,
         params: &mut [*mut c_void],
     ) -> Result<(), String> {
-        let f = self
-            .module
-            .function(name)
-            .map_err(|e| format!("{name} 조회 실패: {e}"))?;
+        let f = self.function(name)?;
         f.launch_raw(
             plan.grid,
             [plan.block, 1, 1],
@@ -2205,7 +2258,7 @@ mod tests {
     /// HD-P3-B3: 완전 전개판(`*_n{11,15,21}`, `gemma4_router_topk_e128`)과 지속형 `gemma4_verify_plain_p`가
     /// 원판(`gemma4_residual_norm_f32`·`moe_pre`·`moe_tail`·`router_softmax_topk`·`gemma4_verify_plain`)과 비트 동일한지.
     #[test]
-    #[ignore = "SM86 GPU + 임베디드 gemma4_sm86 cubin 필요"]
+    #[ignore = "SM86 GPU + 임베디드 gemma4_*_sm86 cubin 필요"]
     fn gpu_hd_p3b3_fast_kernels_match_original() {
         use crate::driver::CU_STREAM_NON_BLOCKING;
         let driver = CudaDriver::load().expect("드라이버");
@@ -2601,10 +2654,62 @@ mod tests {
         }
     }
 
+    /// 분할된 Gemma 4 CUDA 소스 전체(공용 헤더 + 모듈 9개) — 소스 계약 테스트용.
+    const GEMMA4_CUDA_SRC: [&str; 10] = [
+        include_str!("../../../kernels/sm86/gemma4_common.cuh"),
+        include_str!("../../../kernels/sm86/gemma4_decode_sm86.cu"),
+        include_str!("../../../kernels/sm86/gemma4_pk_sm86.cu"),
+        include_str!("../../../kernels/sm86/gemma4_p8_sm86.cu"),
+        include_str!("../../../kernels/sm86/gemma4_verify_sm86.cu"),
+        include_str!("../../../kernels/sm86/gemma4_fq2_sm86.cu"),
+        include_str!("../../../kernels/sm86/gemma4_prefill_sm86.cu"),
+        include_str!("../../../kernels/sm86/gemma4_imma_sm86.cu"),
+        include_str!("../../../kernels/sm86/gemma4_dflash_sm86.cu"),
+        include_str!("../../../kernels/sm86/gemma4_sparse_dec_sm86.cu"),
+    ];
+
+    /// `GEMMA4_CUBIN_STEMS` ↔ `kernels/sm86/gemma4_*_sm86.cu` 1:1(누락·고아·구 모놀리스 없음).
+    #[test]
+    fn cubin_stems_match_kernel_sources() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernels/sm86");
+        let mut on_disk: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| n.starts_with("gemma4_") && n.ends_with("_sm86.cu"))
+            .map(|n| n.trim_end_matches(".cu").to_owned())
+            .collect();
+        on_disk.sort();
+        let mut stems: Vec<String> = GEMMA4_CUBIN_STEMS.iter().map(|s| s.to_string()).collect();
+        stems.sort();
+        assert_eq!(on_disk, stems, "GEMMA4_CUBIN_STEMS와 gemma4_*_sm86.cu가 어긋남");
+        assert!(stems.windows(2).all(|w| w[0] != w[1]), "stem 중복");
+        assert!(!dir.join("gemma4_sm86.cu").exists(), "분할 전 모놀리스가 남아 있다");
+        assert!(dir.join("gemma4_common.cuh").is_file());
+        // 모듈 .cu는 공용 헤더만 include하고 공용 헤더(`gemma4_common.cuh`)엔 커널 정의가 없다.
+        assert!(GEMMA4_CUDA_SRC[1..].iter().all(|m| m.contains("#include \"gemma4_common.cuh\"")));
+        let defined = |l: &str| l.contains("__global__") && !l.trim_start().starts_with("//") && !l.contains("##");
+        assert!(!GEMMA4_CUDA_SRC[0].lines().any(defined), "common 헤더에 직접 정의된 커널이 있다");
+    }
+
+    /// 커널 이름 → 모듈 라우팅: 첫 조회 때 앞 모듈부터 탐색해 캐시하고, 이후엔 탐색하지 않는다.
+    #[test]
+    fn route_resolution_caches_first_module() {
+        let mut routes = HashMap::new();
+        let mut probes = 0;
+        assert_eq!(resolve_route(&mut routes, 4, "a", |i| { probes += 1; i == 2 }), Some(2));
+        assert_eq!(probes, 3, "0,1,2번 모듈만 탐색");
+        assert_eq!(resolve_route(&mut routes, 4, "a", |_| panic!("캐시 적중인데 탐색함")), Some(2));
+        assert_eq!(resolve_route(&mut routes, 4, "zzz", |_| false), None);
+        assert!(!routes.contains_key("zzz"), "없는 이름은 캐시하지 않는다");
+        assert_eq!(resolve_route(&mut routes, 4, "dup", |i| i >= 1), Some(1), "앞 모듈 우선");
+        assert_eq!(resolve_route(&mut routes, 0, "x", |_| true), None);
+    }
+
     /// CUDA 소스와 호스트 상수·식 계약(분할 상한·기하·빈 분할 조기 리턴·축약 커널 존재).
     #[test]
     fn splitkv_cuda_source_contract() {
-        let src = include_str!("../../../kernels/sm86/gemma4_sm86.cu");
+        let src = GEMMA4_CUDA_SRC.concat();
+        let src = src.as_str();
         assert!(src.contains(&format!("#define G4_ATTN_MAX_SPLITS {GEMMA4_ATTN_SPLITS}")));
         assert!(src.contains("const int c = (n + n_splits - 1) / n_splits;"));
         assert!(src.contains("*n_active = (n + c - 1) / c;"));
@@ -2620,7 +2725,7 @@ mod tests {
     /// GPU: 실제 26B 형상·긴 문맥에서 Split-KV 디코드(부분합+축약)가 f64 CPU 참조와 일치.
     /// SWA: n_q 16/n_kv 8, window 1024, pos 2100(링 랩). Global: n_q 16/n_kv 2, pos 2047·5.
     #[test]
-    #[ignore = "SM86 GPU + 임베디드 gemma4_sm86 cubin 필요"]
+    #[ignore = "SM86 GPU + 임베디드 gemma4_*_sm86 cubin 필요"]
     fn gpu_attn_splitkv_matches_cpu_long_context() {
         use crate::driver::CU_STREAM_NON_BLOCKING;
         let mut st = 0x2545_f491_4f6c_dd1du64;
