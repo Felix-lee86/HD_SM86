@@ -58,6 +58,11 @@ fn parse_args() -> Result<Args, String> {
             "--max-ctx" => a.max_ctx = it.next().ok_or("--max-ctx 값")?.parse().map_err(|e| format!("{e}"))?,
             "--gen" => a.gen = it.next().ok_or("--gen 값")?.parse().map_err(|e| format!("{e}"))?,
             "--prompt" => a.prompts.push(it.next().ok_or("--prompt 값")?),
+            // 인자 1개 128 KiB 한도를 넘는 장문(256K) 프롬프트는 파일로 받는다.
+            "--prompt-file" => {
+                let path = it.next().ok_or("--prompt-file 값")?;
+                a.prompts.push(std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?);
+            }
             other => return Err(format!("알 수 없는 인자 {other}")),
         }
     }
@@ -265,7 +270,12 @@ fn run() -> Result<(), String> {
         if let Some(dr) = drafter.as_mut() {
             let (out, st) = gemma4_spec_generate(&mut exec, dr, &ids, a.gen, &eos)?;
             let decoded = tok.decode(&out, false).map_err(|e| e.to_string())?;
-            println!("---- prompt {:?} ({} tok)\n[ids] {:?}", p, ids.len(), ids);
+            if ids.len() <= 8192 {
+                println!("---- prompt {:?} ({} tok)\n[ids] {:?}", p, ids.len(), ids);
+            } else {
+                // 장문은 앞 200자와 토큰 수만 남긴다(로그 크기).
+                println!("---- prompt {:?}… ({} tok)", p.chars().take(200).collect::<String>(), ids.len());
+            }
             println!("[out ids] {:?}", out);
             println!("[text] {decoded}");
             let r = st.rounds.max(1) as f64;
@@ -388,7 +398,12 @@ fn run() -> Result<(), String> {
                 100. * accepted as f64 / proposed.max(1) as f64);
         }
         let decoded = tok.decode(&out, false).map_err(|e| e.to_string())?;
-        println!("---- prompt {:?} ({} tok)\n[ids] {:?}", p, ids.len(), ids);
+        if ids.len() <= 8192 {
+                println!("---- prompt {:?} ({} tok)\n[ids] {:?}", p, ids.len(), ids);
+            } else {
+                // 장문은 앞 200자와 토큰 수만 남긴다(로그 크기).
+                println!("---- prompt {:?}… ({} tok)", p.chars().take(200).collect::<String>(), ids.len());
+            }
         println!("[out ids] {:?}", out);
         println!("[text] {decoded}");
         println!(

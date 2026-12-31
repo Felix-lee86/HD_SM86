@@ -9,8 +9,90 @@ use crate::qwen4_gpu_exec::kargs;
 
 pub(super) struct Batch<'d> {
     pub(super) work: DeviceBuf<'d>,
+    #[cfg(test)]
+    pub(super) global_pack_tiles: usize,
+    /// 시험용: 후보가 k 이하여도 희소 커널(전부 선택)을 실행해 완전 정독과 비트 비교한다.
+    #[cfg(test)]
+    pub(super) sparse_force: bool,
+    pub(super) pfa: PfAttnCfg,
     pf: Option<(Gemma4Kernels<'d>, CublasF16)>,
     exact: Option<(Gemma4Kernels<'d>, crate::cublas_bf16::CublasBf16)>,
+}
+
+/// HD-PF-2000 청크 프리필 어텐션 설정(실행기 생성 시 환경 변수를 1회 읽는다).
+/// - `HD_EXACT_PREFILL=1`: 66fcfb17 경로(SWA·전역 hi/lo 2-pass, 전역 완전 정독 스트리밍).
+/// - `HD_PF_1PASS=0`이면 2-pass, `HD_SPARSE=0`이면 전역 완전 정독.
+/// - 전역 희소: 청크 시작 ≥ `HD_SPARSE_FROM`이면 싱크 `HD_SPARSE_SINK`키 + 선택 `HD_SPARSE_TOPK`키(32키 타일)
+///   + 국소 `HD_SPARSE_LOCAL`키 + 청크 자신만 본다. 선택은 표본 `HD_SPARSE_SAMPLE`행 × 그룹 질의의 거친 질량
+///   (q·중앙 + `HD_SPARSE_ALPHA`·|q|·반경), 프롬프트 마지막 청크의 끝 `HD_SPARSE_TAIL`행은 전체 키를 정독한다.
+///   KV 캐시는 그대로 전량 저장되고 디코드·검증은 항상 전체를 읽는다.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PfAttnCfg {
+    /// `HD_EXACT_PREFILL=1`: 66fcfb17 경로(2-pass·완전 정독·고정 크기 청크 분할).
+    pub exact: bool,
+    pub one: bool,
+    pub sparse: bool,
+    pub from: usize,
+    pub sink_tiles: usize,
+    pub local: usize,
+    pub topk_tiles: usize,
+    pub sample: usize,
+    pub tail: usize,
+    pub alpha: f32,
+}
+
+impl PfAttnCfg {
+    pub fn from_env() -> Self {
+        let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_ascii_lowercase());
+        let num = |k: &str, d: usize| var(k).and_then(|v| v.parse::<usize>().ok()).unwrap_or(d);
+        let off = |k: &str| matches!(var(k).as_deref(), Some("0" | "off" | "false"));
+        let exact = matches!(var("HD_EXACT_PREFILL").as_deref(), Some("1" | "on" | "true"));
+        let alpha = var("HD_SPARSE_ALPHA").and_then(|v| v.parse::<f32>().ok())
+            .filter(|a| a.is_finite() && (0.0..=4.0).contains(a)).unwrap_or(0.25);
+        let (sink_tiles, local) = (num("HD_SPARSE_SINK", 128).div_ceil(32), num("HD_SPARSE_LOCAL", 1024));
+        let topk_tiles = num("HD_SPARSE_TOPK", 2048).div_ceil(32).max(1);
+        Self {
+            exact,
+            one: !exact && !off("HD_PF_1PASS"),
+            sparse: !exact && !off("HD_SPARSE"),
+            // 기본: 청크 시작이 행당 키 예산(싱크 + 선택 + 국소 = 3,200)을 넘어 희소가 정독보다 싸지는 지점.
+            from: num("HD_SPARSE_FROM", (sink_tiles + topk_tiles) * 32 + local),
+            sink_tiles,
+            local,
+            topk_tiles,
+            sample: num("HD_SPARSE_SAMPLE", 64).clamp(1, 512),
+            tail: num("HD_SPARSE_TAIL", 256),
+            alpha,
+        }
+    }
+}
+
+/// 청크 1-Pass FFN(`gemma4_gu_a8*`) 적용 가능 여부와 커널 변형(가중치·`HD_FFN_FUSE`만으로 판정).
+pub(super) fn ffn_fusable_mlp(mlp: &Gemma4MlpGpu) -> Option<(&'static str, u32)> {
+    let (g, u, dn) = (&mlp.gate_proj, &mlp.up_proj, &mlp.down_proj);
+    let direct = |d: &FitqMatDesc| match d.kind {
+        Gemma4LinearKind::Packed(_) | Gemma4LinearKind::Fitq2(_) => true,
+        Gemma4LinearKind::Plain8 => plain_blocks(d) == 1,
+        Gemma4LinearKind::ExactBf16 => false,
+    };
+    let k = dn.k;
+    let ok = std::env::var("HD_FFN_FUSE").as_deref() != Ok("0")
+        && direct(g)
+        && direct(u)
+        && direct(dn)
+        && shares_rotated_input(g, u)
+        && (g.rot_out, u.rot_out, g.n, u.n) == (128, 128, k, k)
+        && dn.sign_in != 0;
+    let (name, threads) = ok.then(|| gu_a8_variant(k, dn.rot_in)).flatten()?;
+    if matches!(g.kind, Gemma4LinearKind::Fitq2(_)) {
+        return Some(("gemma4_gu_a8_w32_v2", 1024));
+    }
+    Some((name, threads))
+}
+
+/// `G4Pack<D>` 한 타일(32키 × KV 헤드 1개) 바이트: K·V s8 + 128열별 f32 스케일.
+const fn pack_tile_bytes(hd: usize) -> usize {
+    32 * (2 * hd + hd / 128 * 8)
 }
 
 fn plain_blocks(d: &FitqMatDesc) -> usize {
@@ -52,6 +134,11 @@ impl<'d> Batch<'d> {
         Ok(Self {
             exact,
             work: drv.mem_alloc(bytes).map_err(|e| e.to_string())?,
+            #[cfg(test)]
+            global_pack_tiles: usize::MAX,
+            #[cfg(test)]
+            sparse_force: false,
+            pfa: PfAttnCfg::from_env(),
             pf,
         })
     }
@@ -72,7 +159,7 @@ pub(super) fn work_bytes(
     let mut bytes = VERIFY * cfg.vocab_size * 4;
     if chunk {
         // G4Pack 한 행은 K/V s8과 각 128열별 f32 스케일을 갖는다.
-        // 16K까지 언팩 공간을 공유하고 더 긴 입력도 공간이 허용되면 IMMA를 사용한다.
+        // 전역 팩은 최소 16K까지 확보하고, 긴 문맥에서는 같은 공간을 순차 재사용한다.
         let global = cfg.max_ctx.min(16384).next_multiple_of(32) * cfg.n_kv_global;
         let swa = (cfg.sliding_window + rows - 1).next_multiple_of(32) * cfg.n_kv_swa;
         bytes = bytes.max(65536).max(global * 1056).max(swa * 528);
@@ -159,6 +246,9 @@ impl<'d> Gemma4GpuExec<'d> {
         let (q, sx) = self.a8_ptrs();
         let sq = sx + (m * 4) as u64;
         let (src, rot) = if k > 8192 && rot > 1 {
+            if (m * k * 4) as u64 > self.aux.lin_rot_in.bytes {
+                return Err(format!("row_a8 rht_in {m}x{k} > lin_rot_in {} B", self.aux.lin_rot_in.bytes));
+            }
             let dst = self.aux_ptr(self.aux.lin_rot_in);
             self.qwen.rht_in(&self.stream, x, sign, dst, m, k, rot)?;
             (dst, 1)
@@ -200,6 +290,9 @@ impl<'d> Gemma4GpuExec<'d> {
                 if let Some((cast, cb)) = &self.batch.exact {
                     // 원본 BF16 가중치 + BF16 입력, f32 누산 및 출력. AR·Verify는 공용 GEMV 유지.
                     let tmp = self.aux_ptr(self.aux.lin_rot_in);
+                    if (m * k * 2) as u64 > self.aux.lin_rot_in.bytes {
+                        return Err(format!("{}: BF16 입력 {m}x{k} > lin_rot_in {} B", d.name, self.aux.lin_rot_in.bytes));
+                    }
                     let len = i32::try_from(m * k).map_err(|_| "BF16 변환 길이 초과")?;
                     unsafe {
                         cast.launch("dflash_f32_to_bf16_kernel", plan((m * k).div_ceil(256), 1, 256),
@@ -294,6 +387,9 @@ impl<'d> Gemma4GpuExec<'d> {
         let (unit, corr) = self.unpack_s8(d)?;
         // GEMM의 남는 행은 사용자 KV에 들어가지 않는다. 회전 출력 공간은 항상 4행 단위.
         let dst = self.aux_ptr(self.aux.lin_rot_out);
+        if (m.next_multiple_of(4) * n * 4) as u64 > self.aux.lin_rot_out.bytes {
+            return Err(format!("{}: 역회전 임시 {m}x{n} > lin_rot_out {} B", d.name, self.aux.lin_rot_out.bytes));
+        }
         let ni = n as i32;
         if let Some(p) = d.binding() {
             // 4행 패딩이 있으면 임시 버퍼에서 실제 행만 내보낸다.
@@ -352,26 +448,7 @@ impl<'d> Gemma4GpuExec<'d> {
 
     /// 1-Pass FFN 적용 가능 여부와 커널 변형. `HD_FFN_FUSE=0`이면 끈다.
     pub(super) fn ffn_fusable(&self, mlp: &Gemma4MlpGpu) -> Option<(&'static str, u32)> {
-        let (g, u, dn) = (&mlp.gate_proj, &mlp.up_proj, &mlp.down_proj);
-        let direct = |d: &FitqMatDesc| match d.kind {
-            Gemma4LinearKind::Packed(_) | Gemma4LinearKind::Fitq2(_) => true,
-            Gemma4LinearKind::Plain8 => plain_blocks(d) == 1,
-            Gemma4LinearKind::ExactBf16 => false,
-        };
-        let k = dn.k;
-        let ok = std::env::var("HD_FFN_FUSE").as_deref() != Ok("0")
-            && self.batch.pf.is_some()
-            && direct(g)
-            && direct(u)
-            && direct(dn)
-            && shares_rotated_input(g, u)
-            && (g.rot_out, u.rot_out, g.n, u.n) == (128, 128, k, k)
-            && dn.sign_in != 0;
-        let (name, threads) = ok.then(|| gu_a8_variant(k, dn.rot_in)).flatten()?;
-        if matches!(g.kind, Gemma4LinearKind::Fitq2(_)) {
-            return Some(("gemma4_gu_a8_w32_v2", 1024));
-        }
-        Some((name, threads))
+        self.batch.pf.as_ref().and_then(|_| ffn_fusable_mlp(mlp))
     }
 
     /// 잔차·norm 융합 A8([`Self::residual_norm_a8`])의 입력 계약: row_a8 직행(H열·K ≤ 8192·K64 부분합 아님)·회전 입력.
@@ -465,24 +542,35 @@ impl<'d> Gemma4GpuExec<'d> {
         Ok(true)
     }
 
-    /// 긴 FITQ2 입력은 어텐션이 끝날 때까지 비어 있는 FFN 영역도 팩에 쓸 수 있다.
-    /// 두 영역의 수명은 같은 스트림에서 순차적이며 추가 VRAM은 없다.
+    /// FITQ1·2 모두 QKV 투영이 끝났고 FFN·MoE는 O 투영 뒤에 시작한다.
+    /// 같은 스트림에서 언팩 공간과 gate/up 중 큰 쪽을 잠시 빌린다.
     fn attention_pack(&self) -> (u64, usize) {
         let gu = self.scratch.gate_up;
-        if self.fitq2.is_some() && gu.bytes as usize > self.batch.work.len() {
+        if gu.bytes as usize > self.batch.work.len() {
             (self.scratch_ptr(gu), gu.bytes as usize)
         } else {
             (self.batch.work.as_raw(), self.batch.work.len())
         }
     }
 
-    /// 청크 어텐션 IMMA 경로 사용 여부와 팩 범위 (first, tiles). [`Self::tile_attention`]과 같은 조건.
-    fn imma_range(&self, m: usize, hd: usize, nk: usize) -> Option<(i32, usize)> {
+    /// 질의 A8 융합과 어텐션이 같은 (첫 키, 전체 타일 수, 팩당 타일 수)를 사용한다.
+    fn imma_range(&self, m: usize, hd: usize, nk: usize) -> Option<(i32, usize, usize)> {
         let start = self.kv_pos as i32;
         let first = if hd == 256 { (start + 1 - self.cfg.sliding_window as i32).max(0) } else { 0 };
         let tiles = ((start + m as i32 - first) as usize).div_ceil(32);
-        let bytes = tiles * nk * 32 * (2 * hd + hd / 128 * 8);
-        (m >= 64 && bytes <= self.attention_pack().1).then_some((first, tiles))
+        let capacity = self.attention_pack().1 / (nk * pack_tile_bytes(hd));
+        #[cfg(test)]
+        let capacity = if hd == 512 { capacity.min(self.batch.global_pack_tiles) } else { capacity };
+        // 단문 꼬리의 기존 산술은 유지한다. M≤8은 별도 디코드·검증 경로다.
+        if capacity == 0 || (m < 64 && (m <= VERIFY || hd != 512 || self.kv_pos + m <= 16384)) {
+            return None;
+        }
+        if tiles > capacity && (hd != 512 || std::env::var("HD_IMMA512S").as_deref() == Ok("0")
+            || std::env::var("HD_PF_ATTN_V2").as_deref() == Ok("0"))
+        {
+            return None;
+        }
+        Some((first, tiles, capacity))
     }
 
     /// HD-P3-C2: IMMA 경로면 질의 q_norm·RoPE와 A8(qa8)을 1-Pass로 낸다(`HD_PF_FUSE_V2=0`이면 끔).
@@ -536,6 +624,8 @@ impl<'d> Gemma4GpuExec<'d> {
         hd: usize,
         nk: usize,
         slot: &Gemma4KvSlotLayout,
+        ring: Option<u64>,
+        last_chunk: bool,
     ) -> Result<(), String> {
         let (mi, nq, nki, win, cap) = (
             m as i32,
@@ -550,11 +640,10 @@ impl<'d> Gemma4GpuExec<'d> {
             slot.cell.meta_offset as i32,
             self.eps,
         );
-        // 전역 K/V 재구성 및 V 전치를 청크당 한 번 수행한다. 기존 언팩 공간을 넘는
-        // 긴 문맥과 64질의 미만의 꼬리는 온라인 타일 경로로 처리한다.
+        // 팩마다 K/V 재구성 및 V 전치를 한 번만 수행한다.
         let start = self.kv_pos as i32;
         let last = start + mi - 1;
-        if let Some((first, tiles)) = self.imma_range(m, hd, nk) {
+        if let Some((first, tiles, capacity)) = self.imma_range(m, hd, nk) {
             let xq = self.aux_ptr(self.aux.lin_rot_in);
             let (_, sc) = self.a8_ptrs();
             let pack = self.attention_pack().0;
@@ -562,9 +651,11 @@ impl<'d> Gemma4GpuExec<'d> {
             let split = hd == 512 && std::env::var("HD_IMMA512S").as_deref() != Ok("0");
             // HD-P3-C2: 질의 단편 SMEM 상주 V2(V1과 비트 동일). HD_PF_ATTN_V2=0이면 V1.
             let v2 = (hd == 256 || split) && std::env::var("HD_PF_ATTN_V2").as_deref() != Ok("0");
+            // HD-PF-2000: V2 팩·질의 버퍼를 그대로 쓰는 1-pass(HD_EXACT_PREFILL=1 또는 HD_PF_1PASS=0이면 2-pass).
+            let one = v2 && self.batch.pfa.one;
             let name = match (v2, split) {
-                (true, true) => "gemma4_imma2_512s".to_string(),
-                (true, false) => "gemma4_imma2_256".to_string(),
+                (true, true) => format!("gemma4_imma{}_512s", if one { 1 } else { 2 }),
+                (true, false) => format!("gemma4_imma{}_256", if one { 1 } else { 2 }),
                 (false, true) => "gemma4_imma_512s".to_string(),
                 (false, false) => format!("gemma4_imma_{hd}"),
             };
@@ -579,23 +670,45 @@ impl<'d> Gemma4GpuExec<'d> {
                         &mut kargs![q, xq, sc],
                     )?;
                 }
+                if hd == 512 && one && split && self.sparse_global(xq, sc, kv, kn, cs, sn, out, q, m, nk, slot, last_chunk)? {
+                    return Ok(());
+                }
+                // SWA 링 분할: 위치 start 이상(청크 새 키)은 링 밖 선형 임시 셀에서 읽는다.
+                let (kv2, sp) = ring.map_or((kv, i32::MAX), |t| (t, start));
                 // V2 커널은 단편 순서 팩(gemma4_prepare2_*)을 읽는다.
-                self.kernels.launch(
-                    &format!("gemma4_prepare{}_{hd}", if v2 { "2" } else { "" }),
-                    plan(tiles * 8, nk, 128),
-                    &self.stream,
-                    &mut kargs![kv, kn, cs, sn, pack, first, last, nki, cap, cell, vo, meta, eps],
-                )?;
-                return self.kernels.launch(
-                    &name,
-                    grid,
-                    &self.stream,
-                    &mut kargs![xq, sc, pack, out, start, first, mi, nq, nki, win],
-                );
+                let prepare = format!("gemma4_prepare{}_{hd}", if v2 { "2" } else { "" });
+                for offset in (0..tiles).step_by(capacity) {
+                    let count = capacity.min(tiles - offset);
+                    let begin = first + (offset * 32) as i32;
+                    let end = last.min(begin + (count * 32 - 1) as i32);
+                    self.kernels.launch(
+                        &prepare,
+                        plan(count * 8, nk, 128),
+                        &self.stream,
+                        &mut kargs![kv, kn, cs, sn, pack, begin, end, nki, cap, cell, vo, meta, eps, kv2, sp],
+                    )?;
+                    if tiles <= capacity {
+                        return self.kernels.launch(
+                            &name,
+                            grid,
+                            &self.stream,
+                            &mut kargs![xq, sc, pack, out, start, first, mi, nq, nki, win],
+                        );
+                    }
+                    // A8 변환 뒤 Q 원본은 읽지 않는다. 행·헤드당 512개 f32 중 2개 분량을
+                    // (mx, den)에 쓰고, 정규화 전 누산기는 out에 그대로 보존한다.
+                    self.kernels.launch(
+                        if one { "gemma4_imma1_512s_stream" } else { "gemma4_imma2_512s_stream" },
+                        grid,
+                        &self.stream,
+                        &mut kargs![xq, sc, pack, out, start, begin, mi, nq, nki, win, end, q],
+                    )?;
+                }
+                return Ok(());
             }
         }
-        if q_ready {
-            return Err("q_ready인데 IMMA 경로 밖".into());
+        if q_ready || ring.is_some() {
+            return Err("q_ready 또는 SWA 링 분할인데 IMMA 경로 밖".into());
         }
         let mut a = kargs![q, kv, kn, cs, sn, pos, out, mi, nq, nki, win, cap, cell, vo, meta, eps];
         unsafe {
@@ -606,6 +719,191 @@ impl<'d> Gemma4GpuExec<'d> {
                 &mut a,
             )
         }
+    }
+
+    /// HD-PF-2000 SWA 링 분할: IMMA 청크의 새 키 m행을 담을 선형 임시 셀 주소(팩 뒤, 어텐션 팩 공간 안).
+    /// 링은 window+63행만 두고, 팩 뒤에 링에 마지막 min(m, 용량)행을 쓴다. 공간이 없으면 None.
+    pub(super) fn swa_ring_tmp(&self, m: usize, nk: usize, cell: u64) -> Option<u64> {
+        let (_, tiles, _) = self.imma_range(m, 256, nk)?;
+        let (base, total) = self.attention_pack();
+        let pack = (tiles * nk * pack_tile_bytes(256)).next_multiple_of(256);
+        (pack as u64 + m as u64 * cell <= total as u64).then_some(base + pack as u64)
+    }
+
+    /// HD-PF-2000 전역 희소 프리필. 조건 밖이면 `Ok(false)`(완전 정독 경로로 계속).
+    /// 팩 = [싱크 + KV 헤드별 상위 k 타일(위치 오름차순)] + [first_l부터 국소 연속 타일]. 선택은 후보 타일 요약
+    /// (q·중앙 + alpha·|q|·반경)과 표본 질의의 INT8 GEMM 점수를 질의별 최댓값 기준 exp 합(거친 질량)으로 매긴다.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sparse_global(
+        &self,
+        xq: u64,
+        sc: u64,
+        kv: u64,
+        kn: u64,
+        cs: u64,
+        sn: u64,
+        out: u64,
+        qf: u64,
+        m: usize,
+        nk: usize,
+        slot: &Gemma4KvSlotLayout,
+        last_chunk: bool,
+    ) -> Result<bool, String> {
+        let c = self.batch.pfa;
+        let start = self.kv_pos;
+        if !c.sparse || m < 64 || start < c.from {
+            return Ok(false);
+        }
+        let (s_t, k_t, lw) = (c.sink_tiles, c.topk_tiles, c.local.max(1));
+        // 16행 묶음 첫 위치 p0의 국소 시작 타일 L0 = (p0 - lw + 1)/32(커널과 같은 식). 후보는 마지막 묶음의 L0 앞까지.
+        let l0 = |p0: usize| (p0 + 1).saturating_sub(lw) / 32;
+        let (lo_t, cand_end) = (l0(start), l0(start + ((m - 1) & !15)));
+        // 후보가 k 이하면 전부 선택 = 완전 정독과 같은 타일 순서·같은 값이다.
+        #[cfg(test)]
+        let force = self.batch.sparse_force && cand_end > s_t;
+        #[cfg(not(test))]
+        let force = false;
+        if cand_end <= s_t + k_t && !force {
+            return Ok(false);
+        }
+        let n_cand = cand_end - s_t;
+        let npre = s_t + k_t;
+        let first_l = lo_t * 32;
+        let last_key = start + m - 1;
+        let nloc = (last_key - first_l) / 32 + 1;
+        let nq = self.cfg.n_heads;
+        let g = nq / nk;
+        let s_rows = c.sample.min(m);
+        let stride = (m / s_rows).max(1);
+        let mq = (s_rows * g).next_multiple_of(4);
+        let t_pad = n_cand.next_multiple_of(32);
+        let tile = pack_tile_bytes(512);
+        let al = |x: usize| x.next_multiple_of(256);
+        let sizes = [
+            al((npre + nloc) * nk * tile),
+            al(nk * t_pad * 1024),
+            al(nk * t_pad * 4),
+            al(nk * mq * 1024),
+            al(nk * mq * 4),
+            al(nk * mq * t_pad * 4),
+            al(nk * mq * 4),
+            al(nk * t_pad * 4),
+            al(nk * npre * 4),
+        ];
+        let (base, total) = self.attention_pack();
+        if sizes.iter().sum::<usize>() > total {
+            return Ok(false);
+        }
+        let mut ptr = [0u64; 9];
+        let mut cur = base;
+        for (p, s) in ptr.iter_mut().zip(sizes) {
+            *p = cur;
+            cur += s as u64;
+        }
+        let [pack, sum, ssc, qsm, qsc, lg, mxq, mass, tab] = ptr;
+        let st = &self.stream;
+        let (cell, meta, eps, alpha) = (slot.cell.cell_bytes as i32, slot.cell.meta_offset as i32, self.eps, c.alpha);
+        let (t0, ldt) = (s_t as i32, t_pad as i32);
+        self.kernels.launch(
+            "gemma4_tile_sum_512",
+            Gemma4LaunchPlan { grid: [n_cand as u32, nk as u32, 1], block: 128, smem: 0 },
+            st,
+            &mut kargs![kv, kn, cs, sn, sum, ssc, t0, ldt, cell, meta, eps, alpha],
+        )?;
+        let (mi, nqi, nki, si, stri, ldq) = (m as i32, nq as i32, nk as i32, s_rows as i32, stride as i32, mq as i32);
+        self.kernels.launch(
+            "gemma4_q_sample_512",
+            plan((s_rows * nq).div_ceil(4), 1, 128),
+            st,
+            &mut kargs![xq, sc, qsm, qsc, mi, nqi, nki, si, stri, ldq],
+        )?;
+        let cb = &self.batch.pf.as_ref().ok_or("청크 비활성")?.1;
+        for h in 0..nk {
+            cb.gemm_i8_nt(
+                mq,
+                t_pad,
+                1024,
+                qsm + (h * mq * 1024) as u64,
+                sum + (h * t_pad * 1024) as u64,
+                lg + (h * mq * t_pad * 4) as u64,
+                st.handle(),
+            )?;
+        }
+        let (n, nqr, ldl) = (n_cand as i32, (s_rows * g) as i32, t_pad as i32);
+        let (gi, si0, lwi) = (g as i32, start as i32, lw as i32);
+        self.kernels.launch("gemma4_sc_rowmax", plan(s_rows * g, nk, 256), st,
+            &mut kargs![lg, qsc, ssc, mxq, n, ldl, ldq, ldt, gi, mi, stri, si0, lwi, t0])?;
+        self.kernels.launch("gemma4_sc_mass", plan(n_cand.div_ceil(256), nk, 256), st,
+            &mut kargs![lg, qsc, ssc, mxq, mass, n, nqr, ldl, ldq, ldt, gi, mi, stri, si0, lwi, t0])?;
+        let (ki, sinki, ntab) = (k_t as i32, s_t as i32, npre as i32);
+        self.kernels.launch("gemma4_sc_topk", plan(nk, 1, 1024), st, &mut kargs![mass, tab, n, ki, sinki, ldt, ntab])?;
+        let lk = last_key as i32;
+        self.kernels.launch("gemma4_prepare2t_512", plan(npre * 8, nk, 128), st,
+            &mut kargs![kv, kn, cs, sn, pack, lk, nki, cell, meta, eps, tab, ntab])?;
+        let (fl, capi, vo, sp) = (first_l as i32, slot.capacity as i32, slot.cell.v_offset.unwrap_or(0) as i32, i32::MAX);
+        let lpack = pack + (npre * nk * tile) as u64;
+        self.kernels.launch("gemma4_prepare2_512", plan(nloc * 8, nk, 128), st,
+            &mut kargs![kv, kn, cs, sn, lpack, fl, lk, nki, capi, cell, vo, meta, eps, kv, sp])?;
+        let (win, np) = (self.cfg.sliding_window as i32, npre as i32);
+        self.kernels.launch("gemma4_imma1_512s_sparse", plan(nq, m.div_ceil(32), 128), st,
+            &mut kargs![xq, sc, pack, out, si0, fl, mi, nqi, nki, win, np, tab, lwi])?;
+        if last_chunk && c.tail > 0 {
+            self.exact_tail(xq, sc, kv, kn, cs, sn, out, qf, m, c.tail.min(m), nk, slot)?;
+        }
+        Ok(true)
+    }
+
+    /// 희소 청크가 프롬프트 끝이면 마지막 `rows`행만 전체 키를 1-pass로 정독해 출력 행을 덮어쓴다
+    /// (첫 생성 토큰 로짓이 모든 키를 본다). 팩 공간을 넘으면 기존 스트리밍과 같은 순차 팩을 쓴다.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn exact_tail(
+        &self,
+        xq: u64,
+        sc: u64,
+        kv: u64,
+        kn: u64,
+        cs: u64,
+        sn: u64,
+        out: u64,
+        qf: u64,
+        m: usize,
+        rows: usize,
+        nk: usize,
+        slot: &Gemma4KvSlotLayout,
+    ) -> Result<(), String> {
+        let nq = self.cfg.n_heads;
+        let r0 = m - rows;
+        let last_key = (self.kv_pos + m - 1) as i32;
+        let (pack, total) = self.attention_pack();
+        let capacity = total / (nk * pack_tile_bytes(512));
+        let tiles = (last_key as usize + 1).div_ceil(32);
+        if capacity == 0 {
+            return Err("전역 정독 꼬리 팩 공간 없음".into());
+        }
+        let xq_r = xq + (r0 * nq * 512) as u64;
+        let sc_r = sc + (r0 * nq * 16) as u64;
+        let out_r = out + (r0 * nq * 512 * 4) as u64;
+        let st_r = qf + (r0 * nq * 8) as u64;
+        let (si0, ri, nqi, nki, win) = ((self.kv_pos + r0) as i32, rows as i32, nq as i32, nk as i32,
+            self.cfg.sliding_window as i32);
+        let (capi, cell, vo, meta, eps, sp) = (slot.capacity as i32, slot.cell.cell_bytes as i32,
+            slot.cell.v_offset.unwrap_or(0) as i32, slot.cell.meta_offset as i32, self.eps, i32::MAX);
+        let grid = plan(nq, rows.div_ceil(32), 128);
+        for offset in (0..tiles).step_by(capacity) {
+            let count = capacity.min(tiles - offset);
+            let begin = (offset * 32) as i32;
+            let end = last_key.min(begin + (count * 32 - 1) as i32);
+            self.kernels.launch("gemma4_prepare2_512", plan(count * 8, nk, 128), &self.stream,
+                &mut kargs![kv, kn, cs, sn, pack, begin, end, nki, capi, cell, vo, meta, eps, kv, sp])?;
+            let zero = 0i32;
+            if tiles <= capacity {
+                return self.kernels.launch("gemma4_imma1_512s", grid, &self.stream,
+                    &mut kargs![xq_r, sc_r, pack, out_r, si0, zero, ri, nqi, nki, win]);
+            }
+            self.kernels.launch("gemma4_imma1_512s_stream", grid, &self.stream,
+                &mut kargs![xq_r, sc_r, pack, out_r, si0, begin, ri, nqi, nki, win, end, st_r])?;
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -779,6 +1077,18 @@ impl<'d> Gemma4GpuExec<'d> {
         Ok(out)
     }
 
+    /// HD-PF-2000: 길이 `len`을 청크 행 상한 안에서 같은 크기(64행 배수)로 나눈 청크 크기. 고정 분할의 작은 꼬리
+    /// (예: 4096 = 3072 + 1024)가 GEMM 효율과 청크마다 반복되는 가중치 언팩을 낭비하지 않게 한다.
+    /// `HD_EXACT_PREFILL=1`은 기존 고정 분할을 그대로 쓴다.
+    fn chunk_step(&self, len: usize) -> usize {
+        let rows = self.scratch.rows;
+        if self.batch.pfa.exact {
+            return rows;
+        }
+        let n = len.div_ceil(rows).max(1);
+        len.div_ceil(n).next_multiple_of(64).min(rows)
+    }
+
     pub(super) fn chunk_prefill(
         &mut self,
         tokens: &[u32],
@@ -788,7 +1098,7 @@ impl<'d> Gemma4GpuExec<'d> {
             return Err("프리필 문맥 초과".into());
         }
         let mut out = Vec::new();
-        let step = self.scratch.rows;
+        let step = self.chunk_step(tokens.len());
         for (i, part) in tokens.chunks(step).enumerate() {
             let offset = i * step;
             out = self.run_rows(
@@ -971,7 +1281,7 @@ impl<'d> Gemma4GpuExec<'d> {
                 return Err("프리필 문맥 초과".into());
             }
             let mut out = Vec::new();
-            let step = self.scratch.rows;
+            let step = self.chunk_step(tokens.len());
             for (i, part) in tokens.chunks(step).enumerate() {
                 let p0 = start_pos + i * step;
                 let r0 = tap_from.saturating_sub(p0).min(part.len());
@@ -1031,7 +1341,7 @@ impl<'d> Gemma4GpuExec<'d> {
                 return Err("프리필 문맥 초과".into());
             }
             let mut out = Vec::new();
-            let step = self.scratch.rows;
+            let step = self.chunk_step(tokens.len());
             for (i, part) in tokens.chunks(step).enumerate() {
                 let p0 = start_pos + i * step;
                 if cancel() {
