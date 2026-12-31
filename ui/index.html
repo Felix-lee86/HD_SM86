@@ -1,0 +1,1149 @@
+<!doctype html>
+<html lang="ko" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<link rel="icon" href="data:,">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>향단엔진 (HD_SM86) · 명기 추론 콘솔</title>
+<style>
+/* 향단 풍류방 · 야연과 화선지 */
+:root,
+[data-theme="dark"]{
+  --bg:#0E0910;
+  --surface:#160F19;
+  --raised:#1F1624;
+  --card-hi:#281C2F;
+  --line:#2E2136;
+  --line-soft:#221829;
+  --fg:#F5EEF2;
+  --fg2:#C2B3BE;
+  --fg3:#897987;
+
+  /* 조선 명기 팔레트 */
+  --yeonji:#E0526F;       /* 연지 홍색 — 메인 포인트 */
+  --yeonji-bright:#FF7B96;/* 밝은 연지 */
+  --yeonji-deep:#9E2B44;  /* 깊은 홍단 */
+  --geumbak:#D9B26F;      /* 금박 — 고급 강조·장식선 */
+  --bichwi:#48B09C;       /* 비취 옥색 — 정상/가동/Prefill */
+  --jasujeong:#B497E8;    /* 자수정 — 추론/TTFT */
+  --err:#F05A78;
+  --warn:#EBC463;
+
+  --accent:var(--yeonji);
+  --accent-line:rgba(224,82,111,.48);
+  --gold-line:rgba(217,178,111,.36);
+  --silk-grad:linear-gradient(135deg,#9E2B44 0%,#E0526F 55%,#D9B26F 100%);
+  --bar-grad:linear-gradient(90deg,#9E2B44 0%,#E0526F 60%,#D9B26F 100%);
+  --bg-glow:
+    radial-gradient(950px 440px at 88% -8%, rgba(224,82,111,.13), transparent 62%),
+    radial-gradient(760px 380px at 14% 106%, rgba(72,176,156,.08), transparent 60%),
+    radial-gradient(540px 260px at 45% 0%, rgba(217,178,111,.06), transparent 65%);
+  --top-bg:rgba(14,9,16,.86);
+  --chat-bg:rgba(22,15,25,.76);
+  --code-bg:#0A060C;
+  --code-fg:#F3ECF0;
+  --shadow:0 12px 30px rgba(0,0,0,.42);
+  color-scheme:dark;
+}
+
+[data-theme="light"]{
+  --bg:#F7F1E8;           /* 미색 화선지 */
+  --surface:#FBF7F0;
+  --raised:#F1E8DC;
+  --card-hi:#EAE0D2;
+  --line:#DFD2C2;
+  --line-soft:#EAE0D2;
+  --fg:#23181E;           /* 짙은 먹색 */
+  --fg2:#5A4651;
+  --fg3:#8B7580;
+
+  --yeonji:#C23554;
+  --yeonji-bright:#9E203C;
+  --yeonji-deep:#7F1830;
+  --geumbak:#A97C36;
+  --bichwi:#248272;
+  --jasujeong:#7454B2;
+  --err:#C72B4B;
+  --warn:#B8861E;
+
+  --accent:var(--yeonji);
+  --accent-line:rgba(194,53,84,.42);
+  --gold-line:rgba(169,124,54,.38);
+  --silk-grad:linear-gradient(135deg,#8F1D37 0%,#C23554 58%,#B8863A 100%);
+  --bar-grad:linear-gradient(90deg,#9E203C 0%,#C23554 60%,#C08F3F 100%);
+  --bg-glow:
+    radial-gradient(900px 420px at 88% -8%, rgba(194,53,84,.08), transparent 60%),
+    radial-gradient(720px 360px at 10% 108%, rgba(36,130,114,.07), transparent 58%);
+  --top-bg:rgba(247,241,232,.90);
+  --chat-bg:rgba(251,247,240,.86);
+  --code-bg:#F3EBE0;
+  --code-fg:#2A1E24;
+  --shadow:0 10px 24px rgba(56,34,44,.09);
+  color-scheme:light;
+}
+
+:root{
+  --serif:"Batang","Nanum Myeongjo","Noto Serif KR","AppleMyungjo",Georgia,serif;
+  --sans:"Pretendard","Apple SD Gothic Neo","Malgun Gothic","Segoe UI",sans-serif;
+  --mono:"JetBrains Mono","Cascadia Code","Geist Mono",ui-monospace,Consolas,monospace;
+  --r:12px;
+  --ease:cubic-bezier(.2,.7,.2,1);
+}
+
+*{box-sizing:border-box}
+html,body{height:100%}
+body{
+  margin:0;
+  background:var(--bg);
+  background-image:var(--bg-glow);
+  color:var(--fg);
+  font:400 14px/1.55 var(--sans);
+  display:flex;
+  flex-direction:column;
+  overflow:hidden;
+}
+button,input,textarea,select{font:inherit;color:inherit}
+button{background:none;border:0;padding:0;cursor:pointer}
+:focus-visible{outline:1.5px solid var(--yeonji);outline-offset:2px}
+[hidden]{display:none!important}
+.num,.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.dim{color:var(--fg3)}
+.lbl{
+  font:600 10.5px/1 var(--mono);
+  letter-spacing:.11em;
+  text-transform:uppercase;
+  color:var(--geumbak);
+}
+::-webkit-scrollbar{width:9px;height:9px}
+::-webkit-scrollbar-thumb{background:var(--line);border:2px solid transparent;background-clip:content-box;border-radius:6px}
+*{scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+
+/* ---------- 전각 낙관 인장  ---------- */
+.seal{
+  width:28px;height:28px;border-radius:6px;flex:none;
+  display:grid;place-items:center;
+  background:linear-gradient(145deg,#B82843,#8C1930);
+  border:1.5px solid rgba(255,212,168,.55);
+  box-shadow:0 0 18px rgba(224,82,111,.36), inset 0 0 0 1px rgba(255,255,255,.15);
+  color:#FFF4E6;
+  font:700 11px/1.02 var(--serif);
+  letter-spacing:-.04em;
+  text-align:center;
+  user-select:none;
+}
+.seal.lg{width:52px;height:52px;border-radius:12px;font-size:19px;border-width:2px;box-shadow:0 6px 26px rgba(224,82,111,.38)}
+.seal.sm{width:20px;height:20px;border-radius:5px;font-size:8.5px}
+
+/* ---------- 상단 바 ---------- */
+.top{
+  flex:none;display:flex;align-items:center;gap:14px;height:60px;padding:0 22px;
+  border-bottom:1px solid var(--line);
+  background:var(--top-bg);
+  backdrop-filter:blur(14px);
+  position:relative;z-index:5;
+}
+.top::after{
+  content:"";position:absolute;left:0;right:0;bottom:-1px;height:1px;
+  background:linear-gradient(90deg,transparent 0%,var(--yeonji) 22%,var(--geumbak) 50%,var(--bichwi) 78%,transparent 100%);
+  opacity:.55;pointer-events:none;
+}
+.brand{display:flex;align-items:center;gap:10px}
+.brand-txt{display:flex;flex-direction:column;gap:1px}
+.brand-name{
+  font:700 15.5px/1.1 var(--serif);
+  letter-spacing:.04em;
+  color:var(--fg);
+  display:flex;align-items:center;gap:7px;
+}
+.brand-name span.code{
+  font:600 10px/1 var(--mono);
+  letter-spacing:.1em;
+  color:var(--geumbak);
+  border:1px solid var(--gold-line);
+  border-radius:999px;
+  padding:2px 7px;
+  background:rgba(217,178,111,.08);
+}
+.brand-sub{font:400 11px/1.1 var(--sans);color:var(--fg3)}
+
+.sep{width:1px;height:24px;background:var(--line)}
+.status{display:flex;align-items:center;gap:8px;font:12px var(--mono);color:var(--fg2);min-width:0}
+.status .model{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:290px;color:var(--fg)}
+.pill-tag{
+  font:600 10.5px/1 var(--mono);
+  padding:4px 8px;border-radius:999px;
+  border:1px solid rgba(72,176,156,.38);
+  color:var(--bichwi);
+  background:rgba(72,176,156,.09);
+  white-space:nowrap;
+}
+.pill-tag.rose{border-color:var(--accent-line);color:var(--yeonji-bright);background:rgba(224,82,111,.10)}
+.pill-tag.gold{border-color:var(--gold-line);color:var(--geumbak);background:rgba(217,178,111,.09)}
+
+.dot{width:8px;height:8px;border-radius:50%;background:var(--fg3);flex:none;transition:background .3s}
+.dot.ok{background:var(--bichwi);box-shadow:0 0 0 3px rgba(72,176,156,.18)}
+.dot.warn{background:var(--warn);box-shadow:0 0 0 3px rgba(235,196,99,.18)}
+.dot.err{background:var(--err);box-shadow:0 0 0 3px rgba(240,90,120,.2)}
+
+.top-right{margin-left:auto;display:flex;align-items:center;gap:10px}
+.tabs{display:flex;gap:2px;padding:3px;background:var(--surface);border:1px solid var(--line);border-radius:9px}
+.tab{padding:4px 10px;border-radius:6px;font-size:12px;color:var(--fg2);transition:all .18s var(--ease)}
+.tab:hover{color:var(--fg)}
+.tab[aria-pressed="true"]{
+  background:linear-gradient(135deg,rgba(224,82,111,.22),rgba(217,178,111,.14));
+  color:var(--fg);
+  box-shadow:inset 0 0 0 1px var(--accent-line);
+}
+.theme-btn{
+  display:inline-flex;align-items:center;gap:5px;
+  padding:5px 10px;border-radius:8px;
+  border:1px solid var(--gold-line);
+  background:rgba(217,178,111,.07);
+  color:var(--geumbak);font-size:12px;
+  transition:all .18s var(--ease);
+}
+.theme-btn:hover{background:rgba(217,178,111,.16)}
+.live{font:11px var(--mono);color:var(--fg3);display:flex;align-items:center;gap:6px}
+.live .dot{width:6px;height:6px}
+
+/* ---------- 메인 레이아웃 ---------- */
+main{flex:1;min-height:0;display:flex}
+
+/* ---------- 좌측 대시보드 ---------- */
+.dash{flex:1;min-width:0;overflow:auto;padding:18px 20px 24px}
+.dash-inner{max-width:1280px;margin:0 auto;display:flex;flex-direction:column;gap:15px}
+
+/* 상단 풍류 배너 (API 호환 표시) */
+.hero-strip{
+  display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;
+  padding:12px 16px;border-radius:var(--r);
+  border:1px solid var(--gold-line);
+  background:linear-gradient(100deg,rgba(224,82,111,.11) 0%,rgba(217,178,111,.07) 52%,rgba(72,176,156,.07) 100%);
+  position:relative;overflow:hidden;
+}
+.hero-strip .quote{font:400 12.5px/1.45 var(--serif);color:var(--fg2)}
+.hero-strip .quote b{color:var(--fg);font-weight:700}
+.api-pills{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+
+.card{
+  background:var(--surface);
+  border:1px solid var(--line);
+  border-radius:var(--r);
+  padding:14px 16px;
+  box-shadow:var(--shadow);
+  position:relative;
+}
+.card::before{
+  content:"";position:absolute;left:16px;right:16px;top:0;height:1px;
+  background:linear-gradient(90deg,transparent,var(--gold-line),transparent);
+  opacity:.55;pointer-events:none;
+}
+.card h3{margin:0 0 11px}
+
+.kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}
+.kpi{position:relative;overflow:hidden;padding-bottom:26px}
+.kpi .v{font:600 28px/1.12 var(--mono);margin:9px 0 4px;letter-spacing:-.02em;color:var(--fg)}
+.kpi .v small{font-size:12px;font-weight:400;color:var(--fg3);margin-left:4px}
+.kpi .sub{font:11.5px var(--mono);color:var(--fg2)}
+.kpi svg{position:absolute;left:0;right:0;bottom:0;width:100%;height:38px;opacity:.92}
+.kpi.rose .v{color:var(--yeonji-bright)}
+.kpi.jade .v{color:var(--bichwi)}
+.kpi.gold .v{color:var(--geumbak)}
+
+.grid2{display:grid;grid-template-columns:1.55fr 1fr;gap:14px}
+.hdr{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:10px;flex-wrap:wrap}
+.chart{width:100%;height:205px;display:block}
+.legend{display:flex;gap:14px;font:11px var(--mono);color:var(--fg2)}
+.legend i{display:inline-block;width:10px;height:2.5px;border-radius:2px;vertical-align:middle;margin-right:5px}
+
+.vbar{display:flex;height:15px;border-radius:999px;overflow:hidden;background:var(--raised);border:1px solid var(--line);margin:12px 0}
+.vbar div{transition:width .6s var(--ease)}
+.rows{display:flex;flex-direction:column;font-size:12.5px}
+.rows .r{display:flex;justify-content:space-between;padding:6.5px 0;border-top:1px solid var(--line-soft)}
+.rows .r span:first-child{display:flex;align-items:center;gap:8px;color:var(--fg2)}
+.sw{width:9px;height:9px;border-radius:3px}
+
+/* SM86 파이프라인 6칸 */
+.pipe{display:grid;grid-template-columns:repeat(6,1fr);gap:10px}
+.stage{
+  border:1px solid var(--line);border-radius:10px;padding:11px 12px;
+  background:var(--bg);transition:border-color .2s;
+}
+.stage .toprow{display:flex;align-items:center;justify-content:space-between}
+.stage .n{font:600 12.5px var(--sans);margin:7px 0 3px;color:var(--fg)}
+.stage .s{font:11px var(--mono);color:var(--fg3)}
+.stage.on{border-color:rgba(72,176,156,.42)}
+.stage.rose-on{border-color:var(--accent-line)}
+.stage.off{opacity:.52}
+
+table.hist{width:100%;border-collapse:collapse;font:12px var(--mono)}
+.hist th{text-align:right;color:var(--fg3);font-weight:500;padding:6px 8px;border-bottom:1px solid var(--line)}
+.hist td{text-align:right;padding:6.5px 8px;border-bottom:1px solid var(--line-soft);color:var(--fg2)}
+.hist th:first-child,.hist td:first-child{text-align:left}
+.hist td.hi{color:var(--yeonji-bright);font-weight:600}
+
+.kv{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;font-size:12px;margin:0}
+.kv dt{color:var(--fg3);font-family:var(--mono);font-size:11.5px}
+.kv dd{margin:0;text-align:right;font-family:var(--mono);color:var(--fg2);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* ---------- 리사이저 & 우측 채팅 사이드바 ---------- */
+.resizer{width:5px;cursor:col-resize;background:transparent;position:relative;flex:none;z-index:4}
+.resizer:hover,.resizer.drag{background:var(--accent-line)}
+
+.chatbar{
+  --cw:470px;width:var(--cw);min-width:340px;max-width:68vw;flex:none;
+  display:flex;flex-direction:column;
+  border-left:1px solid var(--line);
+  background:var(--chat-bg);
+  backdrop-filter:blur(12px);
+  position:relative;min-height:0;
+}
+.chatbar.wide{--cw:690px}
+.chatbar.collapsed{width:0;min-width:0;border:0;overflow:hidden}
+
+.chat-head{flex:none;padding:12px 15px;border-bottom:1px solid var(--line-soft);display:flex;flex-direction:column;gap:10px}
+.chat-head .row1{display:flex;align-items:center;gap:8px;min-width:0}
+.chat-head .row1 .mid{font:600 13px var(--sans);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.chat-head .row2{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+
+.seg{flex:1;min-width:0;display:grid;grid-template-columns:repeat(5,1fr);gap:2px;padding:3px;background:var(--bg);border:1px solid var(--line);border-radius:9px}
+.seg button{padding:5.5px 0;border-radius:6px;font-size:11.5px;color:var(--fg2);transition:all .18s var(--ease)}
+.seg button:hover{color:var(--fg)}
+.seg button[aria-pressed="true"]{
+  background:linear-gradient(135deg,rgba(224,82,111,.24),rgba(217,178,111,.14));
+  color:var(--fg);
+  box-shadow:inset 0 0 0 1px var(--accent-line);
+}
+
+.btn{
+  display:inline-flex;align-items:center;justify-content:center;gap:5px;
+  padding:7px 12px;border-radius:9px;border:1px solid var(--line);
+  background:var(--raised);font-size:12.5px;color:var(--fg);
+  transition:all .18s var(--ease);white-space:nowrap;
+}
+.btn:hover{border-color:var(--gold-line);background:var(--card-hi)}
+.btn.primary{
+  border-color:var(--accent-line);
+  color:#FFF6F8;
+  background:linear-gradient(135deg,#B82843 0%,#E0526F 100%);
+  box-shadow:0 4px 14px rgba(224,82,111,.28);
+}
+.btn.primary:hover{filter:brightness(1.08)}
+.btn.danger{border-color:rgba(240,90,120,.55);color:#FF9EB2;background:rgba(240,90,120,.12)}
+
+.drawer{border:1px solid var(--line);border-radius:10px;background:var(--surface);padding:12px}
+.drawer .inner{display:grid;grid-template-columns:1fr 1fr;gap:10px 14px}
+.drawer .full{grid-column:1/-1}
+.field{display:flex;flex-direction:column;gap:6px}
+.field .row{display:flex;justify-content:space-between;align-items:center}
+.field label{font-size:11.5px;color:var(--fg2)}
+.field input[type=number]{width:68px;text-align:right;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:3px 6px;font:11.5px var(--mono)}
+input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:4px;border-radius:2px;background:var(--line);outline:none}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:13px;height:13px;border-radius:50%;background:var(--fg);border:3px solid var(--yeonji);cursor:pointer}
+textarea.sys{width:100%;min-height:58px;resize:vertical;background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:8px;font-size:12px}
+
+.msgs{flex:1;overflow:auto;padding:16px 15px 12px;min-height:0}
+.msgs-inner{display:flex;flex-direction:column;gap:18px}
+.empty{margin:3vh auto 0;text-align:center;color:var(--fg3)}
+.empty h2{font:700 20px/1.3 var(--serif);color:var(--fg);margin:14px 0 6px;letter-spacing:.02em}
+.empty p{margin:0 auto;max-width:360px;font-size:12.5px;color:var(--fg2)}
+.chips{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;margin:18px auto 0;text-align:left}
+.chip{
+  display:flex;flex-direction:column;gap:3px;padding:10px 12px;
+  border:1px solid var(--line);border-radius:10px;background:var(--surface);
+  color:var(--fg2);font-size:12px;text-align:left;transition:all .18s var(--ease);
+}
+.chip:hover{border-color:var(--accent-line);background:var(--raised);transform:translateY(-1px)}
+.chip b{color:var(--fg);font-weight:600;font-size:12.5px}
+
+.msg{display:flex;flex-direction:column;gap:7px}
+.msg .who{display:flex;align-items:center;gap:8px}
+.msg.user{align-items:flex-end}
+.msg.user .bubble{
+  background:linear-gradient(135deg,rgba(224,82,111,.17),rgba(217,178,111,.10));
+  border:1px solid var(--accent-line);
+  border-radius:14px 14px 3px 14px;
+  padding:10px 14px;max-width:88%;
+  color:var(--fg);white-space:pre-wrap;
+}
+.msg.assistant .body{font-size:13.8px;line-height:1.65;color:var(--fg)}
+.body p{margin:0 0 9px}.body p:last-child{margin-bottom:0}
+.body code{font:12px var(--mono);background:var(--raised);border:1px solid var(--line);border-radius:4px;padding:1px 5px;color:var(--yeonji-bright)}
+.code{margin:8px 0 10px;border:1px solid var(--line);border-radius:9px;overflow:hidden;background:var(--code-bg)}
+.code header{display:flex;justify-content:space-between;align-items:center;padding:5px 10px;border-bottom:1px solid var(--line-soft);background:var(--surface)}
+.code pre{margin:0;padding:11px;overflow:auto;font:12px/1.55 var(--mono);color:var(--code-fg)}
+.code pre code{background:none;border:0;padding:0;color:inherit;font:inherit}
+.copy{font:11px var(--mono);color:var(--fg3);padding:2px 8px;border-radius:5px;border:1px solid var(--line)}
+.copy:hover{color:var(--fg);border-color:var(--gold-line)}
+
+.think{border:1px solid rgba(180,151,232,.32);border-radius:9px;background:rgba(180,151,232,.06)}
+.think summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:7px;padding:7px 11px;font-size:12px;color:var(--jasujeong);user-select:none}
+.think summary::-webkit-details-marker{display:none}
+.think .tbody{padding:8px 11px 10px;font-size:12px;color:var(--fg2);white-space:pre-wrap;border-top:1px solid rgba(180,151,232,.18)}
+
+.badges{display:flex;flex-wrap:wrap;gap:6px}
+.badge{font:11px var(--mono);color:var(--fg2);border:1px solid var(--line);background:var(--surface);border-radius:999px;padding:2.5px 9px}
+.badge b{color:var(--fg);font-weight:600}
+.badge.rose{border-color:var(--accent-line);color:var(--yeonji-bright)}
+.badge.jade{border-color:rgba(72,176,156,.38);color:var(--bichwi)}
+
+.composer{flex:none;padding:10px 15px 14px;border-top:1px solid var(--line-soft)}
+.composer-inner{
+  border:1px solid var(--line);background:var(--surface);border-radius:14px;
+  padding:8px 9px 8px 13px;display:flex;gap:8px;align-items:flex-end;
+  transition:border-color .2s, box-shadow .2s;
+}
+.composer-inner:focus-within{border-color:var(--accent-line);box-shadow:0 0 0 3px rgba(224,82,111,.10)}
+.composer textarea{flex:1;resize:none;border:0;background:none;outline:none;max-height:180px;min-height:24px;padding:5px 0;line-height:1.5}
+.hint{margin-top:6px;font:10.5px var(--mono);color:var(--fg3);display:flex;justify-content:space-between;gap:8px;white-space:nowrap}
+
+.chat-fab{position:fixed;right:18px;bottom:18px;z-index:10}
+
+@media (max-width:1360px){.kpis{grid-template-columns:repeat(2,1fr)}.grid2{grid-template-columns:1fr}.pipe{grid-template-columns:repeat(3,1fr)}}
+@media (max-width:980px){
+  body{overflow:auto}
+  main{flex-direction:column}
+  .resizer,#mode-wide{display:none}
+  .chatbar,.chatbar.wide{width:auto!important;height:76vh;border-left:0;border-top:1px solid var(--line);min-width:0;max-width:none}
+  main{flex:none;height:auto}
+  .dash{flex:none;max-height:64vh}
+}
+.badge.err{color:var(--err)}
+.drawer{max-height:45vh;overflow:auto}
+.stage{min-width:0;overflow-wrap:anywhere}
+.chatbar.collapsed{display:none}
+@media(max-width:980px){
+  .top{flex-wrap:wrap;height:auto}
+  .status{flex-wrap:wrap}
+}
+@media(max-width:600px){
+  .dash{padding:8px}
+  .top-right,.row2,.hero-strip,.hdr,.legend{flex-wrap:wrap}
+  .pipe{grid-template-columns:repeat(2,1fr)}
+  .card{overflow:auto}
+}
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="brand">
+    <div class="seal" aria-hidden="true">향<br>단</div>
+    <div class="brand-txt">
+      <div class="brand-name">향단엔진 <span class="code">HD_SM86</span></div>
+      <div class="brand-sub">조선 명기 Direct Rust + SM86 추론 콘솔</div>
+    </div>
+  </div>
+  <span class="sep"></span>
+  <div class="status">
+    <span class="dot" id="st-dot"></span>
+    <span class="model" id="st-model">—</span>
+    <span class="pill-tag rose" id="st-spec">—</span>
+    <span class="pill-tag" id="st-ctx">—</span>
+  </div>
+  <div class="top-right">
+    <nav class="tabs" aria-label="채팅 사이드바 크기">
+      <button class="tab" id="mode-normal" data-mode="normal" aria-pressed="true">기본</button>
+      <button class="tab" id="mode-wide" data-mode="wide" aria-pressed="false">넓게</button>
+      <button class="tab" id="mode-collapsed" data-mode="collapsed" aria-pressed="false">접기</button>
+    </nav>
+    <button class="theme-btn" id="theme-toggle" title="야연 다크 / 화선지 라이트 전환">🌙 야연</button>
+    <span class="live"><span class="dot" id="sse-dot"></span><span id="sse-badge">—</span></span>
+  </div>
+</header>
+
+<main>
+  <!-- ===== 좌측: 실시간 엔진 대시보드 ===== -->
+  <section class="dash" aria-label="엔진 대시보드"><div class="dash-inner">
+
+    <div class="hero-strip">
+      <div class="quote">
+        <b>향단 풍류방</b> · 비단결 같은 선율 위에 번개처럼 가벼운 춤사위 — <span class="mono"><span id="api-state">연결 확인 중</span></span>
+      </div>
+      <div class="api-pills">
+        <span class="pill-tag">OpenAI /v1/chat/completions</span>
+        <span class="pill-tag">Responses /v1/responses</span>
+        <span class="pill-tag rose">Anthropic /v1/messages</span>
+        <span class="pill-tag gold">JSON Schema · Cancel</span>
+      </div>
+    </div>
+
+    <div class="kpis">
+      <div class="card kpi rose">
+        <div class="lbl">생성 속도</div>
+        <div class="v"><span id="k-decode">—</span><small>tok/s</small></div>
+        <div class="sub" id="k-decode-sub">—</div>
+        <svg id="sp-decode" viewBox="0 0 100 42" preserveAspectRatio="none"></svg>
+      </div>
+      <div class="card kpi jade">
+        <div class="lbl">입력 처리 속도</div>
+        <div class="v"><span id="k-prefill">—</span><small>tok/s</small></div>
+        <div class="sub" id="k-prefill-sub">—</div>
+        <svg id="sp-prefill" viewBox="0 0 100 42" preserveAspectRatio="none"></svg>
+      </div>
+      <div class="card kpi gold">
+        <div class="lbl">그래픽 메모리</div>
+        <div class="v"><span id="k-vram">—</span><small>GiB</small></div>
+        <div class="sub" id="k-vram-sub">—</div>
+      </div>
+      <div class="card kpi">
+        <div class="lbl">요청 · Prefix 캐시</div>
+        <div class="v"><span id="k-req">—</span><small>req</small></div>
+        <div class="sub" id="k-cache">—</div>
+      </div>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <div class="hdr">
+          <h3 class="lbl" style="margin:0">풍류 처리량 곡선 (요청별 실시간)</h3>
+          <div class="legend">
+            <span><i style="background:var(--yeonji)"></i>Decode (tok/s)</span>
+            <span><i style="background:var(--bichwi)"></i>Prefill (tok/s)</span>
+            <span><i style="background:var(--jasujeong)"></i>TTFT (ms)</span>
+          </div>
+        </div>
+        <svg class="chart" id="hist-chart" viewBox="0 0 600 220" preserveAspectRatio="none"></svg>
+      </div>
+
+      <div class="card">
+        <div class="hdr" style="margin-bottom:2px">
+          <h3 class="lbl" style="margin:0" id="vram-title">—</h3>
+          <span class="mono dim" style="font-size:11px"><span id="gpu-sm"></span></span>
+        </div>
+        <div class="vbar" id="vbar"></div>
+        <div class="rows" id="vrows"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="hdr">
+        <h3 class="lbl" style="margin:0">향단 SM86 파이프라인</h3>
+        <span class="mono dim" style="font-size:11px"><span id="runtime"></span></span>
+      </div>
+      <div class="pipe" id="pipe"></div>
+    </div>
+
+    <div class="grid2">
+      <div class="card">
+        <h3 class="lbl">최근 요청 이력</h3>
+        <table class="hist">
+          <thead><tr><th>#</th><th>TTFT</th><th>Decode</th><th>Prefill</th><th>추측 횟수</th><th>생성</th><th>재사용</th></tr></thead>
+          <tbody id="hist-rows"></tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h3 class="lbl">엔진 텔레메트리</h3>
+        <dl class="kv" id="counters"></dl>
+      </div>
+    </div>
+
+  </div></section>
+
+  <div class="resizer" id="resizer" role="separator" aria-orientation="vertical" aria-label="채팅 폭 조절" tabindex="0"></div>
+
+  <!-- ===== 우측: 향단이 채팅 사이드바 ===== -->
+  <aside class="chatbar" id="chatbar" aria-label="향단이 채팅">
+    <div class="chat-head">
+      <div class="row1">
+        <span class="dot" id="m-dot"></span>
+        <span class="mid" id="m-id">—</span>
+        <span class="dim mono" style="font-size:11px;margin-left:auto"><span id="m-meta">—</span></span>
+      </div>
+      <div class="row2">
+        <div class="seg" id="effort" role="group" aria-label="Reasoning">
+          <button data-v="none" aria-pressed="false">끄기</button>
+          <button data-v="low" aria-pressed="false">낮음</button>
+          <button data-v="medium" aria-pressed="true">보통</button>
+          <button data-v="high" aria-pressed="false">높음</button>
+          <button data-v="xhigh" aria-pressed="false">최고</button>
+        </div>
+        <button class="btn" id="settings-toggle" aria-expanded="false">⚙ 조율</button>
+        <button class="btn primary" id="new-chat">+ 새 담화</button>
+      </div>
+      <div class="drawer" id="drawer" hidden>
+        <div class="inner" id="sampling">
+          <div class="field full">
+            <label for="system">첫 주문</label>
+            <textarea class="sys" id="system" placeholder="향단이에게 건넬 첫 주문 (선택)"></textarea>
+          </div>
+          <button class="btn full" id="reset-settings">기본값으로 복원</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="msgs" id="msgs">
+      <div class="msgs-inner" id="messages">
+        <div class="empty" id="empty">
+          <div class="seal lg" style="margin:0 auto">향<br>단</div>
+          <h2>향단 풍류방에 오신 것을 환영합니다</h2>
+          <p>단일 SM86 GPU 위에서 우아하고 번개처럼 응답하는 Gemma-4 전용 Direct 엔진입니다.</p>
+          <div class="chips" id="chips">
+            <button class="chip" data-p="달빛 어린 경회루 연못을 주제로 조선 명기의 시조 한 수와 현대어 풀이를 지어 줘."><b>🪶 시조 · 한국어 산문</b>달빛 경회루 시조 한 수</button>
+            <button class="chip" data-p="Rust로 lock-free 링버퍼를 간결하게 구현하고 메모리 순서를 설명해 줘."><b>⌘ 정밀 코드 작성</b>Rust 링버퍼 구현</button>
+            <button class="chip" data-p="3090 24GB에서 SWA+Global 하이브리드 KV 캐시 바이트를 수식으로 검증해 줘."><b>∴ 수리 · 아키텍처 추론</b>256K KV 예산 산술</button>
+            <button class="chip" data-p="Gemma-4 3종 모델 스펙을 엄격한 JSON 배열로만 출력해 줘."><b>{ } JSON Schema 출력</b>3종 스펙 JSON</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <button class="btn" id="jump" hidden>↓ 맨 아래로</button>
+    <div class="composer">
+      <div class="composer-inner">
+        <textarea id="input" rows="1" placeholder="향단이에게 건넬 말씀을 입력하세요…" aria-label="메시지 입력"></textarea>
+        <button class="btn primary" id="send">전송</button>
+        <button class="btn danger" id="stop" hidden>■ 중단</button>
+      </div>
+      <div class="hint">
+        <span>Enter 전송 · Shift+Enter 줄바꿈</span>
+        <span>향단 풍류방</span>
+      </div>
+    </div>
+  </aside>
+</main>
+<button class="btn primary chat-fab" id="chat-fab" hidden>🪶 담화 열기</button>
+
+<script>
+(function () {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  // 테마 토글 (야연 다크 ↔ 화선지 라이트)
+  const themeBtn = $('theme-toggle');
+  function applyTheme(t){
+    document.documentElement.setAttribute('data-theme', t);
+    themeBtn.textContent = t === 'dark' ? '🌙 야연' : '📜 화선지';
+  }
+  themeBtn.addEventListener('click', () => {
+    const cur = document.documentElement.getAttribute('data-theme') || 'dark';
+    applyTheme(cur === 'dark' ? 'light' : 'dark');
+  });
+  // URL 파라미터 ?theme=light 지원
+  const params = new URLSearchParams(location.search);
+  if (params.get('theme') === 'light') applyTheme('light');
+
+  const GiB = 1024 ** 3;
+  const state = { effort: 'medium', history: [], busy: false, ctrl: null, tele: null, health: null, metrics: {}, live: { decode: [], prefill: [] } };
+  let chatHistory = [];
+
+  /* ---------- 유틸 ---------- */
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+  function fmt(n, d) { n = Number(n); return isFinite(n) ? n.toFixed(d == null ? 1 : d) : '—'; }
+  function fmtInt(n) { if (n == null) return "—"; n = Number(n); return isFinite(n) ? Math.round(n).toLocaleString('en-US') : '—'; }
+  function fmtMs(ms) { if (ms == null || !isFinite(ms)) return '—'; return ms >= 1000 ? (ms / 1000).toFixed(2) + ' s' : Math.round(ms) + ' ms'; }
+  function gib(b) { return fmt(Number(b) / GiB, 2); }
+
+  /* ---------- 마크다운 (XSS 안전: 전부 이스케이프 후 제한된 마크업만 생성) ---------- */
+  const codeStore = [];
+  function inline(t) {
+    return t
+      .replace(/`([^`]+)`/g, '<code>$1</code>')
+      .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+  }
+  function renderMarkdown(src) {
+    const parts = String(src).split(/```/);
+    let html = '';
+    parts.forEach((part, i) => {
+      if (i % 2 === 1) {
+        const nl = part.indexOf('\n');
+        const lang = nl > 0 ? part.slice(0, nl).trim() : '';
+        const code = nl >= 0 ? part.slice(nl + 1) : part;
+        const idx = codeStore.push(code) - 1;
+        html += '<div class="code"><header><span class="lbl">' + esc(lang || 'code') + '</span><button class="copy" data-code="' + idx + '">복사</button></header><pre><code>' + esc(code.replace(/\n$/, '')) + '</code></pre></div>';
+        return;
+      }
+      const blocks = esc(part).split(/\n{2,}/);
+      blocks.forEach((b) => {
+        const t = b.trim();
+        if (!t) return;
+        const lines = t.split('\n');
+        if (lines.every((l) => /^\s*[-*] /.test(l))) {
+          html += '<ul>' + lines.map((l) => '<li>' + inline(l.replace(/^\s*[-*] /, '')) + '</li>').join('') + '</ul>';
+        } else if (lines.every((l) => /^\s*\d+\. /.test(l))) {
+          html += '<ol>' + lines.map((l) => '<li>' + inline(l.replace(/^\s*\d+\. /, '')) + '</li>').join('') + '</ol>';
+        } else if (/^#{1,3} /.test(t)) {
+          const lv = t.match(/^#+/)[0].length;
+          html += '<h' + lv + '>' + inline(t.replace(/^#+ /, '')) + '</h' + lv + '>';
+        } else if (/^&gt; /.test(t)) {
+          html += '<blockquote>' + inline(t.replace(/^&gt; /gm, '')).replace(/\n/g, '<br>') + '</blockquote>';
+        } else {
+          html += '<p>' + inline(t).replace(/\n/g, '<br>') + '</p>';
+        }
+      });
+    });
+    return html;
+  }
+
+  /* ---------- 사이드바 샘플링 컨트롤 ---------- */
+  const SAMPLING = [
+    { id: 'temperature', label: 'Temperature', v: 0.6, min: 0, max: 2, step: 0.05 },
+    { id: 'top-p', label: 'Top-P', v: 0.95, min: 0, max: 1, step: 0.01 },
+    { id: 'top-k', label: 'Top-K', v: 40, min: 0, max: 200, step: 1, int: true },
+    { id: 'min-p', label: 'Min-P', v: 0.05, min: 0, max: 1, step: 0.01 },
+    { id: 'max-tokens', label: 'Max Tokens', v: 8192, min: 16, max: 32768, step: 16, int: true }
+  ];
+  SAMPLING.forEach((s) => {
+    const f = document.createElement('div');
+    f.className = 'field';
+    f.innerHTML = '<div class="row"><label for="' + s.id + '">' + s.label + '</label><input type="number" id="' + s.id + '" value="' + s.v + '" min="' + s.min + '" max="' + s.max + '" step="' + s.step + '"></div><input type="range" id="' + s.id + '-r" value="' + s.v + '" min="' + s.min + '" max="' + s.max + '" step="' + s.step + '" aria-label="' + s.label + '">';
+    $('sampling').insertBefore(f, $('reset-settings'));
+    const num = f.querySelector('input[type=number]');
+    const rng = f.querySelector('input[type=range]');
+    rng.addEventListener('input', () => { num.value = rng.value; });
+    num.addEventListener('input', () => { rng.value = num.value; });
+  });
+  function readNum(s) {
+    let v = Number($(s.id).value);
+    if (!isFinite(v)) v = s.v;
+    if (s.int) v = Math.round(v);
+    return Math.min(s.max, Math.max(s.min, v));
+  }
+
+  $('effort').addEventListener('click', (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    state.effort = b.dataset.v;
+    $('effort').querySelectorAll('button').forEach((x) => x.setAttribute('aria-pressed', String(x === b)));
+  });
+  $('settings-toggle').addEventListener('click', () => {
+    const open = $('drawer').hidden;
+    $('drawer').hidden = !open;
+    $('settings-toggle').setAttribute('aria-expanded', String(open));
+  });
+  $('reset-settings').addEventListener('click', () => {
+    SAMPLING.forEach((s) => {
+      $(s.id).value = s.v;
+      $(s.id + '-r').value = s.v;
+    });
+    $('system').value = '';
+  });
+
+  /* ---------- 메시지 렌더링 ---------- */
+  function scrollBottom() { const m = $('msgs'); m.scrollTop = m.scrollHeight; }
+  function addUser(text) {
+    $('empty').hidden = true;
+    const el = document.createElement('div');
+    el.className = 'msg user';
+    el.innerHTML = '<div class="bubble"></div>';
+    el.firstChild.textContent = text;
+    $('messages').appendChild(el);
+  }
+  function addAssistant() {
+    const el = document.createElement('div');
+    el.className = 'msg assistant';
+    el.innerHTML = '<div class="who"><span class="seal sm">향단</span><span class="lbl">향단엔진</span></div>' +
+      '<details class="think" hidden><summary><span class="chev">▸</span><span class="pulse"></span><span class="tl">추론 중…</span></summary><div class="tbody"></div></details>' +
+      '<div class="body caret"></div><div class="badges"></div>';
+    $('messages').appendChild(el);
+    return el;
+  }
+  function renderAssistant(el, content, reasoning, streaming, thinkMs) {
+    const th = el.querySelector('.think');
+    if (reasoning) {
+      if (th.hidden) { th.hidden = false; th.open = true; }
+      th.querySelector('.tbody').textContent = reasoning;
+      const doneThinking = !streaming || content.length > 0;
+      th.querySelector('.pulse').hidden = doneThinking;
+      th.querySelector('.tl').textContent = doneThinking ? ('추론 과정' + (thinkMs ? ' · ' + fmtMs(thinkMs) : '')) : '추론 중…';
+    }
+    const body = el.querySelector('.body');
+    body.innerHTML = renderMarkdown(content);
+    body.classList.toggle('caret', streaming);
+  }
+  function setBadges(el, rec, extra) {
+    const b = [];
+    if (rec.ttft != null) b.push('<span class="badge">TTFT <b>' + fmtMs(rec.ttft) + '</b></span>');
+    if (rec.decode) b.push('<span class="badge"><b>' + fmt(rec.decode, 1) + '</b> tok/s</span>');
+    if (rec.spec) b.push('<span class="badge jade">추측 생성 <b>' + fmtInt(rec.spec) + '</b>회</span>');
+    if (rec.tokens != null) b.push('<span class="badge"><b>' + fmtInt(rec.tokens) + '</b> tokens</span>');
+    if (rec.cached) b.push('<span class="badge">cached <b>' + fmtInt(rec.cached) + '</b></span>');
+    if (extra) b.push(extra);
+    el.querySelector('.badges').innerHTML = b.join('');
+  }
+
+  $('messages').addEventListener('click', (e) => {
+    const b = e.target.closest('.copy');
+    if (!b) return;
+    const text = codeStore[Number(b.dataset.code)] || '';
+    const done = () => { b.textContent = '복사됨'; setTimeout(() => { b.textContent = '복사'; }, 1200); };
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(text).then(done, () => fallbackCopy(text, done));
+    } else fallbackCopy(text, done);
+  });
+  function fallbackCopy(text, done) {
+    const ta = document.createElement('textarea');
+    ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand('copy'); } catch (_) { /* 무시 */ }
+    ta.remove(); done();
+  }
+
+  /* ---------- 전송 ---------- */
+  function buildMessages() {
+    const msgs = [];
+    const sys = $('system').value.trim();
+    if (sys) msgs.push({ role: 'system', content: sys });
+    return msgs.concat(chatHistory);
+  }
+  function setBusy(b) {
+    state.busy = b;
+    $('send').hidden = b;
+    $('stop').hidden = !b;
+  }
+
+  async function sendMessage() {
+    const text = $('input').value.trim();
+    if (!text || state.busy) return;
+    $('input').value = '';
+    autoGrow();
+    addUser(text);
+    chatHistory.push({ role: 'user', content: text });
+    const el = addAssistant();
+    scrollBottom();
+    const ctrl = new AbortController();
+    state.ctrl = ctrl;
+    setBusy(true);
+
+    const payload = {
+      model: (state.health && state.health.model) || 'hd-sm86',
+      stream: true,
+      stream_options: { include_usage: true },
+      max_tokens: readNum(SAMPLING[4]),
+      temperature: readNum(SAMPLING[0]),
+      top_p: readNum(SAMPLING[1]),
+      top_k: readNum(SAMPLING[2]),
+      min_p: readNum(SAMPLING[3]),
+      reasoning_effort: state.effort,
+      messages: buildMessages()
+    };
+    const t0 = performance.now();
+    let tFirst = null, tFirstContent = null, content = '', reasoning = '', stats = null, usage = null, aborted = false, err = null, finishReason = null;
+
+    try {
+      const res = await fetch('/v1/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: ctrl.signal });
+      if (!res.ok) throw new Error('HTTP ' + res.status + ' ' + (await res.text()));
+      const reader = res.body.getReader();
+      const dec = new TextDecoder('utf-8');
+      let buf = '';
+      const handle = (line) => {
+        line = line.replace(/\r$/, '');
+        if (!line.startsWith('data:')) return;
+        const data = line.slice(5).trim();
+        if (!data || data === '[DONE]') return;
+        let ch;
+        try { ch = JSON.parse(data); } catch (_) { return; }
+        if (ch.error) throw new Error(ch.error.message || '서버 오류');
+        const c = ch.choices && ch.choices[0];
+        if (c && c.finish_reason) finishReason = c.finish_reason;
+        const d = c && c.delta;
+        if (d) {
+          const r = typeof d.reasoning_content === 'string' ? d.reasoning_content : (typeof d.reasoning === 'string' ? d.reasoning : '');
+          const t = typeof d.content === 'string' ? d.content : '';
+          if ((r || t) && tFirst === null) tFirst = performance.now();
+          if (t && tFirstContent === null) tFirstContent = performance.now();
+          if (r) reasoning += r;
+          if (t) content += t;
+          if (r || t) {
+            renderAssistant(el, content, reasoning, true, tFirstContent && tFirst ? tFirstContent - tFirst : 0);
+            scrollBottom();
+          }
+        }
+        if (ch.ds_sm86) stats = ch.ds_sm86;
+        if (ch.usage) usage = ch.usage;
+      };
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop();
+        lines.forEach(handle);
+      }
+      if (buf) handle(buf);
+    } catch (e) {
+      if (e && e.name === 'AbortError') aborted = true; else err = e;
+    }
+
+    if (state.ctrl !== ctrl) return;
+    const tEnd = performance.now();
+    renderAssistant(el, content, reasoning, false, tFirstContent && tFirst ? tFirstContent - tFirst : 0);
+    const s = stats || {};
+    const completion = usage && usage.completion_tokens != null ? usage.completion_tokens : (s.decode_toks != null ? s.decode_toks : null);
+    let decode = Number(s.decode_tps);
+    if (!(decode > 0) && completion && tFirst) decode = completion / Math.max(0.001, (tEnd - tFirst) / 1000);
+    const rec = {
+      n: (state.history.at(-1)?.n || 0) + 1,
+      spec: s.spec_rounds,
+      ttft: tFirst ? tFirst - t0 : null,
+      decode: decode > 0 ? decode : 0,
+      prefill: Number(s.prefill_tps) > 0 ? Number(s.prefill_tps) : 0,
+      tokens: completion,
+      cached: s.cached_toks != null ? s.cached_toks : (usage && usage.prompt_tokens_details ? usage.prompt_tokens_details.cached_tokens : 0)
+    };
+    let extra = '';
+    if (aborted) extra += '<span class="badge err">중단됨</span>';
+    if (err) extra += '<span class="badge err">' + esc(err.message || String(err)) + '</span>';
+    if (finishReason === 'length') extra += '<span class="badge err">길이 제한 도달 (max_tokens)</span>';
+    setBadges(el, rec, extra);
+    if (finishReason === 'length' && !content && reasoning) {
+      el.querySelector('.body').innerHTML = '<p class="dim">※ 추론 도중 max_tokens 한도에 도달해 답변이 중단되었습니다. ⚙ 설정에서 Max Tokens를 늘리거나 추론 강도를 낮춰 주세요.</p>';
+    }
+    if (!aborted && !err && (content || reasoning)) {
+      const m = { role: 'assistant', content: content };
+      if (reasoning) m.reasoning_content = reasoning;
+      chatHistory.push(m);
+      if (!err) pushHistory(rec);
+    } else {
+      chatHistory.pop();
+    }
+    state.ctrl = null;
+    setBusy(false);
+    scrollBottom();
+    $('input').focus();
+  }
+
+  function newChat() {
+    if (state.ctrl) state.ctrl.abort();
+    state.ctrl = null;
+    setBusy(false);
+    chatHistory = [];
+    codeStore.length = 0;
+    $('messages').querySelectorAll('.msg').forEach((m) => m.remove());
+    $('empty').hidden = false;
+    $('input').focus();
+  }
+
+  function autoGrow() { const t = $('input'); t.style.height = 'auto'; t.style.height = Math.min(220, t.scrollHeight) + 'px'; }
+  $('input').addEventListener('input', autoGrow);
+  $('input').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      sendMessage();
+    }
+  });
+  $('send').addEventListener('click', sendMessage);
+  $('stop').addEventListener('click', () => { if (state.ctrl) state.ctrl.abort(); });
+  $('new-chat').addEventListener('click', newChat);
+  $('chips').addEventListener('click', (e) => {
+    const b = e.target.closest('.chip');
+    if (!b) return;
+    $('input').value = b.dataset.p || '';
+    autoGrow();
+    sendMessage();
+  });
+  const msgsEl = $('msgs');
+  msgsEl.addEventListener('scroll', () => {
+    const far = msgsEl.scrollHeight - msgsEl.scrollTop - msgsEl.clientHeight > 120;
+    $('jump').hidden = !far;
+  });
+  $('jump').addEventListener('click', () => { scrollBottom(); $('jump').hidden = true; });
+  /* ---------- 채팅 사이드바: 접기·넓히기·드래그 리사이즈 ---------- */
+  const cb = $('chatbar');
+  function setMode(mode) {
+    cb.classList.toggle('wide', mode === 'wide');
+    cb.classList.toggle('collapsed', mode === 'collapsed');
+    cb.style.removeProperty('--cw');
+    document.querySelectorAll('[data-mode]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.mode === mode)));
+    $('chat-fab').hidden = mode !== 'collapsed';
+  }
+  document.querySelectorAll('[data-mode]').forEach((b) => b.addEventListener('click', () => setMode(b.dataset.mode)));
+  $('chat-fab').addEventListener('click', () => setMode('normal'));
+  $('resizer').addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    const r = $('resizer'); r.classList.add('drag'); r.setPointerCapture(e.pointerId);
+    const mv = (ev) => cb.style.setProperty('--cw', Math.max(340, Math.min(window.innerWidth * 0.7, window.innerWidth - ev.clientX)) + 'px');
+    const up = () => { r.classList.remove('drag'); r.removeEventListener('pointermove', mv); r.removeEventListener('pointerup', up); };
+    r.addEventListener('pointermove', mv); r.addEventListener('pointerup', up);
+  });
+
+
+  /* ---------- SVG 차트 ---------- */
+  function path(vals, w, h, max, pad) {
+    if (!vals.length) return '';
+    const n = vals.length;
+    return vals.map((v, i) => {
+      const x = n === 1 ? w / 2 : (i / (n - 1)) * w;
+      const y = h - pad - (max > 0 ? (v / max) * (h - pad * 2) : 0);
+      return (i ? 'L' : 'M') + x.toFixed(1) + ' ' + y.toFixed(1);
+    }).join(' ');
+  }
+  function sparkline(svg, vals, color) {
+    const max = Math.max(1, ...vals);
+    const d = path(vals, 100, 42, max, 4);
+    svg.innerHTML = d ? '<path d="' + d + ' L100 42 L0 42 Z" fill="' + color + '" opacity=".08"/><path d="' + d + '" fill="none" stroke="' + color + '" stroke-width="1.5" vector-effect="non-scaling-stroke"/>' : '';
+  }
+  function renderHistory() {
+    const svg = $('hist-chart');
+    const H = state.history.slice(-40);
+    const W = 600, Ht = 220;
+    let g = '';
+    for (let i = 1; i < 4; i++) g += '<line x1="0" x2="' + W + '" y1="' + (Ht * i / 4) + '" y2="' + (Ht * i / 4) + '" stroke="var(--line)" stroke-dasharray="3 4"/>';
+    if (!H.length) {
+      svg.innerHTML = g + '<text x="300" y="115" fill="var(--fg3)" font-size="12" text-anchor="middle" font-family="monospace">채팅 요청 시 자동 누적됩니다</text>';
+    } else {
+      const series = [
+        [H.map((r) => r.decode), 'var(--yeonji)'],
+        [H.map((r) => r.prefill), 'var(--bichwi)'],
+        [H.map((r) => (r.ttft || 0)), 'var(--jasujeong)']
+      ];
+      series.forEach(([vals, col]) => {
+        const max = Math.max(1, ...vals) * 1.1;
+        const d = path(vals, W, Ht, max, 10);
+        g += '<path d="' + d + '" fill="none" stroke="' + col + '" stroke-width="2" vector-effect="non-scaling-stroke" stroke-linejoin="round"/>';
+      });
+      const last = H[H.length - 1];
+      g += '<text x="6" y="16" fill="var(--fg2)" font-size="11" font-family="monospace">#' + last.n + ' decode ' + fmt(last.decode) + ' · prefill ' + fmt(last.prefill) + ' tok/s · TTFT ' + fmtMs(last.ttft) + '</text>';
+      svg.innerHTML = g;
+    }
+    const tb = $('hist-rows');
+    if (state.history.length) {
+      tb.innerHTML = state.history.slice(-12).reverse().map((r) =>
+        '<tr><td>' + r.n + '</td><td>' + fmtMs(r.ttft) + '</td><td>' + fmt(r.decode) + '</td><td>' + (r.prefill ? fmt(r.prefill) : '—') + '</td><td>' + fmtInt(r.spec) + '</td><td>' + fmtInt(r.tokens) + '</td><td>' + fmtInt(r.cached || 0) + '</td></tr>').join('');
+    }
+  }
+  function pushHistory(rec) {
+    state.history.push(rec);
+    if (state.history.length > 200) state.history.shift();
+    renderHistory();
+  }
+
+  /* ---------- 대시보드 렌더 ---------- */
+  function renderDash() {
+    const h = state.health || {};
+    const t = state.tele || h;
+    const m = state.metrics;
+    const get = (k) => (t[k] != null ? t[k] : m['ds_sm86_' + k]);
+    const decode = Number(get('decode_tps')) || 0;
+    const prefill = Number(get('prefill_tps')) || 0;
+    $('k-decode').textContent = decode ? fmt(decode) : '—';
+    $('k-decode-sub').textContent = '마지막 생성 ' + fmtInt(t.last_decode_toks) + ' tok';
+    $('k-prefill').textContent = prefill ? fmt(prefill) : '—';
+    $('k-prefill-sub').textContent = '마지막 프리필 ' + fmtInt(t.last_prefill_toks) + ' tok';
+    sparkline($('sp-decode'), state.live.decode, 'var(--yeonji)');
+    sparkline($('sp-prefill'), state.live.prefill, 'var(--bichwi)');
+
+    // VRAM: 장치 전체 사용량(vram_used_bytes) / 총량(vram_total_bytes)과 엔진 할당(vram_weights_bytes)를 구분 표시.
+    const total = Number(get('vram_total_bytes')) || 0;
+    const weights = Number(get('vram_weights_bytes')) || 0;
+    const gpuName = t.gpu_name || (state.health && state.health.gpu_name) || '';
+    if (!total) {
+      $('vram-title').textContent = 'VRAM · 미확인';
+      $('k-vram').textContent = '미확인';
+      $('k-vram-sub').textContent = 'GPU 총량 미확인 · 엔진 할당 ' + gib(weights) + ' GiB';
+      $('vbar').innerHTML = '';
+      $('vrows').innerHTML = '<div class="r"><span>엔진 할당</span><span class="num">' + gib(weights) + ' GiB</span></div>' +
+        '<div class="r"><span>팩 총 크기</span><span class="num">' + gib(get('pack_total_bytes') || 0) + ' GiB</span></div>';
+    } else {
+      const used = Number(get('vram_used_bytes')) || 0;
+      const free = Math.max(0, total - used);
+      const other = Math.max(0, used - weights);
+      $('vram-title').textContent = 'VRAM · ' + (gpuName || 'GPU') + ' · ' + fmt(total / GiB, 1) + ' GiB';
+      $('k-vram').textContent = gib(used);
+      $('k-vram-sub').textContent = (gpuName ? gpuName + ' · ' : '') + '장치 사용 ' + gib(used) + ' / ' + gib(total) + ' GiB · 엔진 할당 ' + gib(weights) + ' GiB';
+      const parts = [['엔진 할당', weights, 'var(--yeonji)'], ['그 밖의 사용량', other, 'var(--jasujeong)'], ['여유', free, 'var(--raised)']];
+      $('vbar').innerHTML = parts.map((p) => '<div title="' + p[0] + '" style="width:' + (p[1] / total * 100).toFixed(2) + '%;background:' + p[2] + '"></div>').join('');
+      $('vrows').innerHTML = '<div class="r"><span>장치 전체 사용 / 총량</span><span class="num">' + gib(used) + ' / ' + gib(total) + ' GiB</span></div>' +
+        parts.map((p) => '<div class="r"><span><i class="sw" style="background:' + p[2] + '"></i>' + p[0] + '</span><span class="num">' + gib(p[1]) + ' GiB · ' + fmt(p[1] / total * 100) + '%</span></div>').join('') +
+        '<div class="r"><span>팩 총 크기</span><span class="num">' + gib(get('pack_total_bytes') || 0) + ' GiB</span></div>';
+    }
+
+    const reqs = Number(get('requests_total')) || 0;
+    const prompt = Number(get('prompt_tokens_total')) || 0;
+    const cached = Number(get('cached_tokens_total')) || 0;
+    $('k-req').textContent = fmtInt(reqs);
+    $('k-cache').textContent = '캐시 히트 ' + (prompt ? fmt(cached / prompt * 100) + '%' : '—') + ' · ' + fmtInt(cached) + ' tok';
+
+    const ready = !!(t.ready != null ? t.ready : (state.health && state.health.ready));
+    const loaded = !!get('weights_loaded');
+    const graphHits = Number(get('cuda_graph_hits')) || 0;
+    const stages = [
+      ['팩 로더', (t.pack_format || (state.health && state.health.pack_format) || 'none') + ' v' + (get('pack_format_version') || 0), !!get('pack_total_bytes')],
+      ['가중치 적재', loaded ? gib(weights) + ' GiB' : '미적재', loaded],
+      ['문맥 저장', h.kv_dtype || '—', !!h.kv_dtype],
+      ['추측 생성', $('st-spec').textContent, h.spec_decode],
+      ['CUDA Graph', fmtInt(get('cuda_graph_captures') || 0) + ' cap · ' + fmtInt(graphHits) + ' hit', graphHits > 0 || Number(get('cuda_graph_captures')) > 0],
+      ['서빙', (t.backend || (state.health && state.health.backend) || '—') + ' · ' + (ready ? 'ready' : 'starting'), ready]
+    ];
+    $('pipe').innerHTML = stages.map((s) => '<div class="stage ' + (s[2] ? 'on' : 'off') + '"><span class="dot ' + (s[2] ? 'ok' : '') + '"></span><div class="n">' + esc(s[0]) + '</div><div class="s">' + esc(s[1]) + '</div></div>').join('');
+
+    const ctr = [['stage', t.stage], ['model_kind', t.model_kind], ['tokens_total', fmtInt(get('tokens_total'))], ['prompt_tokens_total', fmtInt(prompt)], ['cached_tokens_total', fmtInt(cached)], ['pack_tensors', fmtInt(get('pack_tensors'))], ['ram_total', gib(get('ram_total_bytes') || 0) + ' GiB'], ['model_path', t.model_path || (state.health && state.health.model_path)], ['gpu_name', gpuName || null], ['gpu_error', t.gpu_error || (state.health && state.health.gpu_error) || null]];
+    $('counters').innerHTML = ctr.map((c) => '<dt>' + c[0] + '</dt><dd title="' + esc(c[1] == null ? '' : c[1]) + '">' + esc(c[1] == null ? '—' : c[1]) + '</dd>').join('');
+  }
+
+  function applyHealth(h) {
+    state.health = h;
+    $('st-model').textContent = h.model || '—';
+    $('st-dot').className = 'dot ' + (h.ready ? 'ok' : 'warn');
+    $('m-id').textContent = h.model || '—';
+    $('m-id').title = h.model || '';
+    const meta = [
+      h.backend || '—',
+      h.pack_format ? h.pack_format + ' v' + h.pack_format_version : null,
+      h.weights_loaded ? '가중치 ' + gib(h.vram_weights_bytes) + ' GiB' : '미적재',
+      (h.status || '—') + ' · v' + (h.version || '?')
+    ].filter(Boolean).join(' · ');
+    $('m-meta').textContent = 'v' + h.version;
+    $('m-dot').className = $('st-dot').className;
+    $('st-spec').textContent = h.spec_decode ? 'Spec 7 · DFlash' : '일반 생성';
+    $('st-spec').title = h.drafter || '';
+    const ctx = h.max_ctx || h.ctx;
+    $('st-ctx').textContent = (ctx && ctx % 1024 === 0 ? ctx / 1024 + 'K' : fmtInt(ctx)) + ' · ' + (h.kv_dtype || 'KV');
+    $('gpu-sm').textContent = fmtInt(h.gpu_sm_count) + ' SM';
+    $('runtime').textContent = 'cuBLAS ' + (h.cublas ? '켬' : '끔') + ' · SVD ' + (h.draft_svd ? '켬' : '끔') + ' · 감시 오류 ' + fmtInt(h.watchdog?.total);
+    $('api-state').textContent = h.ready ? '요청 받는 중' : '준비 중';
+    $('m-meta').title = h.gpu_error ? 'GPU 오류: ' + h.gpu_error : meta;
+  }
+  function parseProm(text) {
+    const out = {};
+    text.split('\n').forEach((l) => {
+      if (!l || l[0] === '#') return;
+      const m = l.match(/^([a-zA-Z_:][\w:]*)(\{[^}]*\})?\s+(\S+)/);
+      if (m && !m[2]) out[m[1]] = Number(m[3]);
+    });
+    return out;
+  }
+  async function poll() {
+    try {
+      const [h, m] = await Promise.all([fetch('/health', { cache: 'no-store' }), fetch('/metrics', { cache: 'no-store' })]);
+      applyHealth(await h.json());
+      state.metrics = parseProm(await m.text());
+      renderDash();
+    } catch (_) {
+      $('st-dot').className = 'dot err';
+      $('st-model').textContent = $('api-state').textContent = '서버 연결 끊김';
+      $('m-dot').className = 'dot err';
+    }
+  }
+
+  function connectSSE() {
+    if (!window.EventSource) { $('sse-badge').textContent = 'SSE 미지원'; return; }
+    const es = new EventSource('/events');
+    es.onopen = () => { $('sse-dot').className = 'dot ok'; $('sse-badge').textContent = 'LIVE'; };
+    es.onerror = () => { state.tele = null; $('sse-dot').className = 'dot err'; $('sse-badge').textContent = '재연결 중'; };
+    es.onmessage = (ev) => {
+      let t;
+      try { t = JSON.parse(ev.data); } catch (_) { return; }
+      state.tele = t;
+      ['decode', 'prefill'].forEach((k) => {
+        const arr = state.live[k];
+        arr.push(Number(t[k + '_tps']) || 0);
+        if (arr.length > 60) arr.shift();
+      });
+      $('st-dot').className = 'dot ' + (t.ready ? 'ok' : 'warn');
+      renderDash();
+    };
+  }
+
+  renderHistory();
+  renderDash();
+  poll();
+  setInterval(poll, 10000);
+  connectSSE();
+  $('input').focus();
+})();
+</script>
+</body>
+</html>

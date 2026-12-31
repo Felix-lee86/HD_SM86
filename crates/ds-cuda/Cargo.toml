@@ -1,0 +1,10 @@
+[package]
+name = "ds-cuda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ds-core.workspace = true
+libloading = "0.8"
+serde_json = "1"

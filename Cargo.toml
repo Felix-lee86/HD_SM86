@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ds-core",
+    "crates/ds-cuda",
+    "crates/ds-models",
+    "crates/ds-server",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+ds-core = { path = "crates/ds-core" }
+ds-cuda = { path = "crates/ds-cuda" }
+ds-models = { path = "crates/ds-models" }

@@ -1,0 +1,1264 @@
+//! 청크 투영과 검증 공용 버퍼. 언팩·전문가 정렬·검증 로짓은 수명이 겹치지 않는다.
+use super::*;
+use crate::gemma4_kernels::Gemma4LaunchPlan;
+use crate::gemma4_layout::Gemma4KvSlotLayout;
+use crate::gemma4_weights::Gemma4MlpGpu;
+use crate::qwen4_chunk_prefill::QWEN4_PREFILL_STEM;
+use crate::qwen4_cublas::CublasF16;
+use crate::qwen4_gpu_exec::kargs;
+
+pub(super) struct Batch<'d> {
+    pub(super) work: DeviceBuf<'d>,
+    pf: Option<(Gemma4Kernels<'d>, CublasF16)>,
+    exact: Option<(Gemma4Kernels<'d>, crate::cublas_bf16::CublasBf16)>,
+}
+
+fn plain_blocks(d: &FitqMatDesc) -> usize {
+    if d.kind == Gemma4LinearKind::Plain8 && d.rot_in == 1 && d.k % 64 == 0 {
+        d.k / 64
+    } else {
+        1
+    }
+}
+
+impl<'d> Batch<'d> {
+    pub(super) fn new(
+        drv: &'d CudaDriver,
+        w: &Gemma4GpuWeights<'d>,
+        cfg: &Gemma4GpuConfig,
+        rows: usize,
+        chunk: bool,
+    ) -> Result<Self, String> {
+        let bytes = work_bytes(w, cfg, rows, chunk)?;
+        let pf = if chunk {
+            Some((
+                Gemma4Kernels::load_module(drv, QWEN4_PREFILL_STEM)?,
+                CublasF16::load()?,
+            ))
+        } else {
+            None
+        };
+        // recon_guard로 승격된 대형 BF16 투영에만 연산 핸들을 추가한다.
+        let exact = if chunk && w.mapped_embed.is_some() && w.layers.iter().any(|l| {
+            let a = &l.attention;
+            [&a.q_proj, &a.k_proj, &a.o_proj, &l.mlp.gate_proj, &l.mlp.up_proj, &l.mlp.down_proj]
+                .into_iter().chain(a.v_proj.iter()).any(|d| d.kind == Gemma4LinearKind::ExactBf16)
+        }) {
+            Some((Gemma4Kernels::load_module(drv, "dflash2")?,
+                crate::cublas_bf16::CublasBf16::load().map_err(|e| e.to_string())?))
+        } else {
+            None
+        };
+        Ok(Self {
+            exact,
+            work: drv.mem_alloc(bytes).map_err(|e| e.to_string())?,
+            pf,
+        })
+    }
+
+    /// 청크 프리필용 cuBLAS(FP16 GEMM) 핸들을 적재했는가(`/health` `cublas`).
+    pub(super) fn has_cublas(&self) -> bool {
+        self.pf.is_some()
+    }
+}
+
+/// 공용 작업 공간 크기: 검증 로짓, 청크면 가중치 언팩·어텐션 팩·MoE 계획 영역 중 최대.
+pub(super) fn work_bytes(
+    w: &Gemma4GpuWeights<'_>,
+    cfg: &Gemma4GpuConfig,
+    rows: usize,
+    chunk: bool,
+) -> Result<usize, String> {
+    let mut bytes = VERIFY * cfg.vocab_size * 4;
+    if chunk {
+        // G4Pack 한 행은 K/V s8과 각 128열별 f32 스케일을 갖는다.
+        // 16K까지 언팩 공간을 공유하고 더 긴 입력도 공간이 허용되면 IMMA를 사용한다.
+        let global = cfg.max_ctx.min(16384).next_multiple_of(32) * cfg.n_kv_global;
+        let swa = (cfg.sliding_window + rows - 1).next_multiple_of(32) * cfg.n_kv_swa;
+        bytes = bytes.max(65536).max(global * 1056).max(swa * 528);
+        if cfg.is_moe {
+            // grouped_moe 계획 영역: 카운터 3 KiB + 작업 목록 + nwl + 정렬 슬롯(8M개).
+            let jobs = (rows * 8).div_ceil(64) + cfg.num_experts;
+            bytes = bytes.max(3072 + (jobs * 16).next_multiple_of(256) + 256 + rows * 32);
+        }
+        for l in &w.layers {
+            let a = &l.attention;
+            for d in [
+                &a.q_proj,
+                &a.k_proj,
+                &a.o_proj,
+                &l.mlp.gate_proj,
+                &l.mlp.up_proj,
+                &l.mlp.down_proj,
+            ]
+            .into_iter()
+            .chain(a.v_proj.iter())
+            {
+                let mut size = d.n.checked_mul(d.k).ok_or("언팩 크기 초과")?;
+                if plain_blocks(d) > 1 {
+                    size =
+                        d.n.checked_mul(rows * 4)
+                            .and_then(|v| v.checked_mul(plain_blocks(d)))
+                            .and_then(|v| v.checked_add(size))
+                            .ok_or("K64 부분합 크기 초과")?;
+                }
+                bytes = bytes.max(size);
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+/// 1-Pass FFN 커널과 CTA 스레드 수: 워프당 128열 묶음이 8개 이하(레지스터 64개)가 되는 작은 CTA 우선.
+/// 회전 블록(rot)이 워프를 넘지 않도록 블록 단위로 워프에 배분한다.
+fn gu_a8_variant(k: usize, rot: usize) -> Option<(&'static str, u32)> {
+    if !(rot.is_power_of_two() && (128..=1024).contains(&rot) && k % rot == 0) {
+        return None;
+    }
+    let (nb, gpb) = (k / rot, rot / 128);
+    [("gemma4_gu_a8", 512u32), ("gemma4_gu_a8_w32", 1024)]
+        .into_iter()
+        .find(|&(_, nt)| nb.div_ceil(nt as usize / 32) * gpb <= 8)
+}
+
+/// [`lookup_embed_scaled`]의 파일 읽기 부분: u8 행을 채우고 f16 행 스케일 비트를 돌려준다.
+fn read_embed_raw(file: &mut (impl Read + Seek), t: &Gemma4EmbedTable, token: u32, row: &mut [u8]) -> Result<u16, String> {
+    let r = token as usize;
+    if r >= t.rows || row.len() != t.cols {
+        return Err(format!("embed token_id {r} >= rows {} 또는 행 길이 불일치", t.rows));
+    }
+    let mut s = [0u8; 2];
+    file.seek(SeekFrom::Start(t.scale_abs + 2 * r as u64))
+        .and_then(|_| file.read_exact(&mut s))
+        .and_then(|_| file.seek(SeekFrom::Start(t.u8_abs + (r * t.cols) as u64)))
+        .and_then(|_| file.read_exact(row))
+        .map_err(|e| format!("embed 읽기 실패: {e}"))?;
+    Ok(u16::from_le_bytes(s))
+}
+
+fn plan(x: usize, y: usize, block: u32) -> Gemma4LaunchPlan {
+    Gemma4LaunchPlan {
+        grid: [x as u32, y as u32, 1],
+        block,
+        smem: 0,
+    }
+}
+
+impl<'d> Gemma4GpuExec<'d> {
+    fn row_a8(
+        &self,
+        x: u64,
+        sign: u64,
+        rot: usize,
+        k: usize,
+        m: usize,
+    ) -> Result<(u64, u64, u64), String> {
+        if k % 32 != 0 {
+            return Err(format!("A8 K={k}는 32의 배수가 아님"));
+        }
+        let (q, sx) = self.a8_ptrs();
+        let sq = sx + (m * 4) as u64;
+        let (src, rot) = if k > 8192 && rot > 1 {
+            let dst = self.aux_ptr(self.aux.lin_rot_in);
+            self.qwen.rht_in(&self.stream, x, sign, dst, m, k, rot)?;
+            (dst, 1)
+        } else {
+            (x, rot)
+        };
+        let (ki, ri, scale) = (k as i32, rot as i32, 1.0f32 / (rot as f32).sqrt());
+        let v2 = i32::from(self.fitq2.is_some());
+        let mut a = kargs![src, sign, q, sx, sq, ki, ri, scale, v2];
+        let mut launch = plan(m, 1, 256);
+        if rot > 1 {
+            launch.smem = (4 * k) as u32;
+        }
+        unsafe {
+            self.kernels
+                .launch("gemma4_row_a8", launch, &self.stream, &mut a)?;
+        }
+        Ok((q, sx, sq))
+    }
+
+    /// `pre`가 있으면 첫 선형(과 회전 입력을 공유하는 뒤 선형)은 그 A8을 쓴다([`Self::residual_norm_a8`]).
+    pub(super) fn chunk_linears(
+        &self,
+        x: u64,
+        items: &[(&FitqMatDesc, u64)],
+        m: usize,
+        pre: Option<(u64, u64, u64)>,
+    ) -> Result<(), String> {
+        let st = &self.stream;
+        let mut prev = None;
+        let mut quant = (0, 0, 0);
+        if let (Some(p), Some(&(first, _))) = (pre, items.first()) {
+            quant = p;
+            prev = Some(first);
+        }
+        for (idx, &(d, y)) in items.iter().enumerate() {
+            let (n, k, data) = (d.n, d.k, d.data);
+            if d.kind == Gemma4LinearKind::ExactBf16 {
+                if let Some((cast, cb)) = &self.batch.exact {
+                    // 원본 BF16 가중치 + BF16 입력, f32 누산 및 출력. AR·Verify는 공용 GEMV 유지.
+                    let tmp = self.aux_ptr(self.aux.lin_rot_in);
+                    let len = i32::try_from(m * k).map_err(|_| "BF16 변환 길이 초과")?;
+                    unsafe {
+                        cast.launch("dflash_f32_to_bf16_kernel", plan((m * k).div_ceil(256), 1, 256),
+                            st, &mut kargs![x, tmp, len])?;
+                        cb.gemm_bf16_row_nt(m, n, k, tmp as *const u8, data as *const u8,
+                            y as *mut u8, true, st.handle()).map_err(|e| e.to_string())?;
+                    }
+                } else if n % 32 == 0 && k % 32 == 0 && y % 16 == 0 {
+                    let (mi, ni, ki) = (m as i32, n as i32, k as i32);
+                    unsafe {
+                        self.kernels.launch(
+                            "gemma4_bf16_gemm",
+                            plan(n / 32, m.div_ceil(64), 256),
+                            st,
+                            &mut kargs![x, data, y, mi, ni, ki],
+                        )?;
+                    }
+                } else {
+                    self.qwen.gemv_bf16(st, x, data, y, m, n, k)?;
+                }
+                continue;
+            }
+            let blocks = plain_blocks(d);
+            let given = idx == 0 && pre.is_some();
+            if !given && !prev.is_some_and(|p| shares_rotated_input(p, d)) {
+                quant = self.row_a8(x, d.sign_in, d.rot_in, k / blocks, m * blocks)?;
+                prev = Some(d);
+            }
+            self.chunk_linear_q(d, quant, y, m)?;
+        }
+        Ok(())
+    }
+
+    /// 가중치를 공용 작업 공간에 s8로 풀고 에필로그 상수 (unit, corr)를 돌려준다.
+    fn unpack_s8(&self, d: &FitqMatDesc) -> Result<(f32, f32), String> {
+        let (pf, _) = self.batch.pf.as_ref().ok_or("청크 비활성")?;
+        let (st, w, data) = (&self.stream, self.batch.work.as_raw(), d.data);
+        match d.kind {
+            Gemma4LinearKind::Fitq2(code) => {
+                let (kernels, _) = self.fitq2.as_ref().ok_or("FITQ2 커널 누락")?;
+                kernels.unpack_s8_fast(st, data, w, d.n as u32, d.k as u32, code)?;
+                let centre = ds_core::fitq2_pack::FqCode::from_code_id(code).map_or(0., |c| c.centre_s8());
+                Ok((d.unit, -centre))
+            }
+            Gemma4LinearKind::Packed(t) => {
+                let ki = d.k as i32;
+                unsafe {
+                    pf.launch(
+                        &format!("pf_unpack_s8_{}", t.code()),
+                        plan(d.n / 16, d.k.div_ceil(256), 256),
+                        st,
+                        &mut kargs![data, w, ki],
+                    )?;
+                }
+                let corr = match t {
+                    FitqTier::T2 | FitqTier::T2p5 | FitqTier::T3 => 128.0f32 - 32347.0 / 256.0,
+                    FitqTier::T3p5 => 0.0,
+                    _ => -0.5,
+                };
+                Ok((d.unit, corr))
+            }
+            Gemma4LinearKind::Plain8 => {
+                let ng = (d.n * d.k / 32) as i32;
+                unsafe {
+                    pf.launch(
+                        "pf_unpack_s8_p8",
+                        plan((ng as usize).div_ceil(256), 1, 256),
+                        st,
+                        &mut kargs![data, w, ng],
+                    )?;
+                }
+                Ok((1.0, 0.0))
+            }
+            Gemma4LinearKind::ExactBf16 => Err(format!("{}: s8 언팩 대상 아님", d.name)),
+        }
+    }
+
+    /// 양자화된 입력 (xq, sx, sq)로 선형 1개: 언팩 → cuBLAS INT8 → 에필로그·역회전.
+    fn chunk_linear_q(
+        &self,
+        d: &FitqMatDesc,
+        quant: (u64, u64, u64),
+        y: u64,
+        m: usize,
+    ) -> Result<(), String> {
+        let (pf, cb) = self.batch.pf.as_ref().ok_or("청크 비활성")?;
+        let st = &self.stream;
+        let (n, k, sr) = (d.n, d.k, d.s_row);
+        let (xq, sx, sq) = quant;
+        let blocks = plain_blocks(d);
+        let w = self.batch.work.as_raw();
+        let (unit, corr) = self.unpack_s8(d)?;
+        // GEMM의 남는 행은 사용자 KV에 들어가지 않는다. 회전 출력 공간은 항상 4행 단위.
+        let dst = self.aux_ptr(self.aux.lin_rot_out);
+        let ni = n as i32;
+        if let Some(p) = d.binding() {
+            // 4행 패딩이 있으면 임시 버퍼에서 실제 행만 내보낸다.
+            let acc = if m % 4 == 0 { y } else { dst };
+            unsafe { cb.gemm_i8_nt(m.next_multiple_of(4), n, k, xq, w, acc, st.handle())?; }
+            let (kernels, _) = self.fitq2.as_ref().ok_or("FITQ2 커널 누락")?;
+            return kernels.i32_epilogue_f32(st, acc, sx, sq, &p, y, m as u32);
+        }
+        if blocks == 1 && d.rot_out == 128 && m % 4 == 0 {
+            // 패딩 없는 행은 최종 주소에서 정수 보정·역회전을 한 번에 끝낸다.
+            let (signs, mi) = (d.out_signs, m as i32);
+            unsafe {
+                cb.gemm_i8_nt(m, n, k, xq, w, y, st.handle())?;
+                pf.launch(
+                    "pf_rht_out_i8",
+                    plan((m * (n / 128)).div_ceil(4), 1, 128),
+                    st,
+                    &mut kargs![y, signs, sx, sq, sr, unit, corr, ni, mi],
+                )?;
+            }
+            return Ok(());
+        }
+        if blocks > 1 {
+            let parts = w + (n * k) as u64;
+            let padded = m.next_multiple_of(4);
+            let stride = (padded * n) as i32;
+            let nb = blocks as i32;
+            unsafe {
+                cb.gemm_i8_nt_splitk(padded, n, k, blocks, xq, w, parts, st.handle())?;
+                self.kernels.launch(
+                    "gemma4_plain_k64",
+                    plan(n.div_ceil(256), m, 256),
+                    st,
+                    &mut kargs![parts, sx, sr, dst, stride, ni, nb],
+                )?;
+            }
+        } else {
+            let mut a = kargs![dst, sx, sq, sr, unit, corr, ni];
+            unsafe {
+                cb.gemm_i8_nt(m.next_multiple_of(4), n, k, xq, w, dst, st.handle())?;
+                pf.launch("pf_epi_i8", plan(n.div_ceil(1024), m, 256), st, &mut a)?;
+            }
+        }
+        if d.rot_out == 128 {
+            self.qwen.rht_out(st, dst, d.out_signs, y, m, n, 128)?;
+        } else if d.rot_out > 1 {
+            self.kernels
+                .rht_out(st, dst, d.out_signs, y, m, n, d.rot_out)?;
+        } else {
+            self.drv
+                .memcpy_dtod_async_at(y, dst, m * n * 4, st)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// 1-Pass FFN 적용 가능 여부와 커널 변형. `HD_FFN_FUSE=0`이면 끈다.
+    pub(super) fn ffn_fusable(&self, mlp: &Gemma4MlpGpu) -> Option<(&'static str, u32)> {
+        let (g, u, dn) = (&mlp.gate_proj, &mlp.up_proj, &mlp.down_proj);
+        let direct = |d: &FitqMatDesc| match d.kind {
+            Gemma4LinearKind::Packed(_) | Gemma4LinearKind::Fitq2(_) => true,
+            Gemma4LinearKind::Plain8 => plain_blocks(d) == 1,
+            Gemma4LinearKind::ExactBf16 => false,
+        };
+        let k = dn.k;
+        let ok = std::env::var("HD_FFN_FUSE").as_deref() != Ok("0")
+            && self.batch.pf.is_some()
+            && direct(g)
+            && direct(u)
+            && direct(dn)
+            && shares_rotated_input(g, u)
+            && (g.rot_out, u.rot_out, g.n, u.n) == (128, 128, k, k)
+            && dn.sign_in != 0;
+        let (name, threads) = ok.then(|| gu_a8_variant(k, dn.rot_in)).flatten()?;
+        if matches!(g.kind, Gemma4LinearKind::Fitq2(_)) {
+            return Some(("gemma4_gu_a8_w32_v2", 1024));
+        }
+        Some((name, threads))
+    }
+
+    /// 잔차·norm 융합 A8([`Self::residual_norm_a8`])의 입력 계약: row_a8 직행(H열·K ≤ 8192·K64 부분합 아님)·회전 입력.
+    pub(super) fn a8_direct(&self, d: &FitqMatDesc) -> bool {
+        d.kind != Gemma4LinearKind::ExactBf16
+            && plain_blocks(d) == 1
+            && d.k == self.cfg.hidden_size
+            && d.k <= 8192
+            && d.k % 32 == 0
+            && d.rot_in > 1
+            && d.sign_in != 0
+            && std::env::var("HD_NORM_A8").as_deref() != Ok("0")
+    }
+
+    /// 잔차·norm(`gemma4_residual_norm_f32`와 같은 식, out = x 제자리) 뒤 다음 선형 `d`의 입력 A8을 바로 낸다.
+    /// 반환은 row_a8과 같은 (xq, sx, sq). `y2`가 0이 아니면 f32 norm 값도 쓴다.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn residual_norm_a8(
+        &self,
+        branch: u64,
+        w: u64,
+        x: u64,
+        scalar: u64,
+        w2: u64,
+        y2: u64,
+        d: &FitqMatDesc,
+        m: usize,
+    ) -> Result<(u64, u64, u64), String> {
+        let h = self.cfg.hidden_size;
+        let (q, sx) = self.a8_ptrs();
+        let sq = sx + (m * 4) as u64;
+        let (hi, eps, ri, sign) = (h as i32, self.eps, d.rot_in as i32, d.sign_in);
+        let scale = 1.0f32 / (d.rot_in as f32).sqrt();
+        let v2 = i32::from(self.fitq2.is_some());
+        let mut launch = plan(m, 1, 256);
+        launch.smem = (4 * h) as u32;
+        unsafe {
+            self.kernels.launch(
+                "gemma4_residual_norm_a8",
+                launch,
+                &self.stream,
+                &mut kargs![branch, w, x, scalar, x, w2, y2, sign, q, sx, sq, hi, eps, ri, scale, v2],
+            )?;
+        }
+        Ok((q, sx, sq))
+    }
+
+    /// 청크 Dense FFN 1-Pass: gate/up s32 GEMM → `gemma4_gu_a8`(역회전·GeGLU·down 회전·A8) → down GEMM.
+    /// 조건 밖이면 `Ok(false)`로 기존 경로에 맡긴다. `pre`는 gate 입력 A8(잔차·norm 융합).
+    pub(super) fn chunk_ffn(
+        &self,
+        x: u64,
+        mlp: &Gemma4MlpGpu,
+        gu: u64,
+        y: u64,
+        m: usize,
+        pre: Option<(u64, u64, u64)>,
+    ) -> Result<bool, String> {
+        let (g, u, dn) = (&mlp.gate_proj, &mlp.up_proj, &mlp.down_proj);
+        let Some((name, threads)) = self.ffn_fusable(mlp) else {
+            return if pre.is_some() { Err("FFN 1-Pass 조건 불일치".into()) } else { Ok(false) };
+        };
+        let (k, rot) = (dn.k, dn.rot_in);
+        let cb = &self.batch.pf.as_ref().ok_or("청크 비활성")?.1;
+        let (st, w) = (&self.stream, self.batch.work.as_raw());
+        let m4 = m.next_multiple_of(4);
+        let up = gu + (m4 * k * 4) as u64;
+        let (xq, sx, sq) = match pre {
+            Some(p) => p,
+            None => self.row_a8(x, g.sign_in, g.rot_in, g.k, m)?,
+        };
+        let (ug, cg) = self.unpack_s8(g)?;
+        unsafe { cb.gemm_i8_nt(m4, k, g.k, xq, w, gu, st.handle())? };
+        let (uu, cu) = self.unpack_s8(u)?;
+        unsafe { cb.gemm_i8_nt(m4, k, u.k, xq, w, up, st.handle())? };
+        // 출력 A8은 같은 버퍼에 덮어쓴다. 각 행 CTA가 자기 sx·sq를 먼저 읽고 마지막에 쓴다.
+        let (q, osx) = self.a8_ptrs();
+        let osq = osx + (m * 4) as u64;
+        let (ki, ri, scale) = (k as i32, rot as i32, 1.0f32 / (rot as f32).sqrt());
+        let (sg, su, ds) = (g.out_signs, u.out_signs, dn.sign_in);
+        let (rg, ru) = (g.s_row, u.s_row);
+        unsafe {
+            self.kernels.launch(
+                name,
+                plan(m, 1, threads),
+                st,
+                &mut kargs![gu, up, sx, sq, rg, ru, sg, su, ug, uu, cg, cu, ds, q, osx, osq, ki, ri, scale],
+            )?;
+        }
+        self.chunk_linear_q(dn, (q, osx, osq), y, m)?;
+        Ok(true)
+    }
+
+    /// 긴 FITQ2 입력은 어텐션이 끝날 때까지 비어 있는 FFN 영역도 팩에 쓸 수 있다.
+    /// 두 영역의 수명은 같은 스트림에서 순차적이며 추가 VRAM은 없다.
+    fn attention_pack(&self) -> (u64, usize) {
+        let gu = self.scratch.gate_up;
+        if self.fitq2.is_some() && gu.bytes as usize > self.batch.work.len() {
+            (self.scratch_ptr(gu), gu.bytes as usize)
+        } else {
+            (self.batch.work.as_raw(), self.batch.work.len())
+        }
+    }
+
+    /// 청크 어텐션 IMMA 경로 사용 여부와 팩 범위 (first, tiles). [`Self::tile_attention`]과 같은 조건.
+    fn imma_range(&self, m: usize, hd: usize, nk: usize) -> Option<(i32, usize)> {
+        let start = self.kv_pos as i32;
+        let first = if hd == 256 { (start + 1 - self.cfg.sliding_window as i32).max(0) } else { 0 };
+        let tiles = ((start + m as i32 - first) as usize).div_ceil(32);
+        let bytes = tiles * nk * 32 * (2 * hd + hd / 128 * 8);
+        (m >= 64 && bytes <= self.attention_pack().1).then_some((first, tiles))
+    }
+
+    /// HD-P3-C2: IMMA 경로면 질의 q_norm·RoPE와 A8(qa8)을 1-Pass로 낸다(`HD_PF_FUSE_V2=0`이면 끔).
+    /// `Ok(true)`면 [`Self::tile_attention`]에 `q_ready=true`로 넘겨 qa8을 생략한다.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn q_norm_rope_a8(
+        &self,
+        q: u64,
+        nw: u64,
+        cs: u64,
+        sn: u64,
+        pos: u64,
+        m: usize,
+        hd: usize,
+        nk: usize,
+        rot_pairs: usize,
+    ) -> Result<bool, String> {
+        if std::env::var("HD_PF_FUSE_V2").as_deref() == Ok("0")
+            || !(hd == 256 || hd == 512)
+            || self.imma_range(m, hd, nk).is_none()
+        {
+            return Ok(false);
+        }
+        let nq = self.cfg.n_heads;
+        let xq = self.aux_ptr(self.aux.lin_rot_in);
+        let (_, sc) = self.a8_ptrs();
+        let (mi, nqi, rpi, eps) = (m as i32, nq as i32, rot_pairs as i32, self.eps);
+        unsafe {
+            self.kernels.launch(
+                &format!("gemma4_q_norm_rope_qa8_{hd}"),
+                plan((m * nq).div_ceil(4), 1, 128),
+                &self.stream,
+                &mut kargs![q, nw, cs, sn, pos, xq, sc, mi, nqi, rpi, eps],
+            )?;
+        }
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn tile_attention(
+        &self,
+        q_ready: bool,
+        q: u64,
+        kv: u64,
+        kn: u64,
+        cs: u64,
+        sn: u64,
+        pos: u64,
+        out: u64,
+        m: usize,
+        hd: usize,
+        nk: usize,
+        slot: &Gemma4KvSlotLayout,
+    ) -> Result<(), String> {
+        let (mi, nq, nki, win, cap) = (
+            m as i32,
+            self.cfg.n_heads as i32,
+            nk as i32,
+            self.cfg.sliding_window as i32,
+            slot.capacity as i32,
+        );
+        let (cell, vo, meta, eps) = (
+            slot.cell.cell_bytes as i32,
+            slot.cell.v_offset.unwrap_or(0) as i32,
+            slot.cell.meta_offset as i32,
+            self.eps,
+        );
+        // 전역 K/V 재구성 및 V 전치를 청크당 한 번 수행한다. 기존 언팩 공간을 넘는
+        // 긴 문맥과 64질의 미만의 꼬리는 온라인 타일 경로로 처리한다.
+        let start = self.kv_pos as i32;
+        let last = start + mi - 1;
+        if let Some((first, tiles)) = self.imma_range(m, hd, nk) {
+            let xq = self.aux_ptr(self.aux.lin_rot_in);
+            let (_, sc) = self.a8_ptrs();
+            let pack = self.attention_pack().0;
+            // D=512는 워프 쌍 QK 절반 교환 커널(z 분할의 QK 중복 제거). HD_IMMA512S=0이면 기존 z 분할.
+            let split = hd == 512 && std::env::var("HD_IMMA512S").as_deref() != Ok("0");
+            // HD-P3-C2: 질의 단편 SMEM 상주 V2(V1과 비트 동일). HD_PF_ATTN_V2=0이면 V1.
+            let v2 = (hd == 256 || split) && std::env::var("HD_PF_ATTN_V2").as_deref() != Ok("0");
+            let name = match (v2, split) {
+                (true, true) => "gemma4_imma2_512s".to_string(),
+                (true, false) => "gemma4_imma2_256".to_string(),
+                (false, true) => "gemma4_imma_512s".to_string(),
+                (false, false) => format!("gemma4_imma_{hd}"),
+            };
+            let mut grid = plan(nq as usize, m.div_ceil(if split { 32 } else { 64 }), 128);
+            grid.grid[2] = if split { 1 } else { (hd / 256) as u32 };
+            unsafe {
+                if !q_ready {
+                    self.kernels.launch(
+                        "gemma4_qa8",
+                        plan(m * nq as usize * hd / 128, 1, 128),
+                        &self.stream,
+                        &mut kargs![q, xq, sc],
+                    )?;
+                }
+                // V2 커널은 단편 순서 팩(gemma4_prepare2_*)을 읽는다.
+                self.kernels.launch(
+                    &format!("gemma4_prepare{}_{hd}", if v2 { "2" } else { "" }),
+                    plan(tiles * 8, nk, 128),
+                    &self.stream,
+                    &mut kargs![kv, kn, cs, sn, pack, first, last, nki, cap, cell, vo, meta, eps],
+                )?;
+                return self.kernels.launch(
+                    &name,
+                    grid,
+                    &self.stream,
+                    &mut kargs![xq, sc, pack, out, start, first, mi, nq, nki, win],
+                );
+            }
+        }
+        if q_ready {
+            return Err("q_ready인데 IMMA 경로 밖".into());
+        }
+        let mut a = kargs![q, kv, kn, cs, sn, pos, out, mi, nq, nki, win, cap, cell, vo, meta, eps];
+        unsafe {
+            self.kernels.launch(
+                &format!("gemma4_tile_{hd}"),
+                plan(nq as usize, m.div_ceil(8), 256),
+                &self.stream,
+                &mut a,
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn grouped_moe(
+        &self,
+        d: MoeLayerDispatch,
+        m: usize,
+        x: u64,
+        ids: u64,
+        gu: u64,
+        xdn: u64,
+        dn: u64,
+    ) -> Result<(), String> {
+        let (pf, _) = self.batch.pf.as_ref().ok_or("청크 비활성")?;
+        let st = &self.stream;
+        // 공용 계획 커널은 256개 카운터를 순회한다. 사용하지 않는 상위 128개는 0이다.
+        if self.cfg.num_experts > 256 {
+            return Err("전문가 수 초과".into());
+        }
+        // 작업 목록(int4)은 전문가당 ceil(cnt/64)항목, 합계 ≤ 8M/64 + E. 영역을 M에 비례해 둔다.
+        let jobs = (m * 8).div_ceil(64) + self.cfg.num_experts;
+        let (cnt, wl_bytes) = (self.batch.work.as_raw(), (jobs * 16).next_multiple_of(256) as u64);
+        let (off, cur, wl) = (cnt + 1024, cnt + 2048, cnt + 3072);
+        let (nwl, sorted) = (wl + wl_bytes, wl + wl_bytes + 256);
+        if 3072 + wl_bytes as usize + 256 + m * 32 > self.batch.work.len() {
+            return Err("MoE 작업 목록 공간 부족".into());
+        }
+        let (nz, ns) = (256i32, (m * 8) as i32);
+        let grid = plan((m * 8).div_ceil(256), 1, 256);
+        unsafe {
+            pf.launch("pf_zero_i32", plan(1, 1, 256), st, &mut kargs![cnt, nz])?;
+            pf.launch("pf_moe_count", grid, st, &mut kargs![ids, cnt, ns])?;
+            pf.launch(
+                "pf_moe_plan",
+                plan(1, 1, 256),
+                st,
+                &mut kargs![cnt, off, cur, wl, nwl],
+            )?;
+            pf.launch(
+                "pf_moe_scatter",
+                grid,
+                st,
+                &mut kargs![ids, off, cur, sorted, ns],
+            )?;
+        }
+        let (q, sx, sq) = self.row_a8(x, d.gu_sign_in, d.gu_rot_in, d.gu_k, m)?;
+        let (ts, tr, tt, tu) = (d.gu.streams, d.gu.s_row, d.gu.tier, d.gu.unit);
+        let (n, k, gm) = (d.gu_n as i32, d.gu_k as i32, 1i32);
+        let mut a = kargs![q, sx, sq, ts, tr, tt, tu, wl, nwl, sorted, gu, n, k, gm];
+        unsafe {
+            pf.launch("pf_gemm_moe_i8", plan(d.gu_n / 64, jobs, 128), st, &mut a)?;
+        }
+        self.kernels.moe_gu_post(
+            st,
+            gu,
+            ids,
+            d.gu.out_signs,
+            d.dn.sign_in,
+            xdn,
+            0,
+            0,
+            8,
+            d.dn_k,
+            d.gu_rot_out,
+            d.dn_rot_in,
+            m,
+        )?;
+        let (q, sx, sq) = self.row_a8(xdn, 0, 1, d.dn_k, m * 8)?;
+        let (ts, tr, tt, tu) = (d.dn.streams, d.dn.s_row, d.dn.tier, d.dn.unit);
+        let (n, k) = (d.dn_n as i32, d.dn_k as i32);
+        let mut a = kargs![q, sx, sq, ts, tr, tt, tu, wl, nwl, sorted, dn, n, k];
+        let mut launch = plan(d.dn_n / 64, jobs, 128);
+        launch.grid[2] = 2;
+        unsafe { self.kernels.launch("gemma4_group_down", launch, st, &mut a) }
+    }
+
+    fn run_rows(
+        &mut self,
+        tokens: &[u32],
+        start: usize,
+        logits_rows: usize,
+        taps: Option<(&[usize], usize)>,
+    ) -> Result<Vec<f32>, String> {
+        let m = tokens.len();
+        let end = start.checked_add(m).ok_or("위치 오버플로")?;
+        if m == 0 || m > self.scratch.rows || end > self.cfg.max_ctx || end > i32::MAX as usize {
+            return Err("배치 길이 또는 위치 초과".into());
+        }
+        let h = self.cfg.hidden_size;
+        let mut pos = Vec::with_capacity(4 * m);
+        for i in 0..m {
+            pos.extend_from_slice(&((start + i) as i32).to_le_bytes());
+        }
+        self.drv
+            .memcpy_h2d_async_at(self.aux_ptr(self.aux.positions_dev), &pos, &self.stream)
+            .map_err(|e| e.to_string())?;
+        // 긴 청크는 u8 행·f16 스케일만 스레드로 모아 올리고(f32의 1/4) GPU가 같은 식으로 역양자화한다.
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(m / 256);
+        let sqrt_h = (h as f32).sqrt();
+        if threads > 1 {
+            let mut raw = vec![0u8; m * h];
+            let mut scales = vec![0u16; m];
+            let (path, table, per) = (&self.embed_path, &self.embed_tokens, m.div_ceil(threads));
+            let mapped = self.mapped_embed.as_ref().and_then(|(p, i)| p.shard_bytes(*i));
+            std::thread::scope(|s| {
+                let jobs: Vec<_> = raw
+                    .chunks_mut(per * h)
+                    .zip(scales.chunks_mut(per))
+                    .zip(tokens.chunks(per))
+                    .map(|((rows, sc), part)| {
+                        s.spawn(move || -> Result<(), String> {
+                            let mut file = if mapped.is_none() {
+                                Some(File::open(path).map_err(|e| format!("임베딩 열기 실패: {e}"))?)
+                            } else { None };
+                            for ((row, s), &token) in rows.chunks_exact_mut(h).zip(sc.iter_mut()).zip(part) {
+                                *s = if let Some(bytes) = mapped {
+                                    read_embed_raw(&mut std::io::Cursor::new(bytes), table, token, row)?
+                                } else {
+                                    read_embed_raw(file.as_mut().ok_or("임베딩 파일 누락")?, table, token, row)?
+                                };
+                            }
+                            Ok(())
+                        })
+                    })
+                    .collect();
+                jobs.into_iter()
+                    .try_for_each(|j| j.join().map_err(|_| "임베딩 스레드 패닉".to_string())?)
+            })?;
+            // A8 버퍼는 첫 층 양자화 전까지 비어 있다(같은 스트림 순서).
+            let (q, sx) = self.a8_ptrs();
+            let sb = unsafe { std::slice::from_raw_parts(scales.as_ptr().cast::<u8>(), m * 2) };
+            self.drv.memcpy_h2d_async_at(q, &raw, &self.stream).map_err(|e| e.to_string())?;
+            self.drv.memcpy_h2d_async_at(sx, sb, &self.stream).map_err(|e| e.to_string())?;
+            let (x, hi) = (self.scratch_ptr(self.scratch.x), h as i32);
+            unsafe {
+                self.kernels.launch(
+                    "gemma4_embed_rows",
+                    plan(h.div_ceil(256), m, 256),
+                    &self.stream,
+                    &mut kargs![q, sx, x, hi, sqrt_h],
+                )?;
+            }
+        } else {
+            let mut emb = vec![0f32; m * h];
+            for (i, &token) in tokens.iter().enumerate() {
+                self.embed_row(token, sqrt_h, &mut emb[i * h..(i + 1) * h])?;
+            }
+            self.drv
+                .memcpy_h2d_async_at(self.scratch_ptr(self.scratch.x), f32_bytes(&emb), &self.stream)
+                .map_err(|e| e.to_string())?;
+        }
+        self.kv_pos = start;
+        self.enqueue_rows(m, logits_rows, taps)?;
+        let mut out = vec![0f32; logits_rows * self.cfg.vocab_size];
+        if !out.is_empty() {
+            let ptr = if logits_rows > 1 {
+                self.batch.work.as_raw()
+            } else {
+                self.scratch_ptr(self.scratch.logits)
+            };
+            let bytes = unsafe {
+                std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), out.len() * 4)
+            };
+            self.drv
+                .memcpy_d2h_async_at(bytes, ptr, &self.stream)
+                .map_err(|e| e.to_string())?;
+        }
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        self.kv_pos = end;
+        self.tap_rows = taps.map_or(0, |(_, r0)| m - r0);
+        Ok(out)
+    }
+
+    pub(super) fn chunk_prefill(
+        &mut self,
+        tokens: &[u32],
+        start: usize,
+    ) -> Result<Vec<f32>, String> {
+        if start > self.cfg.max_ctx || tokens.len() > self.cfg.max_ctx - start {
+            return Err("프리필 문맥 초과".into());
+        }
+        let mut out = Vec::new();
+        let step = self.scratch.rows;
+        for (i, part) in tokens.chunks(step).enumerate() {
+            let offset = i * step;
+            out = self.run_rows(
+                part,
+                start + offset,
+                usize::from(offset + part.len() == tokens.len()),
+                None,
+            )?;
+            self.rewind_floor = self.kv_pos;
+        }
+        Ok(out)
+    }
+
+    /// 연속한 1~8개 타깃 입력을 한 번에 검증한다. 반환은 행 우선 [M, vocab].
+    /// 탭은 요청 순서대로 층 종료 후 잔차(다음 RMSNorm 전)를 복사한다.
+    pub fn forward_batch_tokens(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        capture_taps: Option<&[usize]>,
+    ) -> Result<Vec<f32>, String> {
+        let m = tokens.len();
+        if !(1..=VERIFY).contains(&m) || start_pos != self.kv_pos {
+            return Err("검증은 현재 KV 위치에서 1~8행만 허용".into());
+        }
+        if let Some(ids) = capture_taps {
+            if ids.iter().any(|&i| i >= self.layers.len()) {
+                return Err("탭 층 번호 초과".into());
+            }
+            self.reserve_taps(VERIFY, ids.len())?;
+        }
+        let result = self.run_rows(tokens, start_pos, m, capture_taps.map(|t| (t, 0)))?;
+        // 첫 행은 확정 토큰. 나머지 최대 7행은 미확정이며 다음 쓰기가 자연히 대체한다.
+        self.rewind_floor = start_pos + 1;
+        Ok(result)
+    }
+
+    /// 다음 추론 전까지 유효한 [5,M,H] f32 디바이스 주소와 M.
+    pub fn captured_taps(&self) -> Option<(u64, usize)> {
+        self.taps
+            .as_ref()
+            .filter(|_| self.tap_rows > 0)
+            .map(|b| (b.as_raw(), self.tap_rows))
+    }
+
+    /// HD-P3-D: 탭 버퍼를 최소 `rows`행 × `ntaps`개([ntaps][rows][H] f32)로 확보한다. 주소가 바뀌면 검증 그래프를 버린다.
+    pub fn reserve_taps(&mut self, rows: usize, ntaps: usize) -> Result<(), String> {
+        if self.taps.is_some() && self.tap_cap >= rows && self.tap_n >= ntaps {
+            return Ok(());
+        }
+        let (rows, ntaps) = (rows.max(VERIFY).max(self.tap_cap), ntaps.max(self.tap_n).max(1));
+        self.taps = Some(self.drv.mem_alloc(ntaps * rows * self.cfg.hidden_size * 4).map_err(|e| e.to_string())?);
+        (self.tap_cap, self.tap_n) = (rows, ntaps);
+        self.verify_graph = None;
+        Ok(())
+    }
+
+    /// HD-P3-D: 탭 버퍼 디바이스 주소와 용량(행).
+    pub fn taps_buffer(&self) -> Option<(u64, usize)> {
+        self.taps.as_ref().map(|b| (b.as_raw(), self.tap_cap))
+    }
+
+    /// HD-P3-D: 연속 1~8개 입력을 검증하고 행별 argmax(GPU, `argmax_f32_kernel`: NaN→-inf, 동점은 작은 ID)만
+    /// 돌려준다. 로짓 [M, vocab] D2H와 호스트 argmax가 없다. `taps`면 층 종료 잔차 [5][M][H]도 캡처한다.
+    /// M=8·탭 캡처는 CUDA Graph 1개로 캐시한다(`HD_CUDA_GRAPH`). 행 로짓은 [`Self::forward_batch_tokens`]와 같은
+    /// `enqueue_rows` 산출이라 AR M=1과 비트 동일하다.
+    pub fn verify_greedy(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        taps: Option<&[usize]>,
+    ) -> Result<Vec<u32>, String> {
+        let m = tokens.len();
+        if !(1..=VERIFY).contains(&m) || start_pos != self.kv_pos {
+            return Err("검증은 현재 KV 위치에서 1~8행만 허용".into());
+        }
+        let end = start_pos.checked_add(m).ok_or("위치 오버플로")?;
+        if end > self.cfg.max_ctx || end > i32::MAX as usize {
+            return Err("검증 위치가 max_ctx 초과".into());
+        }
+        if let Some(ids) = taps {
+            if ids.iter().any(|&i| i >= self.layers.len()) {
+                return Err("탭 층 번호 초과".into());
+            }
+            self.reserve_taps(VERIFY, ids.len())?;
+        }
+        if self.argmax_mod.is_none() {
+            self.argmax_mod = Some(Gemma4Kernels::load_module(self.drv, "embed_lmhead")?);
+        }
+        if self.verify_ids.is_none() {
+            self.verify_ids = Some(self.drv.mem_alloc(256).map_err(|e| e.to_string())?);
+        }
+        let h = self.cfg.hidden_size;
+        let mut pos = Vec::with_capacity(4 * m);
+        for i in 0..m {
+            pos.extend_from_slice(&((start_pos + i) as i32).to_le_bytes());
+        }
+        let sqrt_h = (h as f32).sqrt();
+        let mut emb = vec![0f32; m * h];
+        for (i, &token) in tokens.iter().enumerate() {
+            self.embed_row(token, sqrt_h, &mut emb[i * h..(i + 1) * h])?;
+        }
+        self.drv
+            .memcpy_h2d_async_at(self.aux_ptr(self.aux.positions_dev), &pos, &self.stream)
+            .map_err(|e| e.to_string())?;
+        self.drv
+            .memcpy_h2d_async_at(self.scratch_ptr(self.scratch.x), f32_bytes(&emb), &self.stream)
+            .map_err(|e| e.to_string())?;
+        self.kv_pos = start_pos;
+        let tap_arg = taps.map(|t| (t, 0usize));
+        let cached = self.use_graph && m == VERIFY && taps.is_some();
+        if cached {
+            let key = taps.unwrap_or(&[]).to_vec();
+            if self.verify_graph.as_ref().map_or(true, |(_, k)| *k != key) {
+                self.verify_graph = None;
+                self.stream.synchronize().map_err(|e| e.to_string())?;
+                self.stream
+                    .begin_capture(StreamCaptureMode::ThreadLocal)
+                    .map_err(|e| format!("검증 그래프 캡처 시작 실패: {e}"))?;
+                let r = self.enqueue_rows(m, m, tap_arg).and_then(|_| self.enqueue_argmax(m));
+                let g = self.stream.end_capture().map_err(|e| format!("검증 그래프 캡처 종료 실패: {e}"))?;
+                r?;
+                let exec = g.instantiate(0).map_err(|e| format!("검증 그래프 인스턴스화 실패: {e}"))?;
+                self.verify_graph = Some((exec, key));
+            }
+            if let Some((g, _)) = &self.verify_graph {
+                g.launch(&self.stream).map_err(|e| format!("검증 그래프 리플레이 실패: {e}"))?;
+            }
+        } else {
+            self.enqueue_rows(m, m, tap_arg)?;
+            self.enqueue_argmax(m)?;
+        }
+        let mut raw = [0u8; 32];
+        let ids_dev = self.verify_ids.as_ref().ok_or("검증 ID 버퍼 없음")?.as_raw();
+        self.drv
+            .memcpy_d2h_async_at(&mut raw[..4 * m], ids_dev, &self.stream)
+            .map_err(|e| e.to_string())?;
+        self.stream.synchronize().map_err(|e| e.to_string())?;
+        drop(emb);
+        self.kv_pos = end;
+        self.tap_rows = if taps.is_some() { m } else { 0 };
+        self.rewind_floor = start_pos + 1;
+        Ok(raw[..4 * m].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    }
+
+    /// 검증 로짓 행별 argmax(`enqueue_rows`가 쓴 로짓 버퍼: M>1이면 공용 작업 공간, M=1이면 스크래치).
+    fn enqueue_argmax(&self, m: usize) -> Result<(), String> {
+        let logits = if m > 1 { self.batch.work.as_raw() } else { self.scratch_ptr(self.scratch.logits) };
+        let out = self.verify_ids.as_ref().ok_or("검증 ID 버퍼 없음")?.as_raw();
+        let k = self.argmax_mod.as_ref().ok_or("argmax 모듈 없음")?;
+        let (ld, vocab, rows) = (self.cfg.vocab_size as u32, self.cfg.vocab_size as u32, m as i32);
+        unsafe { k.launch("argmax_f32_kernel", plan(m, 1, 256), &self.stream, &mut kargs![logits, ld, vocab, out, rows]) }
+    }
+
+    /// HD-P3-D: [`Self::prefill_tokens`]와 같은 분할(청크/M=1)·같은 커널로 프리필하면서 위치 `tap_from` 이후 행의
+    /// 탭을 캡처하고, 실행 단위가 끝날 때마다 `on_taps(self, 행 수, 첫 위치)`를 부른다. 탭 버퍼에는 [5][행 수][H]로
+    /// 남는다. 캡처는 층 끝 잔차 D2D 복사만 더하므로 KV·로짓은 탭 없는 프리필과 비트 동일하다.
+    pub fn prefill_tokens_tapped(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        ids: &[usize],
+        tap_from: usize,
+        mut on_taps: impl FnMut(&mut Self, usize, usize) -> Result<(), String>,
+    ) -> Result<Vec<f32>, String> {
+        if tokens.is_empty() {
+            return Err("prefill_tokens_tapped: 빈 토큰 시퀀스".into());
+        }
+        if ids.iter().any(|&i| i >= self.layers.len()) {
+            return Err("탭 층 번호 초과".into());
+        }
+        let total = start_pos.checked_add(tokens.len()).ok_or("프리필 위치 오버플로")?;
+        let need = total.saturating_sub(tap_from.max(start_pos));
+        let cap = if self.taps.is_some() && self.tap_n >= ids.len() { self.tap_cap } else { 0 };
+        if need > cap {
+            return Err(format!("탭 버퍼 {cap}행 < 캡처 {need}행(reserve_taps 필요)"));
+        }
+        if self.chunk && tokens.len() > VERIFY {
+            if start_pos > self.cfg.max_ctx || tokens.len() > self.cfg.max_ctx - start_pos {
+                return Err("프리필 문맥 초과".into());
+            }
+            let mut out = Vec::new();
+            let step = self.scratch.rows;
+            for (i, part) in tokens.chunks(step).enumerate() {
+                let p0 = start_pos + i * step;
+                let r0 = tap_from.saturating_sub(p0).min(part.len());
+                let taps = (r0 < part.len()).then_some((ids, r0));
+                out = self.run_rows(part, p0, usize::from(p0 + part.len() == total), taps)?;
+                self.rewind_floor = self.kv_pos;
+                if taps.is_some() {
+                    on_taps(self, part.len() - r0, p0 + r0)?;
+                }
+            }
+            return Ok(out);
+        }
+        let mut out = Vec::new();
+        for (i, &tok) in tokens.iter().enumerate() {
+            let pos = start_pos + i;
+            let last = pos + 1 == total;
+            if pos >= tap_from {
+                out = self.run_rows(&[tok], pos, usize::from(last), Some((ids, 0)))?;
+                self.rewind_floor = self.kv_pos;
+                on_taps(self, 1, pos)?;
+            } else if let Some(l) = self.forward_token(tok, pos, last)? {
+                out = l;
+            }
+        }
+        Ok(out)
+    }
+
+    /// HD-P4A 서빙: [`Gemma4GpuExec::prefill_tokens`](`taps = None`)·[`Self::prefill_tokens_tapped`](`taps =
+    /// Some((탭 층, tap_from))`)와 같은 분할(청크/M=1)·같은 커널로 프리필하되, 실행 단위(청크 또는 M=1 토큰)를
+    /// 시작하기 전마다 `cancel()`을 검사한다. 반환 `(로짓, 끝난 위치)`: 완료면 `(Some(마지막 행 로짓), 끝)`,
+    /// 취소면 `(None, 마지막으로 끝난 단위의 끝)`(그 앞 KV는 유효). KV·로짓은 기존 두 함수와 비트 동일하다
+    /// (같은 `run_rows`/`forward_token`).
+    pub fn prefill_cancellable(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        taps: Option<(&[usize], usize)>,
+        cancel: &dyn Fn() -> bool,
+        mut on_taps: impl FnMut(&mut Self, usize, usize) -> Result<(), String>,
+    ) -> Result<(Option<Vec<f32>>, usize), String> {
+        if tokens.is_empty() {
+            return Err("prefill_cancellable: 빈 토큰 시퀀스".into());
+        }
+        let total = start_pos.checked_add(tokens.len()).ok_or("프리필 위치 오버플로")?;
+        if let Some((ids, tap_from)) = taps {
+            if ids.iter().any(|&i| i >= self.layers.len()) {
+                return Err("탭 층 번호 초과".into());
+            }
+            let need = total.saturating_sub(tap_from.max(start_pos));
+            let cap = if self.taps.is_some() && self.tap_n >= ids.len() { self.tap_cap } else { 0 };
+            if need > cap {
+                return Err(format!("탭 버퍼 {cap}행 < 캡처 {need}행(reserve_taps 필요)"));
+            }
+        }
+        if self.chunk && tokens.len() > VERIFY {
+            if start_pos > self.cfg.max_ctx || tokens.len() > self.cfg.max_ctx - start_pos {
+                return Err("프리필 문맥 초과".into());
+            }
+            let mut out = Vec::new();
+            let step = self.scratch.rows;
+            for (i, part) in tokens.chunks(step).enumerate() {
+                let p0 = start_pos + i * step;
+                if cancel() {
+                    return Ok((None, p0));
+                }
+                let unit_taps = taps.and_then(|(ids, from)| {
+                    let r0 = from.saturating_sub(p0).min(part.len());
+                    (r0 < part.len()).then_some((ids, r0))
+                });
+                out = self.run_rows(part, p0, usize::from(p0 + part.len() == total), unit_taps)?;
+                self.rewind_floor = self.kv_pos;
+                if let Some((_, r0)) = unit_taps {
+                    on_taps(self, part.len() - r0, p0 + r0)?;
+                }
+            }
+            return Ok((Some(out), total));
+        }
+        let mut out = Vec::new();
+        for (i, &tok) in tokens.iter().enumerate() {
+            let pos = start_pos + i;
+            if cancel() {
+                return Ok((None, pos));
+            }
+            let last = pos + 1 == total;
+            match taps {
+                Some((ids, from)) if pos >= from => {
+                    out = self.run_rows(&[tok], pos, usize::from(last), Some((ids, 0)))?;
+                    self.rewind_floor = self.kv_pos;
+                    on_taps(self, 1, pos)?;
+                }
+                _ => {
+                    if let Some(l) = self.forward_token(tok, pos, last)? {
+                        out = l;
+                    }
+                }
+            }
+        }
+        Ok((Some(out), total))
+    }
+
+    /// 직전 검증에서 거절된 꼬리를 버린다. KV 복사나 재실행은 없다.
+    pub fn rewind_verified(&mut self, pos: usize) -> Result<(), String> {
+        if pos < self.rewind_floor || pos > self.kv_pos {
+            return Err("검증 범위 밖 되감기".into());
+        }
+        self.kv_pos = pos;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::driver::CU_STREAM_NON_BLOCKING;
+    use crate::ops_ref::f32_to_f16_rne;
+
+    fn fwht(v: &mut [f64]) {
+        let mut h = 1;
+        while h < v.len() {
+            for i in (0..v.len()).step_by(2 * h) {
+                for j in i..i + h {
+                    let (a, b) = (v[j], v[j + h]);
+                    v[j] = a + b;
+                    v[j + h] = a - b;
+                }
+            }
+            h *= 2;
+        }
+    }
+
+    /// 청크 임베딩 GPU 역양자화가 CPU `lookup_embed_scaled` 식과 비트 동일한가.
+    #[test]
+    #[ignore = "SM86 GPU 필요"]
+    fn gpu_embed_rows_matches_cpu() {
+        let drv = CudaDriver::load().unwrap();
+        drv.init().unwrap();
+        let ctx = drv.primary_ctx_retain(0).unwrap();
+        drv.ctx_set_current(ctx).unwrap();
+        let g4 = Gemma4Kernels::load(&drv).unwrap();
+        let st = drv.stream_create(CU_STREAM_NON_BLOCKING).unwrap();
+        let (m, h) = (37usize, 5376usize);
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let raw: Vec<u8> = (0..m * h).map(|_| rnd() as u8).collect();
+        let sc: Vec<u16> = (0..m).map(|_| f32_to_f16_rne((rnd() % 1000) as f32 * 3e-5 + 1e-6)).collect();
+        let sqrt_h = (h as f32).sqrt();
+        let d_raw = drv.mem_alloc(m * h).unwrap();
+        let d_sc = drv.mem_alloc(m * 2).unwrap();
+        let d_out = drv.mem_alloc(m * h * 4).unwrap();
+        st.memcpy_h2d_async(&d_raw, &raw).unwrap();
+        st.memcpy_h2d_async(&d_sc, unsafe { std::slice::from_raw_parts(sc.as_ptr().cast::<u8>(), m * 2) }).unwrap();
+        let (a, b, c, hi) = (d_raw.as_raw(), d_sc.as_raw(), d_out.as_raw(), h as i32);
+        unsafe {
+            g4.launch("gemma4_embed_rows", plan(h.div_ceil(256), m, 256), &st, &mut kargs![a, b, c, hi, sqrt_h])
+                .unwrap();
+        }
+        let mut out = vec![0u8; m * h * 4];
+        st.memcpy_d2h_async(&mut out, &d_out).unwrap();
+        st.synchronize().unwrap();
+        for r in 0..m {
+            let scale = crate::ops_ref::f16_to_f32(sc[r]);
+            for i in 0..h {
+                let want = (scale * ((raw[r * h + i] as i32 - 128) as f32)) * sqrt_h;
+                let o = 4 * (r * h + i);
+                assert_eq!(f32::from_le_bytes(out[o..o + 4].try_into().unwrap()).to_bits(), want.to_bits());
+            }
+        }
+    }
+
+    /// `gemma4_gu_a8` 1-Pass를 f64 CPU 참조(에필로그 → S·H128/√128 → GeGLU → H_rot·S → 행 A8)와 비교한다.
+    #[test]
+    #[ignore = "SM86 GPU 필요"]
+    fn gpu_gu_a8_matches_f64_reference() {
+        let drv = CudaDriver::load().unwrap();
+        drv.init().unwrap();
+        let ctx = drv.primary_ctx_retain(0).unwrap();
+        drv.ctx_set_current(ctx).unwrap();
+        let g4 = Gemma4Kernels::load(&drv).unwrap();
+        let st = drv.stream_create(CU_STREAM_NON_BLOCKING).unwrap();
+        assert_eq!(gu_a8_variant(15360, 1024), Some(("gemma4_gu_a8", 512)));
+        assert_eq!(gu_a8_variant(21504, 256), Some(("gemma4_gu_a8_w32", 1024)));
+        assert_eq!(gu_a8_variant(4096, 2048), None);
+        for (m, k, rot) in [(5usize, 15360usize, 1024usize), (3, 21504, 256), (4, 2048, 128), (2, 4096, 1024)] {
+            let (name, threads) = gu_a8_variant(k, rot).unwrap();
+            let mut s = 0x2545_f491_4f6c_dd1du64 ^ (k as u64) ^ ((rot as u64) << 32);
+            let mut rnd = || {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                s
+            };
+            let acc: Vec<i32> = (0..2 * m * k).map(|_| (rnd() % 100_001) as i32 - 50_000).collect();
+            let sx: Vec<f32> = (0..m).map(|_| 5e-4 + (rnd() % 1000) as f32 * 1e-6).collect();
+            let sq: Vec<f32> = (0..m).map(|_| (rnd() % 4001) as f32 - 2000.0).collect();
+            let sr: Vec<u16> = (0..2 * k).map(|_| f32_to_f16_rne(0.5 + (rnd() % 1000) as f32 * 1e-3)).collect();
+            let srf: Vec<f64> = sr.iter().map(|&h| crate::ops_ref::f16_to_f32(h) as f64).collect();
+            let signs: Vec<u32> = (0..3 * k / 32).map(|_| rnd() as u32).collect();
+            let (unit, corr) = ([0.011f32, 0.009], [-0.5f32, 0.0]);
+            let bytes = |v: &[u8]| {
+                let b = drv.mem_alloc(v.len().max(4)).unwrap();
+                st.memcpy_h2d_async(&b, v).unwrap();
+                b
+            };
+            let cast = |p: *const u8, n: usize| unsafe { std::slice::from_raw_parts(p, n) };
+            let d_acc = bytes(cast(acc.as_ptr().cast(), acc.len() * 4));
+            let d_sx = bytes(cast(sx.as_ptr().cast(), m * 4));
+            let d_sq = bytes(cast(sq.as_ptr().cast(), m * 4));
+            let d_sr = bytes(cast(sr.as_ptr().cast(), sr.len() * 2));
+            let d_sg = bytes(cast(signs.as_ptr().cast(), signs.len() * 4));
+            let d_q = drv.mem_alloc(m * k).unwrap();
+            let d_o = drv.mem_alloc(8 * m).unwrap();
+            let (ga, ua) = (d_acc.as_raw(), d_acc.as_raw() + (m * k * 4) as u64);
+            let (rg, ru) = (d_sr.as_raw(), d_sr.as_raw() + (k * 2) as u64);
+            let (sg, su, ds) = (d_sg.as_raw(), d_sg.as_raw() + (k / 8) as u64, d_sg.as_raw() + (k / 4) as u64);
+            let (q, osx, osq) = (d_q.as_raw(), d_o.as_raw(), d_o.as_raw() + (4 * m) as u64);
+            let (xs, xq) = (d_sx.as_raw(), d_sq.as_raw());
+            let (ki, ri, scale) = (k as i32, rot as i32, 1.0f32 / (rot as f32).sqrt());
+            let (u0, u1, c0, c1) = (unit[0], unit[1], corr[0], corr[1]);
+            unsafe {
+                g4.launch(
+                    name,
+                    plan(m, 1, threads),
+                    &st,
+                    &mut kargs![ga, ua, xs, xq, rg, ru, sg, su, u0, u1, c0, c1, ds, q, osx, osq, ki, ri, scale],
+                )
+                .unwrap();
+            }
+            let mut got = vec![0u8; m * k];
+            let mut so = vec![0u8; 8 * m];
+            st.memcpy_d2h_async(&mut got, &d_q).unwrap();
+            st.memcpy_d2h_async(&mut so, &d_o).unwrap();
+            st.synchronize().unwrap();
+            let f = |i: usize| f32::from_le_bytes(so[4 * i..4 * i + 4].try_into().unwrap()) as f64;
+            let bit = |w: usize, i: usize| (signs[w + i / 32] >> (i % 32)) & 1 == 1;
+            let (mut diff, mut worst_sx) = (0usize, 0f64);
+            for r in 0..m {
+                let branch = |p: usize| -> Vec<f64> {
+                    let mut out = vec![0f64; k];
+                    for b in (0..k).step_by(128) {
+                        let mut v: Vec<f64> = (b..b + 128)
+                            .map(|n| {
+                                let a = acc[p * m * k + r * k + n] as f64 + corr[p] as f64 * sq[r] as f64;
+                                a * (sx[r] as f64 * (unit[p] as f64 * srf[p * k + n]))
+                            })
+                            .collect();
+                        fwht(&mut v);
+                        for (j, x) in v.into_iter().enumerate() {
+                            let x = x / 128f64.sqrt();
+                            out[b + j] = if bit(p * k / 32, b + j) { -x } else { x };
+                        }
+                    }
+                    out
+                };
+                let (g, u) = (branch(0), branch(1));
+                let mut x: Vec<f64> = (0..k)
+                    .map(|n| {
+                        let a = 0.5 * g[n] * (1.0 + (0.7978845608 * (g[n] + 0.044715 * g[n].powi(3))).tanh()) * u[n];
+                        if bit(k / 16, n) { -a } else { a }
+                    })
+                    .collect();
+                for blk in x.chunks_mut(rot) {
+                    fwht(blk);
+                }
+                let amax = x.iter().fold(0f64, |a, v| a.max(v.abs()));
+                let want_sx = amax / 127.0 / (rot as f64).sqrt();
+                worst_sx = worst_sx.max((f(r) - want_sx).abs() / want_sx);
+                let mut sum = 0i64;
+                for i in (0..k).step_by(4) {
+                    let dst = (i & !31) + ((i & 15) << 1) + ((i & 16) >> 2);
+                    for c in 0..4 {
+                        let want = (x[i + c] * 127.0 / amax).round() as i64;
+                        let have = got[r * k + dst + c] as i8 as i64;
+                        assert!((want - have).abs() <= 1, "k={k} 행 {r} 열 {} {want} vs {have}", i + c);
+                        diff += usize::from(want != have);
+                        sum += have;
+                    }
+                }
+                assert_eq!(f(m + r), sum as f64, "Σq");
+            }
+            eprintln!("gu_a8 M={m} K={k} rot={rot}: q 불일치 {diff}/{} sx 상대오차 {worst_sx:.2e}", m * k);
+            assert!(diff * 1000 <= m * k, "q 불일치 과다");
+            assert!(worst_sx < 1e-5);
+        }
+    }
+}
