@@ -66,7 +66,7 @@ gemma4_group_down(const int8_t* q,const float* sx,const float* sums,const uint64
 template <int R>
 struct G4VRing {
   static constexpr int NST = 4;
-  static constexpr int STAGE = G4P8_TPS * 48 + 8 * R + 2 * R;
+  static constexpr int STAGE = (G4P8_TPS * 48 + 8 * R + 2 * R + 3) & ~3;  // 16 B 정렬(R 홀수 대비)
 };
 
 __device__ __forceinline__ void g4_cp_async8_ca(void* smem, const void* gmem) {
@@ -225,17 +225,31 @@ __device__ __forceinline__ void g4v_gemv_body(const int8_t* __restrict__ xq, con
 // 커널 선택: M>4 또는 K>3072는 x 링 스트리밍(g4v), 그 외(작은 K·M≤4)는 기존 g4p8_gemv_body(실측: 26B K=2816
 // M=4는 기존판 19.3 µs < 링판 21.9 µs, 12B K=3840·15360 M=4는 87.6 → 77.9 µs, M=8은 모든 형상에서 링판이 빠름).
 // 두 본문은 같은 정적 smem 버퍼를 나눠 써서 점유율(4 CTA/SM)을 유지한다. 어느 쪽이든 행별 결과는 AR과 비트 동일.
+// HD-DEC-BW: 본문 R을 M에 정확히 맞춘다(이전엔 항상 R=8이라 M=5(E3 K=4)도 빈 3행의 x 링 적재·dp4a를 수행).
+// 실측(12B E3, eager 동일 출력): 검증 라운드 22.2 → 20.7 ms. 행별 사슬·축소 순서는 R과 무관 → 비트 동일. 64 reg 유지.
 #define G4_VSMEM_WORDS(NW) (NW * G4VRing<8>::NST * G4VRing<8>::STAGE)
 #define G4_VERIFY_DISPATCH(T, NW) \
   __shared__ __align__(16) uint32_t vsm[G4_VSMEM_WORDS(NW)]; \
   static_assert(NW * G4P8Ring<NW>::WARP_WORDS + 8 * NW * 16 + 2 * G4P8_MAX_CHUNKS <= G4_VSMEM_WORDS(NW), "verify smem"); \
-  if (M > 4 || K > 3072) { \
-    g4v_gemv_body<T,NW,8>(xq,xs,st,sr,y,K,unit,blockIdx.x,vsm,M); \
+  if (K > 3072 || M > 4) { \
+    switch (M) { \
+      case 2: g4v_gemv_body<T,NW,2>(xq,xs,st,sr,y,K,unit,blockIdx.x,vsm,M); break; \
+      case 3: g4v_gemv_body<T,NW,3>(xq,xs,st,sr,y,K,unit,blockIdx.x,vsm,M); break; \
+      case 4: g4v_gemv_body<T,NW,4>(xq,xs,st,sr,y,K,unit,blockIdx.x,vsm,M); break; \
+      case 5: g4v_gemv_body<T,NW,5>(xq,xs,st,sr,y,K,unit,blockIdx.x,vsm,M); break; \
+      case 6: g4v_gemv_body<T,NW,6>(xq,xs,st,sr,y,K,unit,blockIdx.x,vsm,M); break; \
+      case 7: g4v_gemv_body<T,NW,7>(xq,xs,st,sr,y,K,unit,blockIdx.x,vsm,M); break; \
+      default: g4v_gemv_body<T,NW,8>(xq,xs,st,sr,y,K,unit,blockIdx.x,vsm,M); break; \
+    } \
   } else { \
     uint32_t* ring = vsm; \
     float (*red)[16] = reinterpret_cast<float (*)[16]>(vsm + NW * G4P8Ring<NW>::WARP_WORDS); \
     float2* ssc = reinterpret_cast<float2*>(vsm + NW * G4P8Ring<NW>::WARP_WORDS + 8 * NW * 16); \
-    g4p8_gemv_body<T,NW,8>(xq,xs,st,sr,y,K,unit,blockIdx.x,ring,red,ssc,M); \
+    switch (M) { \
+      case 2: g4p8_gemv_body<T,NW,2>(xq,xs,st,sr,y,K,unit,blockIdx.x,ring,red,ssc,M); break; \
+      case 3: g4p8_gemv_body<T,NW,3>(xq,xs,st,sr,y,K,unit,blockIdx.x,ring,red,ssc,M); break; \
+      default: g4p8_gemv_body<T,NW,4>(xq,xs,st,sr,y,K,unit,blockIdx.x,ring,red,ssc,M); break; \
+    } \
   }
 
 #define G4_VERIFY4(T, NAME) \
@@ -260,28 +274,47 @@ G4_VERIFYW(0,t2,16) G4_VERIFYW(1,t2p5,16) G4_VERIFYW(2,t3,16) G4_VERIFYW(3,t3p5,
 
 G4_VERIFYW(4,t4,16) G4_VERIFYW(5,t5,16) G4_VERIFYW(6,t6,16)
 
+// HD-DEC-BW: 레인당 가중치 16 B 청크를 한 단 앞서 적재(전역 지연 겹침)하고 행 수를 컴파일타임 MM으로 맞춘다.
+// 청크 순서·행별 dp4a·FMA 사슬·워프 합은 그대로 → 출력 비트 동일(적재 시점만 이동).
+template <int MM>
+__device__ __forceinline__ void g4_verify_plain1(const int8_t* xq, const float2* xs, const uint8_t* u8,
+                                                 const __half* sr, float* y, int N, int K, int M, int n, int lane) {
+  float acc[MM] = {};
+  const uint4* wrow = reinterpret_cast<const uint4*>(u8 + (size_t)n * K);
+  const int chunks = K / 16;
+  uint4 w = lane < chunks ? wrow[lane] : make_uint4(0u, 0u, 0u, 0u);
+  for (int c = lane; c < chunks; c += 32) {
+    const uint4 wn = (c + 32 < chunks) ? wrow[c + 32] : w;
+#pragma unroll
+    for (int j = 0; j < MM; j++) if (j < M) {
+      const uint4 v = *reinterpret_cast<const uint4*>(xq + j * K + c * 16);
+      int a = g4_dp4a(w.x ^ 0x80808080u, v.x, 0);
+      a = g4_dp4a(w.y ^ 0x80808080u, v.y, a);
+      a = g4_dp4a(w.z ^ 0x80808080u, v.z, a);
+      a = g4_dp4a(w.w ^ 0x80808080u, v.w, a);
+      acc[j] = fmaf(xs[j * (K / 64) + c / 4].x, (float)a, acc[j]);
+    }
+    w = wn;
+  }
+#pragma unroll
+  for (int j = 0; j < MM; j++) if (j < M) {
+    const float val = g4_warp_sum(acc[j]);
+    if (!lane) y[(size_t)j * N + n] = val * __half2float(sr[n]);
+  }
+}
+
 extern "C" __global__ void __launch_bounds__(256)
 gemma4_verify_plain(const int8_t* xq, const float2* xs, const uint8_t* u8,
                     const __half* sr, float* y, int N, int K, int M) {
-  const int lane=threadIdx.x%32, n=blockIdx.x*8+threadIdx.x/32;
-  if(n>=N) return;
-  float acc[8]={};
-  for(int c=lane;c<K/16;c+=32) {
-    const uint4 w=*reinterpret_cast<const uint4*>(u8+(size_t)n*K+c*16);
-#pragma unroll
-    for(int j=0;j<8;j++) if(j<M) {
-      const uint4 v=*reinterpret_cast<const uint4*>(xq+j*K+c*16);
-      int a=g4_dp4a(w.x^0x80808080u,v.x,0);
-      a=g4_dp4a(w.y^0x80808080u,v.y,a);
-      a=g4_dp4a(w.z^0x80808080u,v.z,a);
-      a=g4_dp4a(w.w^0x80808080u,v.w,a);
-      acc[j]=fmaf(xs[j*(K/64)+c/4].x,(float)a,acc[j]);
-    }
-  }
-#pragma unroll
-  for(int j=0;j<8;j++) if(j<M) {
-    const float val=g4_warp_sum(acc[j]);
-    if(!lane) y[(size_t)j*N+n]=val*__half2float(sr[n]);
+  const int lane = threadIdx.x % 32, n = blockIdx.x * 8 + threadIdx.x / 32;
+  if (n >= N) return;
+  switch (M) {
+    case 2: g4_verify_plain1<2>(xq, xs, u8, sr, y, N, K, M, n, lane); break;
+    case 3: g4_verify_plain1<3>(xq, xs, u8, sr, y, N, K, M, n, lane); break;
+    case 4: g4_verify_plain1<4>(xq, xs, u8, sr, y, N, K, M, n, lane); break;
+    case 5: g4_verify_plain1<5>(xq, xs, u8, sr, y, N, K, M, n, lane); break;
+    case 6: g4_verify_plain1<6>(xq, xs, u8, sr, y, N, K, M, n, lane); break;
+    default: g4_verify_plain1<8>(xq, xs, u8, sr, y, N, K, M, n, lane); break;
   }
 }
 
@@ -289,11 +322,10 @@ gemma4_verify_plain(const int8_t* xq, const float2* xs, const uint8_t* u8,
 // 행을 M번 읽었다. 여기서는 레인의 16B 가중치 청크를 한 번 읽고 M행에 곱한다. 레인 청크 배치(c = sub·32 + lane,
 // 보폭 32·WPR)·행별 FMA 순서·워프 합·워프 간 합(0 + red[0] + … + red[WPR-1])이 `g4p8_plain8_body<WPR>`와 같아
 // M=1 AR과 비트 동일하다.
-template <int WPR>
+template <int WPR, int MM>
 __device__ __forceinline__ void g4_verify_plain_w(const int8_t* __restrict__ xq, const float2* __restrict__ xs,
                                                   const uint8_t* __restrict__ u8, const __half* __restrict__ s_row,
-                                                  float* __restrict__ y, int N, int K, int M) {
-  __shared__ float red[8][8];
+                                                  float* __restrict__ y, int N, int K, int M, float (*red)[8]) {
   const int lane = threadIdx.x & 31;
   const int warp = threadIdx.x >> 5;
   const int rpb = 8 / WPR;
@@ -303,10 +335,12 @@ __device__ __forceinline__ void g4_verify_plain_w(const int8_t* __restrict__ xq,
   if (row < N) {
     const uint4* wrow = reinterpret_cast<const uint4*>(u8 + (size_t)row * K);
     const int chunks = K >> 4;
-    for (int c = sub * 32 + lane; c < chunks; c += 32 * WPR) {
-      const uint4 w = __ldg(wrow + c);
+    const int c0 = sub * 32 + lane;
+    uint4 w = c0 < chunks ? __ldg(wrow + c0) : make_uint4(0u, 0u, 0u, 0u);
+    for (int c = c0; c < chunks; c += 32 * WPR) {
+      const uint4 wn = (c + 32 * WPR < chunks) ? __ldg(wrow + c + 32 * WPR) : w;  // 한 단 앞 적재(순서 불변)
 #pragma unroll
-      for (int j = 0; j < 8; ++j) {
+      for (int j = 0; j < MM; ++j) {
         if (j < M) {
           const uint4 xv = __ldg(reinterpret_cast<const uint4*>(xq + (size_t)j * K) + c);
           int ia = g4_dp4a((int)(w.x ^ 0x80808080u), (int)xv.x, 0);
@@ -316,6 +350,7 @@ __device__ __forceinline__ void g4_verify_plain_w(const int8_t* __restrict__ xq,
           acc[j] = fmaf(__ldg(reinterpret_cast<const float*>(xs + (size_t)j * (K >> 6) + (c >> 2))), (float)ia, acc[j]);
         }
       }
+      w = wn;
     }
   }
 #pragma unroll
@@ -341,7 +376,15 @@ __device__ __forceinline__ void g4_verify_plain_w(const int8_t* __restrict__ xq,
   extern "C" __global__ void __launch_bounds__(256) gemma4_verify_plain_w##WPR(                        \
       const int8_t* xq, const float2* xs, const uint8_t* u8, const __half* sr, float* y, int N, int K,  \
       int M) {                                                                                         \
-    g4_verify_plain_w<WPR>(xq, xs, u8, sr, y, N, K, M);                                                \
+    __shared__ float red[8][8];                                                                        \
+    switch (M) {                                                                                       \
+      case 2: g4_verify_plain_w<WPR, 2>(xq, xs, u8, sr, y, N, K, M, red); break;                        \
+      case 3: g4_verify_plain_w<WPR, 3>(xq, xs, u8, sr, y, N, K, M, red); break;                        \
+      case 4: g4_verify_plain_w<WPR, 4>(xq, xs, u8, sr, y, N, K, M, red); break;                        \
+      case 5: g4_verify_plain_w<WPR, 5>(xq, xs, u8, sr, y, N, K, M, red); break;                        \
+      case 6: g4_verify_plain_w<WPR, 6>(xq, xs, u8, sr, y, N, K, M, red); break;                        \
+      default: g4_verify_plain_w<WPR, 8>(xq, xs, u8, sr, y, N, K, M, red); break;                       \
+    }                                                                                                  \
   }
 
 G4_VERIFY_PLAIN_W(2)
@@ -527,15 +570,21 @@ __device__ __forceinline__ void g4p8_moeg_body(const int8_t* __restrict__ xq, co
   const __half* sr = reinterpret_cast<const __half*>(tb_srow[e]);
   const float unit = tb_unit[e];
   const int blk = blockIdx.x;
-  switch (tb_tier[e]) {
-    case 0: g4p8_gemv_ind<0, NW, 4>(xq, xs, st, sr, y, N, K, unit, blk, ring, red, ssc, rows, sxr, syr, xbuf, sxs); break;
-    case 1: g4p8_gemv_ind<1, NW, 4>(xq, xs, st, sr, y, N, K, unit, blk, ring, red, ssc, rows, sxr, syr, xbuf, sxs); break;
-    case 2: g4p8_gemv_ind<2, NW, 4>(xq, xs, st, sr, y, N, K, unit, blk, ring, red, ssc, rows, sxr, syr, xbuf, sxs); break;
-    case 3: g4p8_gemv_ind<3, NW, 4>(xq, xs, st, sr, y, N, K, unit, blk, ring, red, ssc, rows, sxr, syr, xbuf, sxs); break;
-    case 4: g4p8_gemv_ind<4, NW, 4>(xq, xs, st, sr, y, N, K, unit, blk, ring, red, ssc, rows, sxr, syr, xbuf, sxs); break;
-    case 5: g4p8_gemv_ind<5, NW, 4>(xq, xs, st, sr, y, N, K, unit, blk, ring, red, ssc, rows, sxr, syr, xbuf, sxs); break;
-    default: g4p8_gemv_ind<6, NW, 4>(xq, xs, st, sr, y, N, K, unit, blk, ring, red, ssc, rows, sxr, syr, xbuf, sxs); break;
+  // 행 수(대부분 1~2)에 맞춘 R로 실행해 빈 행의 x 적재·dp4a를 없앤다(행별 사슬·축소 순서는 R과 무관 → 비트 동일).
+#define G4_MOEG_T(R) \
+  switch (tb_tier[e]) { \
+    case 0: g4p8_gemv_ind<0, NW, R>(xq, xs, st, sr, y, N, K, unit, blk, ring, red, ssc, rows, sxr, syr, xbuf, sxs); break; \
+    case 1: g4p8_gemv_ind<1, NW, R>(xq, xs, st, sr, y, N, K, unit, blk, ring, red, ssc, rows, sxr, syr, xbuf, sxs); break; \
+    case 2: g4p8_gemv_ind<2, NW, R>(xq, xs, st, sr, y, N, K, unit, blk, ring, red, ssc, rows, sxr, syr, xbuf, sxs); break; \
+    case 3: g4p8_gemv_ind<3, NW, R>(xq, xs, st, sr, y, N, K, unit, blk, ring, red, ssc, rows, sxr, syr, xbuf, sxs); break; \
+    case 4: g4p8_gemv_ind<4, NW, R>(xq, xs, st, sr, y, N, K, unit, blk, ring, red, ssc, rows, sxr, syr, xbuf, sxs); break; \
+    case 5: g4p8_gemv_ind<5, NW, R>(xq, xs, st, sr, y, N, K, unit, blk, ring, red, ssc, rows, sxr, syr, xbuf, sxs); break; \
+    default: g4p8_gemv_ind<6, NW, R>(xq, xs, st, sr, y, N, K, unit, blk, ring, red, ssc, rows, sxr, syr, xbuf, sxs); break; \
   }
+  if (rows == 1) { G4_MOEG_T(1) }
+  else if (rows == 2) { G4_MOEG_T(2) }
+  else { G4_MOEG_T(4) }
+#undef G4_MOEG_T
 }
 
 // grid = (N/16, M·top_k, 2), block = NW·32 (NW >= 4), K <= MAXK(gu 3072, dn 1024). 고유 전문가 수 밖·행 그룹 밖의
