@@ -49,7 +49,7 @@ pub(super) fn dscore_launch(pairs: usize, cand: usize, nk: usize) -> Result<(&'s
 /// 희소 디코드 설정(실행기 생성 시 환경 변수를 1회 읽는다).
 /// - `HD_EXACT_DECODE=1` 또는 `HD_SPARSE_DECODE=0`: 끔(47f4c0e 전량 정독).
 /// - `HD_SPARSE_DECODE_FROM`(기본 8192, 후보 타일 >= 1이 되도록 보정): 이 위치부터 희소 경로(그 앞은 기존 정독).
-/// - `HD_SPARSE_DECODE_SINK`(128키) / `_TOPK`(8192키, 32키 타일) / `_LOCAL`(1024키, 검증 16행 이상) / `_ALPHA`(0.25)
+/// - `HD_SPARSE_DECODE_SINK`(128키) / `_TOPK`(2048키, 32키 타일) / `_LOCAL`(1024키, 검증 16행 이상) / `_ALPHA`(0.25)
 ///   / `_AGG`(KV 헤드 집계: `mix` = z-점수 상위 절반 ∪ 나머지 중 최댓값 정규화 상위(기본), `z` = 헤드별 z-점수 최댓값,
 ///   `max` = 헤드별 최댓값 정규화 최댓값, `mass` = 질량 합).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -86,7 +86,7 @@ impl SparseDecCfg {
             // 희소 행은 후보 타일 >= 1(L0 > sink_t)이어야 한다.
             from: num("HD_SPARSE_DECODE_FROM", 8192).max((sink_t + 1) * TILE + lw - 1),
             sink_t,
-            k_t: num("HD_SPARSE_DECODE_TOPK", 8192).div_ceil(TILE).max(1),
+            k_t: num("HD_SPARSE_DECODE_TOPK", 2048).div_ceil(TILE).max(1),
             lw,
             alpha,
             agg: match var("HD_SPARSE_DECODE_AGG").as_deref() {
@@ -423,7 +423,7 @@ mod tests {
     #[test]
     fn env_defaults_and_switches() {
         let d = cfg_with(&[]);
-        assert_eq!(d, SparseDecCfg { on: true, from: 8192, sink_t: 4, k_t: 256, lw: 1024, alpha: 0.25, agg: 3 });
+        assert_eq!(d, SparseDecCfg { on: true, from: 8192, sink_t: 4, k_t: 64, lw: 1024, alpha: 0.25, agg: 3 });
         assert_eq!(cfg_with(&[("HD_SPARSE_DECODE_AGG", "z")]).agg, 2);
         assert_eq!(cfg_with(&[("HD_SPARSE_DECODE_AGG", "mass")]).agg, 0);
         assert_eq!(cfg_with(&[("HD_SPARSE_DECODE_AGG", "max")]).agg, 1);

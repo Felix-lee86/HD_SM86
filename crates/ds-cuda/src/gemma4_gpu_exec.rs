@@ -1797,6 +1797,8 @@ impl<'d> Gemma4GpuExec<'d> {
         let stream = &self.stream;
         // HD-P3-C: 앞 층 끝 잔차·norm이 만든 이 층 qkv 입력 A8(청크 Dense만).
         let mut pre_qkv: Option<(u64, u64, u64)> = None;
+        // FITQ2 디코드: 직전 잔차·norm 커널이 다음 선형 묶음 입력 A8(b128)까지 낸 경우 그 sign_in.
+        let mut q128_qkv: Option<u64> = None;
         let dec_fq2_fuse = m <= VERIFY && self.dec_fuse && self.fitq2.is_some();
         let fq2_group_sign = |items: &[&FitqMatDesc]| -> Option<(u64, usize)> {
             let first = *items.first()?;
@@ -1897,6 +1899,10 @@ impl<'d> Gemma4GpuExec<'d> {
                 && qkv.iter().all(|&(d, _)| d.rot_out == 128 && d.out_signs != 0);
             match pre_qkv.take() {
                 Some(p) => self.chunk_linears(normed_ptr, &qkv, m, Some(p))?,
+                None if q128_qkv.is_some() => {
+                    let (kernels, counters) = self.fitq2.as_ref().ok_or("FITQ2 누락")?;
+                    self.fitq2_linears(kernels, counters.as_raw(), normed_ptr, &qkv, m as u32, q128_qkv.take())?;
+                }
                 None if fuse_qkv_rht => self.run_linears_shared_opts(normed_ptr, &qkv, m, true, false)?,
                 None => self.run_linears_shared_input(normed_ptr, &qkv, m)?,
             }
@@ -2088,6 +2094,13 @@ impl<'d> Gemma4GpuExec<'d> {
                 self.run_linear(&layer.attention.o_proj, attn_ptr, branch_ptr, m)?;
             }
             // post_attention residual + pre_feedforward_layernorm(dense/MoE 공통) 융합.
+            // FITQ2 디코드 Dense: gate/up 입력 A8(b128)까지 1-Pass(res_norm_q128, 비트 동일).
+            let gu_sign = if dec_fq2_fuse && layer.moe.is_none() {
+                fq2_group_sign(&[&layer.mlp.gate_proj, &layer.mlp.up_proj])
+            } else {
+                None
+            };
+            let mut gu_q128: Option<u64> = None;
             // HD-P3-C: 청크 Dense 1-Pass FFN이면 gate 입력 A8까지 이 커널이 낸다(normed f32 왕복·row_a8 제거).
             let ffn_pre = if m > VERIFY
                 && layer.moe.is_none()
@@ -2110,6 +2123,14 @@ impl<'d> Gemma4GpuExec<'d> {
                     layer.post_attention_layernorm.ptr, x_ptr, 0, x_ptr,
                     layer.pre_feedforward_layernorm.ptr, normed_ptr, h, eps, m,
                 )?;
+                None
+            } else if let Some(sg) = gu_sign.filter(|_| self.kernels.res_norm_q128_fits(h)) {
+                let (q, sx) = self.a8_ptrs();
+                self.kernels.res_norm_q128(
+                    stream, branch_ptr, layer.post_attention_layernorm.ptr, x_ptr, 0, x_ptr,
+                    layer.pre_feedforward_layernorm.ptr, sg, (q, sx, sx + (m * (h / 128) * 4) as u64), h, eps, m,
+                )?;
+                gu_q128 = Some(sg.0);
                 None
             } else {
                 self.kernels.residual_norm(
@@ -2180,7 +2201,12 @@ impl<'d> Gemma4GpuExec<'d> {
                             )?;
                             self.run_linears_shared_opts(ffn_act_ptr, &[(&layer.mlp.down_proj, branch_ptr)], m, fuse_dn_rht, false)?;
                         } else {
-                            self.run_linears_shared_input(normed_ptr, &gu_items, m)?;
+                            if gu_q128.is_some() {
+                                let (kernels, counters) = self.fitq2.as_ref().ok_or("FITQ2 누락")?;
+                                self.fitq2_linears(kernels, counters.as_raw(), normed_ptr, &gu_items, m as u32, gu_q128)?;
+                            } else {
+                                self.run_linears_shared_input(normed_ptr, &gu_items, m)?;
+                            }
                             if dec_fq2_fuse && inter % 128 == 0 {
                                 if let Some((sig, rot)) = fq2_group_sign(&[&layer.mlp.down_proj]) {
                                     let (q, sx) = self.a8_ptrs();
@@ -2211,6 +2237,13 @@ impl<'d> Gemma4GpuExec<'d> {
                             && shares_rotated_input(&at.q_proj, &at.k_proj)
                             && at.v_proj.as_ref().is_none_or(|v| shares_rotated_input(&at.q_proj, v))
                     });
+                    // FITQ2 디코드: 다음 층 q/k(/v)가 회전 입력을 공유하면 그 sign_in(마지막 층은 lm_head라 제외).
+                    let qkv_sign = self.layers.get(li + 1).filter(|_| dec_fq2_fuse).and_then(|nl| {
+                        let at = &nl.attention;
+                        let mut g = vec![&at.q_proj, &at.k_proj];
+                        g.extend(at.v_proj.as_ref());
+                        fq2_group_sign(&g)
+                    });
                     if let Some(nl) = next_qkv {
                         pre_qkv = Some(self.residual_norm_a8(
                             branch_ptr,
@@ -2228,6 +2261,14 @@ impl<'d> Gemma4GpuExec<'d> {
                             layer.post_feedforward_layernorm.ptr, x_ptr,
                             layer.layer_scalar.ptr, x_ptr, next_norm, normed_ptr, h, eps, m,
                         )?;
+                    } else if let Some(sg) = qkv_sign.filter(|_| self.kernels.res_norm_q128_fits(h)) {
+                        // FITQ2 디코드: 다음 층 q/k(/v) 입력 A8(b128)까지 1-Pass(비트 동일).
+                        let (q, sx) = self.a8_ptrs();
+                        self.kernels.res_norm_q128(
+                            stream, branch_ptr, layer.post_feedforward_layernorm.ptr, x_ptr, layer.layer_scalar.ptr,
+                            x_ptr, next_norm, sg, (q, sx, sx + (m * (h / 128) * 4) as u64), h, eps, m,
+                        )?;
+                        q128_qkv = Some(sg.0);
                     } else {
                         self.kernels.residual_norm(
                             stream,

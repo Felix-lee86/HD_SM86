@@ -1294,6 +1294,40 @@ impl<'d> Gemma4Kernels<'d> {
         unsafe { self.launch("gemma4_geglu_q128_f32", plan, stream, &mut p) }
     }
 
+    /// FITQ2 디코드 잔차·norm 2단 + RHT-128 + A8(b128) 1-Pass. [`Self::residual_norm`](w2 경로, 고속 norm 형상)
+    /// 다음 `quant_a8_b128_f32`와 비트 동일하고 y2 f32는 쓰지 않는다. 고속 norm 형상·w2·rot_in(1|128)만 지원한다.
+    #[allow(clippy::too_many_arguments)]
+    pub fn res_norm_q128(
+        &self,
+        stream: &CudaStream<'_>,
+        x: u64,
+        w_bf16: u64,
+        res: u64,
+        layer_scalar_bf16_opt: u64,
+        out: u64,
+        w2_bf16: u64,
+        (sign_in, rot_in): (u64, usize),
+        (a, scales, sums): (u64, u64, u64),
+        h: usize,
+        eps: f32,
+        rows: usize,
+    ) -> Result<(), String> {
+        let Some(ni) = fast_norm_ni(h).filter(|_| self.fast) else { return Err(format!("res_norm_q128: 미지원 H={h}")) };
+        if w2_bf16 == 0 || !(rot_in == 1 || rot_in == 128) {
+            return Err(format!("res_norm_q128: w2 없음 또는 rot_in {rot_in}"));
+        }
+        let plan = plan_rmsnorm_direct(rows, h)?;
+        check_eps(eps)?;
+        let ri = to_i32("rot_in", rot_in)?;
+        let mut p = kargs![x, w_bf16, res, layer_scalar_bf16_opt, out, w2_bf16, sign_in, a, scales, sums, ri, eps];
+        unsafe { self.launch(&format!("gemma4_res_norm_q128_n{ni}"), plan, stream, &mut p) }
+    }
+
+    /// [`Self::res_norm_q128`]가 지원하는 형상(고속 norm 경로 H)인지.
+    pub fn res_norm_q128_fits(&self, h: usize) -> bool {
+        self.fast && fast_norm_ni(h).is_some()
+    }
+
     /// HD-SURG-2: 12B FITQ1 Dense MLP 3커널→1커널(rht_out(gate,128)+rht_out(up,128)+GeGLU).
     #[allow(clippy::too_many_arguments)]
     pub fn geglu_rht128(

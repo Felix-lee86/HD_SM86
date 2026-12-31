@@ -618,6 +618,27 @@ fn load_svd_head<'d>(drv: &'d CudaDriver, ex: &Gemma4GpuExec<'d>, vocab: usize, 
 }
 
 /// 코드북 핀 호스트(UVA) 분리 여부(`HD_DF_CB_HOST`, 기본 켬).
+/// `HD_DRAFT_LMHEAD_FQ4=<폴더>`(기본 OFF): 드래프트 헤드용 FITQ2 `lm_head.weight`(packed fq, `[V, H]`, rot_out 1)를
+/// 별도 아레나에 적재한다. 드래프트 로짓만 바뀌고 타깃 검증 `lm_head`는 그대로라 출력 토큰은 AR과 같다.
+fn load_lmhead_fq4<'d>(drv: &'d CudaDriver, vocab: usize, h: usize) -> R<Option<(Fitq2GpuArena<'d>, Fitq2ProjBinding)>> {
+    let Some(dir) = std::env::var_os("HD_DRAFT_LMHEAD_FQ4").filter(|v| !v.is_empty()) else { return Ok(None) };
+    let name = "lm_head.weight";
+    let pack = Fitq2Pack::open(Path::new(&dir)).map_err(s)?;
+    if !matches!(pack.tensor(name).map(|t| &t.storage), Some(Fitq2Storage::Packed { .. })) {
+        return Err(format!("HD_DRAFT_LMHEAD_FQ4: {name}이 FITQ2 packed(fq)가 아니다"));
+    }
+    let all = |_: &str, _: &Fitq2TensorMeta| true;
+    pack.populate_read();
+    let arena = Fitq2GpuArena::load_on_current_ctx(drv, &pack, &all)?;
+    let plans = plan_gpu_slabs(&pack, &all)?;
+    let bases: Vec<u64> = arena.slab_summaries().iter().map(|x| x.base_ptr).collect();
+    let p = Fitq2ArenaIndex::build(&pack, &plans, &bases)?.proj_binding(name)?;
+    if (p.n as usize, p.k as usize) != (vocab, h) || p.rot_out != 1 || !matches!(p.rot_in, 1 | 128) || p.k % 128 != 0 {
+        return Err(format!("HD_DRAFT_LMHEAD_FQ4: [{}, {}] rot {}/{} ≠ [{vocab}, {h}] rot_out 1", p.n, p.k, p.rot_in, p.rot_out));
+    }
+    Ok(Some((arena, p)))
+}
+
 fn codebook_on_host() -> bool {
     env_flag("HD_DF_CB_HOST").unwrap_or(true)
 }
@@ -708,6 +729,8 @@ pub struct Gemma4Drafter<'d> {
     selector: Option<DfSelector>,
     /// HD-P3-B3 하이브리드 SVD 헤드(타깃 폴더 `lmhead_svd512.bin` + FITQ2 plain8 lm_head + 선택기일 때만).
     svd: Option<DfSvd<'d>>,
+    /// 선택 드래프트 헤드(`HD_DRAFT_LMHEAD_FQ4=<폴더>`, 기본 OFF): 타깃 `lm_head` 대신 쓰는 fq4 `lm_head.weight`.
+    lm_fq4: Option<(Fitq2GpuArena<'d>, Fitq2ProjBinding)>,
     layers: Vec<DfLayer>,
     b: DfBufs,
     cells: usize,
@@ -893,6 +916,7 @@ impl<'d> Gemma4Drafter<'d> {
             ring_v: alloc(ring)?,
         };
         let svd = if selector.is_some() { load_svd_head(drv, ex, cfg.vocab_size, nd)? } else { None };
+        let lm_fq4 = load_lmhead_fq4(drv, cfg.vocab_size, h)?;
         let fq = Fitq2Kernels::load(drv)?;
         let df = Gemma4Kernels::load_module(drv, "dflash2")?;
         let am = Gemma4Kernels::load_module(drv, "embed_lmhead")?;
@@ -939,6 +963,7 @@ impl<'d> Gemma4Drafter<'d> {
             hidden_norm,
             norm,
             svd,
+            lm_fq4,
             selector,
             layers,
             b,
@@ -1183,7 +1208,10 @@ impl<'d> Gemma4Drafter<'d> {
             self.svd_head(ex, sv, x1)?;
             return self.select_path(ex, sel, x1, meta);
         }
-        ex.run_linear(&ex.lm_head().clone(), x1, b.logits, nd)?;
+        match &self.lm_fq4 {
+            Some((_, p)) => self.lin(ex, x1, p, b.logits, nd)?,
+            None => ex.run_linear(&ex.lm_head().clone(), x1, b.logits, nd)?,
+        }
         let (lg, nr, voc) = (b.logits, nd as i32, c.vocab_size as i32);
         let Some(sel) = &self.selector else {
             // z-lab DFlash: 선택기 없음 → 행별 argmax(타깃 Verify와 같은 규칙의 커널)

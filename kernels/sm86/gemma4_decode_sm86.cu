@@ -1308,6 +1308,66 @@ gemma4_geglu_q128_f32(const float* __restrict__ gate, const float* __restrict__ 
   g4d_quant128(v, rot_in == 128 ? kNorm128 : 1.0f, a, scales, sums, row + i);
 }
 
+// FITQ2 디코드(M=1..16) 잔차·norm 2단 + RHT-128 + A8(b128) 1-Pass. gemma4_residual_norm_n{NI}의 w2 경로
+// (y2 = (x'·inv2)·w2)와 fitq2 rht 양자화(rot_in 1|128)를 같은 식·같은 순서로 잇는다(비트 동일).
+// y2 f32 전역 왕복과 별도 양자화 런치를 없앤다. grid = M, block = 256, 정적 smem 4·H.
+template <int NI>
+__device__ __forceinline__ void g4f_res_norm_q128(const float* x, const __nv_bfloat16* __restrict__ w, const float* res,
+                                                  const __nv_bfloat16* ls, float* out,
+                                                  const __nv_bfloat16* __restrict__ w2,
+                                                  const uint32_t* __restrict__ sign_in, int8_t* __restrict__ a,
+                                                  float* __restrict__ scales, int* __restrict__ sums, size_t row,
+                                                  int rot_in, float eps) {
+  constexpr int H = NI * 256;
+  constexpr float kNorm128 = 0.08838834764831844f;
+  __shared__ float sm[8];
+  __shared__ alignas(16) float y2[H];
+  const int tid = threadIdx.x;
+  float xv[NI], rv[NI], wv[NI], w2v[NI];
+#pragma unroll
+  for (int k = 0; k < NI; ++k) {
+    xv[k] = x[tid + 256 * k];
+    rv[k] = res[tid + 256 * k];
+    wv[k] = g4_bf16_at(w, tid + 256 * k);
+    w2v[k] = g4_bf16_at(w2, tid + 256 * k);
+  }
+  const float inv = rsqrtf(g4_block_sum<256>(g4f_sumsq<NI>(xv), sm) / (float)H + eps);
+  const float scale = (ls != nullptr) ? __bfloat162float(*ls) : 1.0f;
+#pragma unroll
+  for (int k = 0; k < NI; ++k) {
+    const float normed = (xv[k] * inv) * wv[k];
+    xv[k] = (rv[k] + normed) * scale;
+  }
+#pragma unroll
+  for (int k = 0; k < NI; ++k) out[tid + 256 * k] = xv[k];
+  const float inv2 = rsqrtf(g4_block_sum<256>(g4f_sumsq<NI>(xv), sm) / (float)H + eps);
+#pragma unroll
+  for (int k = 0; k < NI; ++k) y2[tid + 256 * k] = (xv[k] * inv2) * w2v[k];
+  __syncthreads();
+  // 워프 w가 128원소 블록 w, w+8, ...을 fq2 양자화 커널(grid(K/128, M), block 32)과 같은 레인 배치로 처리한다.
+  const int warp = tid >> 5, lane = tid & 31;
+  for (int b = warp; b < H / 128; b += 8) {
+    const uint32_t i = 128u * (uint32_t)b + 4u * (uint32_t)lane;
+    float4 v = g4d_signs4(*reinterpret_cast<const float4*>(y2 + i), sign_in, i);
+    if (rot_in == 128) v = g4d_fht128(v);
+    g4d_quant128(v, rot_in == 128 ? kNorm128 : 1.0f, a, scales, sums, row + i);
+  }
+}
+
+#define G4F_RES_NORM_Q128(NI)                                                                                   \
+  extern "C" __global__ void __launch_bounds__(256) gemma4_res_norm_q128_n##NI(                                \
+      const float* x, const __nv_bfloat16* w_bf16, const float* res, const __nv_bfloat16* ls, float* out,      \
+      const __nv_bfloat16* w2_bf16, const uint32_t* sign_in, int8_t* a, float* scales, int* sums, int rot_in,  \
+      float eps) {                                                                                             \
+    const size_t off = (size_t)blockIdx.x * (NI * 256);                                                        \
+    g4f_res_norm_q128<NI>(x + off, w_bf16, res + off, ls, out + off, w2_bf16, sign_in, a, scales, sums, off,   \
+                          rot_in, eps);                                                                        \
+  }
+
+G4F_RES_NORM_Q128(11)
+G4F_RES_NORM_Q128(15)
+G4F_RES_NORM_Q128(21)
+
 // 12B FITQ1 Dense MLP 3커널→1커널: rht_out(gate,128) + rht_out(up,128) + GeGLU. grid=(inter/128, M), block=32.
 extern "C" __global__ void __launch_bounds__(32)
 gemma4_geglu_rht128_f32(const float* __restrict__ gate_rot, const float* __restrict__ up_rot,
