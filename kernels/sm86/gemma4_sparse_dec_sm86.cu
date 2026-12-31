@@ -469,7 +469,7 @@ __device__ __forceinline__ void g4_ldm_x2t(unsigned& b0, unsigned& b1, const __h
 
 // 31B 정독은 절대 위치 16키 타일을 split에 순환 배정한다. 검증 묶음의 시작 위치가
 // 달라도 각 행의 유효 타일과 누산 순서는 AR과 같다. 희소 경로는 행별 선택표를 유지한다.
-template <int G, bool Dense = false, int HD = 512>
+template <int G, bool Dense = false, int HD = 512, int SNK = 16>
 __device__ __forceinline__ void g4_hsparse(const float* __restrict__ q_f32, const uint8_t* __restrict__ kv_slot_base,
                                            const __nv_bfloat16* __restrict__ k_norm_bf16,
                                            const float* __restrict__ cos_compact, const float* __restrict__ sin_compact,
@@ -480,6 +480,7 @@ __device__ __forceinline__ void g4_hsparse(const float* __restrict__ q_f32, cons
   // Global에서 워프 w는 키 w와 w+8을 재구성한다. 질의 그룹 내 워프들은 D차원씩 나눈다.
   // 재구성 레인 L = 차원 쌍 (8L+j, 256+8L+j), j < 8(8바이트 벡터 적재 2회, p-RoPE 쌍이 같은 레인, 회전은 L < 8).
   constexpr int ROT_PAIRS = 64, NK = 16, KS = HD + 8, NW = HD / 64;  // 행 간격 패딩 = 뱅크 충돌 회피
+  constexpr int SWA_CELL = SNK * 520, SWA_META = SNK * 512, SWA_VSC = SNK * 2;
   __shared__ __align__(16) __half ks[NK * KS];
   __shared__ __align__(16) __half vs[NK * KS];
   __shared__ float sp[NW][16][17];
@@ -587,9 +588,9 @@ __device__ __forceinline__ void g4_hsparse(const float* __restrict__ q_f32, cons
         uint4 kh = {}, vh = {};
         if (j < nb) {
           const int row = (b + j) % capacity;
-          const uint8_t* cell = kv_slot_base + row * 8320;
+          const uint8_t* cell = kv_slot_base + row * SWA_CELL;
           const int d = kvh * HD + lane * 8;
-          const __half* sc = reinterpret_cast<const __half*>(cell + 8192) + d / 128;
+          const __half* sc = reinterpret_cast<const __half*>(cell + SWA_META) + d / 128;
           auto unpack = [&](int offset, float scale) {
             const uint2 a = *reinterpret_cast<const uint2*>(cell + offset + d);
             unsigned pair[4];
@@ -601,7 +602,7 @@ __device__ __forceinline__ void g4_hsparse(const float* __restrict__ q_f32, cons
             return make_uint4(pair[0], pair[1], pair[2], pair[3]);
           };
           kh = unpack(0, __half2float(sc[0]));
-          vh = unpack(4096, __half2float(sc[32]));
+          vh = unpack(SNK * HD, __half2float(sc[SWA_VSC]));
         }
         *reinterpret_cast<uint4*>(ks + j * KS + 8 * lane) = kh;
         *reinterpret_cast<uint4*>(vs + j * KS + 8 * lane) = vh;
@@ -774,6 +775,20 @@ extern "C" __global__ void __launch_bounds__(256) gemma4_global_tile32(
     const float* q, const uint8_t* kv, const __nv_bfloat16* kn, const float* cs, const float* sn, float* po,
     float* pml, const int* pos, int m, int splits, int64_t cell, int64_t meta, float eps) {
   g4_hsparse<8, true>(q, kv, kn, cs, sn, po, pml, pos, nullptr, 32, 4, splits, cell, meta, eps, 0, 0, 0, 0, m);
+}
+
+// 12B 전용. SWA는 8토큰 × 2헤드(nq=16, nk=8, cell=4160, meta=4096),
+// Global은 2토큰 × 16헤드(nq=16, nk=1, 그룹 16, KV 1회 재구성).
+extern "C" __global__ void __launch_bounds__(128) gemma4_swa_tile16_12b(
+    const float* q, const uint8_t* kv, float* po, float* pml, const int* pos, int m, int capacity, int splits) {
+  g4_hsparse<2, true, 256, 8>(q, kv, nullptr, nullptr, nullptr, po, pml, pos, nullptr, 16, 8, splits,
+                              4160, 4096, 0.f, 0, 0, 0, 0, m, capacity);
+}
+
+extern "C" __global__ void __launch_bounds__(256) gemma4_global_tile16_12b(
+    const float* q, const uint8_t* kv, const __nv_bfloat16* kn, const float* cs, const float* sn, float* po,
+    float* pml, const int* pos, int m, int splits, int64_t cell, int64_t meta, float eps) {
+  g4_hsparse<16, true>(q, kv, kn, cs, sn, po, pml, pos, nullptr, 16, 1, splits, cell, meta, eps, 0, 0, 0, 0, m);
 }
 
 // 16행의 합집합. 분할 s는 절대 타일 s, s+32, ... 를 담당하고 16비트 행 마스크를 남긴다.

@@ -109,9 +109,9 @@ fn check_config(v: &Value, target_h: usize) -> R<Shape> {
     })
 }
 
-fn steps() -> R<usize> {
+fn steps(heads: usize) -> R<usize> {
     let Some(value) = std::env::var_os("HD_MTP_STEPS") else {
-        return Ok(6);
+        return Ok(if heads == 16 { 4 } else { 6 });
     };
     value
         .to_str()
@@ -231,6 +231,8 @@ pub struct Gemma4Mtp<'d> {
     use_graph: bool,
     pub steps: usize,
     pub taps: [usize; 1],
+    /// 라운드마다 재사용하는 임베딩 버퍼(`round` 힙 할당 제거).
+    emb_buf: Vec<f32>,
     last: [u32; G4DF_DRAFTS],
 }
 
@@ -297,8 +299,9 @@ impl<'d> Gemma4Mtp<'d> {
             graph: [None, None, None],
             sparse: false,
             use_graph: parse_cuda_graph_env(std::env::var("HD_CUDA_GRAPH").ok().as_deref())?,
-            steps: steps()?,
+            steps: steps(sh.heads)?,
             taps,
+            emb_buf: vec![0f32; sh.backbone],
             last: [0; G4DF_DRAFTS],
         })
     }
@@ -369,10 +372,10 @@ impl<'d> Gemma4Mtp<'d> {
         self.linear(ex, b.normed, &w.post, b.cat + (sh.backbone * 4) as u64)
     }
 
-    fn step(&mut self, ex: &mut Gemma4GpuExec<'d>, token: u32, emb: &mut [f32], j: usize) -> R<u32> {
-        ex.embed_scaled(token, emb)?;
+    fn step(&mut self, ex: &mut Gemma4GpuExec<'d>, token: u32, j: usize) -> R<u32> {
+        ex.embed_scaled(token, &mut self.emb_buf)?;
         let st = ex.stream();
-        ex.driver().memcpy_h2d_async_at(self.b.cat, f32_bytes(emb), st).map_err(msg)?;
+        ex.driver().memcpy_h2d_async_at(self.b.cat, f32_bytes(&self.emb_buf), st).map_err(msg)?;
         let (g, path) = if !self.sparse {
             (0, GlobalPath::Dense)
         } else if j == 0 {
@@ -414,10 +417,9 @@ impl<'d> Gemma4Mtp<'d> {
         let hidden = ptr + (row * backbone * 4) as u64;
         ex.kernels()
             .rmsnorm_direct(st, hidden, self.t.final_norm, self.b.cat + (backbone * 4) as u64, 1, backbone, self.t.eps)?;
-        let mut emb = vec![0f32; backbone];
         let mut token = root;
         for j in 0..self.steps {
-            token = self.step(ex, token, &mut emb, j)?;
+            token = self.step(ex, token, j)?;
             self.last[j] = token;
         }
         Ok(self.last)

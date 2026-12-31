@@ -229,26 +229,37 @@ pub(super) struct SdecPtrs {
     pub tab: u64,
 }
 
-/// 31B 정독. 각 질의의 절대 위치만으로 마스킹하며 빈 분할까지 기록한다.
+/// 31B/12B 정독. 각 질의의 절대 위치만으로 마스킹하며 빈 분할까지 기록한다.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn tiled_attention(
     k: &Gemma4Kernels<'_>, st: &CudaStream<'_>, q: u64, kv: u64, kn: u64, cs: u64, sn: u64,
-    (po, pml): (u64, u64), out: u64, pos: u64, m: usize, hd: usize, capacity: usize,
+    (po, pml): (u64, u64), out: u64, pos: u64, m: usize, nq: usize, nk: usize, hd: usize, capacity: usize,
     cell: u64, meta: u64, eps: f32,
 ) -> Result<(), String> {
-    let (mi, nqi, dim, cap) = (m as i32, 32i32, hd as i32, capacity as i32);
+    let (mi, nqi, dim, cap) = (m as i32, nq as i32, hd as i32, capacity as i32);
     let splits = if hd == 256 { 8i32 } else { GEMMA4_ATTN_SPLITS as i32 };
     let (cb, mo) = (cell as i64, meta as i64);
     let (from, zero, tiled) = (i32::MAX, 0i32, 1i32);
+    let is12 = nq == 16 && ((hd == 256 && nk == 8) || (hd == 512 && nk == 1));
+    if hd != 256 && !is12 && !(nq == 32 && nk == 4) {
+        return Err(format!("타일 정독: 미지원 형상 nq={nq} nk={nk} hd={hd}"));
+    }
+    if hd == 256 && !is12 && !(nq == 32 && nk == 16) {
+        return Err(format!("타일 정독: 미지원 형상 nq={nq} nk={nk} hd={hd}"));
+    }
     unsafe {
         if hd == 256 {
-            k.launch("gemma4_swa_tile16", plan(m.div_ceil(8) * 16, splits as usize, 128), st,
+            let (name, rows) = if is12 { ("gemma4_swa_tile16_12b", nk) } else { ("gemma4_swa_tile16", nk) };
+            k.launch(name, plan(m.div_ceil(8) * rows, splits as usize, 128), st,
                 &mut kargs![q, kv, po, pml, pos, mi, cap, splits])?;
+        } else if is12 {
+            k.launch("gemma4_global_tile16_12b", plan(m.div_ceil(2), splits as usize, 256), st,
+                &mut kargs![q, kv, kn, cs, sn, po, pml, pos, mi, splits, cb, mo, eps])?;
         } else {
             k.launch("gemma4_global_tile32", plan(m.div_ceil(4) * 4, splits as usize, 256), st,
                 &mut kargs![q, kv, kn, cs, sn, po, pml, pos, mi, splits, cb, mo, eps])?;
         }
-        k.launch("gemma4_attn_dsparse_reduce_f32", plan(m * 32, 1, 128), st,
+        k.launch("gemma4_attn_dsparse_reduce_f32", plan(m * nq, 1, 128), st,
             &mut kargs![po, pml, out, pos, mi, nqi, dim, splits, from, zero, zero, zero, tiled])
     }
 }
@@ -303,8 +314,15 @@ pub(super) fn sdec_launch(
             && bytes >= ldt * 4 * 32 * (128 + 1) * 4 && cell == 2080 && meta == 2048;
         let tiled = if union { 2i32 } else { i32::from(tiled) };
         if mixed && tiled != 0 {
-            k.launch("gemma4_global_tile32", plan(m.div_ceil(4) * nk, GEMMA4_ATTN_SPLITS, 256), st,
-                &mut kargs![q, kv, kn, cs, sn, po, pml, pos, mi, splits, cb, mo, eps])?;
+            if g == 16 && nk == 1 {
+                k.launch("gemma4_global_tile16_12b", plan(m.div_ceil(2), GEMMA4_ATTN_SPLITS, 256), st,
+                    &mut kargs![q, kv, kn, cs, sn, po, pml, pos, mi, splits, cb, mo, eps])?;
+            } else if g == 8 && nk == 4 {
+                k.launch("gemma4_global_tile32", plan(m.div_ceil(4) * nk, GEMMA4_ATTN_SPLITS, 256), st,
+                    &mut kargs![q, kv, kn, cs, sn, po, pml, pos, mi, splits, cb, mo, eps])?;
+            } else {
+                return Err(format!("희소 혼합 정독: 미지원 형상 g={g} nk={nk}"));
+            }
         } else if mixed {
             k.launch("gemma4_attn_global_dmix_i8", plan(m * nq, GEMMA4_ATTN_SPLITS, 128), st,
                 &mut kargs![q, kv, kn, cs, sn, po, pml, pos, mi, nqi, nki, splits, cb, mo, eps, from, sink, kt, lw])?;
@@ -332,9 +350,10 @@ pub(super) fn sdec_launch(
 
 impl<'d> Gemma4GpuExec<'d> {
     pub(super) fn tiled_decode(&self) -> bool {
-        self.sdec.on && self.fitq2.is_some() && self.cfg.hidden_size == 5376
-            && self.cfg.n_heads == 32 && self.cfg.n_kv_global == 4 && self.cfg.n_kv_swa == 16
-            && self.cfg.sliding_window == 1024
+        let c = &self.cfg;
+        self.sdec.on && self.fitq2.is_some() && c.sliding_window == 1024
+            && ((c.hidden_size == 5376 && c.n_heads == 32 && c.n_kv_global == 4 && c.n_kv_swa == 16)
+                || (c.hidden_size == 3840 && c.n_heads == 16 && c.n_kv_global == 1 && c.n_kv_swa == 8))
     }
 
     /// KV를 위치 `w`부터 다시 쓴다: 그 타일부터 요약 무효.
@@ -629,7 +648,12 @@ mod tests {
         let kn = upload(&0x3f80u16.to_le_bytes().repeat(512));
         let cos = upload(&1f32.to_le_bytes().repeat(4112 * 64));
         let sin = upload(&0f32.to_le_bytes().repeat(4112 * 64));
-        for (hd, cap, cell, meta) in [(256usize, 1087, 8320, 8192), (512, 4112, 2080, 2048)] {
+        for (hd, nq, nk, cap, cell, meta) in [
+            (256usize, 32usize, 16usize, 1087, 8320, 8192),
+            (512, 32, 4, 4112, 2080, 2048),
+            (256, 16, 8, 1087, 4160, 4096),
+            (512, 16, 1, 4112, 528, 512),
+        ] {
             let mut kv = vec![0u8; cap * cell];
             for c in kv.chunks_exact_mut(cell) {
                 c[..meta].fill_with(&mut rnd);
@@ -638,10 +662,10 @@ mod tests {
                 }
             }
             let kv = upload(&kv);
-            let row = 32 * hd * 4;
+            let row = nq * hd * 4;
             let q = upload(&(0..VERIFY * row / 4)
                 .flat_map(|_| ((rnd() as i8) as f32 / 512.).to_le_bytes()).collect::<Vec<_>>());
-            let (o, ml) = attn_partial_elems(VERIFY, 32, hd).unwrap();
+            let (o, ml) = attn_partial_elems(VERIFY, nq, hd).unwrap();
             let po = drv.mem_alloc(o * 4).unwrap();
             let pml = drv.mem_alloc(ml * 4).unwrap();
             let out = drv.mem_alloc(VERIFY * row).unwrap();
@@ -650,7 +674,7 @@ mod tests {
                 let run = |i: usize, m: usize| {
                     tiled_attention(&kernels, &st, q.as_raw() + (i * row) as u64, kv.as_raw(), kn.as_raw(),
                         cos.as_raw(), sin.as_raw(), (po.as_raw(), pml.as_raw()), out.as_raw(), pos.as_raw() + (4 * i) as u64,
-                        m, hd, cap, cell as u64, meta as u64, 1e-6).unwrap();
+                        m, nq, nk, hd, cap, cell as u64, meta as u64, 1e-6).unwrap();
                     let mut bytes = vec![0u8; m * row];
                     st.memcpy_d2h_async(&mut bytes, &out).unwrap();
                     st.synchronize().unwrap();
@@ -659,7 +683,7 @@ mod tests {
                 let ar: Vec<u8> = (0..VERIFY).flat_map(|i| run(i, 1)).collect();
                 assert!(ar.iter().any(|x| *x != 0));
                 for m in 2..=VERIFY {
-                    assert!(run(0, m) == ar[..m * row], "D={hd} 위치={start} M={m}");
+                    assert!(run(0, m) == ar[..m * row], "D={hd} nq={nq} nk={nk} 위치={start} M={m}");
                 }
             }
         }
@@ -778,7 +802,7 @@ mod tests {
                 let pos_d = up(&pos);
                 if tiled {
                     tiled_attention(&k, &stream, q_d.as_raw(), kvp, knp, csp, snp, (po.as_raw(), pml.as_raw()), out.as_raw(),
-                        pos_d.as_raw(), m, hd, cap, cell as u64, vec as u64, eps).unwrap();
+                        pos_d.as_raw(), m, n_q, n_kv, hd, cap, cell as u64, vec as u64, eps).unwrap();
                 } else {
                     k.attn_global_rawwk_decode_i8(&stream, q_d.as_raw(), kvp, knp, csp, snp, (po.as_raw(), pml.as_raw()), out.as_raw(),
                         pos_d.as_raw(), m, n_q, n_kv, cell as u64, vec as u64, eps).unwrap();

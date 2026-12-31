@@ -2003,7 +2003,7 @@ impl<'d> Gemma4GpuExec<'d> {
                         attn_partial, attn_ptr, positions_ptr, m, slot, sparse == SdecMode::Mixed, true, false)?;
                 } else if self.tiled_decode() {
                     sparse_dec::tiled_attention(&self.kernels, stream, q_ptr, slot_base, layer.attention.k_norm.ptr,
-                        cos_ptr, sin_ptr, attn_partial, attn_ptr, positions_ptr, m, hd, slot.capacity,
+                        cos_ptr, sin_ptr, attn_partial, attn_ptr, positions_ptr, m, n_q, n_kv, hd, slot.capacity,
                         slot.cell.cell_bytes, slot.cell.meta_offset, eps)?;
                 } else {
                     self.kernels.attn_global_rawwk_decode_i8(
@@ -2101,7 +2101,7 @@ impl<'d> Gemma4GpuExec<'d> {
                     }
                 } else if self.tiled_decode() {
                     sparse_dec::tiled_attention(&self.kernels, stream, q_ptr, slot_base, layer.attention.k_norm.ptr,
-                        cos_ptr, sin_ptr, attn_partial, attn_ptr, positions_ptr, m, hd, slot.capacity,
+                        cos_ptr, sin_ptr, attn_partial, attn_ptr, positions_ptr, m, n_q, n_kv, hd, slot.capacity,
                         slot.cell.cell_bytes, slot.cell.meta_offset, eps)?;
                 } else {
                     self.kernels.attn_swa_decode_i8(
