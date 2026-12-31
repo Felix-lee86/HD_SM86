@@ -16,42 +16,80 @@ use crate::gemma4_rope::{global_prope_rotated_pairs, GEMMA4_GLOBAL_PRO_PARTIAL};
 
 type R<T> = Result<T, String>;
 const H: usize = 1024;
-const BACKBONE: usize = 5376;
-const INTER: usize = 8192;
-const VOCAB: usize = 262144;
-const HEADS: usize = 32;
-const LAYERS: usize = 4;
-// (head_dim, KV 헤드) — SWA 3층 + Global 1층.
-const SWA: (usize, usize) = (256, 16);
-const GLOBAL: (usize, usize) = (512, 4);
+
+/// MTP assistant 설정에서 읽은 형상(31B·12B 공식 assistant 모두 지원).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Shape {
+    backbone: usize,
+    inter: usize,
+    vocab: usize,
+    heads: usize,
+    layers: usize,
+    /// (head_dim, KV 헤드) — SWA 층.
+    swa: (usize, usize),
+    /// (head_dim, KV 헤드) — Global 층.
+    global: (usize, usize),
+}
 
 fn msg(e: impl ToString) -> String {
     e.to_string()
 }
 
-/// `config.json`이 Gemma-4 assistant면 값을 돌려준다.
+/// `config.json`이 Gemma-4 assistant면 값을 돌려준다(31B `gemma4_assistant` · 12B `gemma4_unified_assistant`).
 pub fn config(dir: &Path) -> R<Option<Value>> {
     let path = dir.join("config.json");
     if !path.is_file() {
         return Ok(None);
     }
     let v: Value = serde_json::from_slice(&std::fs::read(path).map_err(msg)?).map_err(msg)?;
-    let arch = v["architectures"].as_array().into_iter().flatten().any(|s| s == "Gemma4AssistantForCausalLM");
-    Ok((arch || v["model_type"] == "gemma4_assistant").then_some(v))
+    let arch = v["architectures"].as_array().into_iter().flatten().any(|s| {
+        matches!(s.as_str(), Some("Gemma4AssistantForCausalLM" | "Gemma4UnifiedAssistantForCausalLM"))
+    });
+    let mt = matches!(
+        v["model_type"].as_str(),
+        Some("gemma4_assistant" | "gemma4_unified_assistant")
+    );
+    Ok((arch || mt).then_some(v))
 }
 
-fn check_config(v: &Value, target_h: usize) -> R<()> {
+/// `config()`가 돌려준 assistant 설정을 검증하고 실제 형상을 판별한다.
+fn check_config(v: &Value, target_h: usize) -> R<Shape> {
     let t = &v["text_config"];
+    let backbone = v["backbone_hidden_size"].as_u64().ok_or("MTP backbone_hidden_size 누락")? as usize;
+    if backbone != target_h {
+        return Err("Gemma-4 assistant(MTP) 설정 불일치".into());
+    }
+    let (want_arch, want_mt, want_text) = match backbone {
+        5376 => ("Gemma4AssistantForCausalLM", "gemma4_assistant", "gemma4_text"),
+        3840 => (
+            "Gemma4UnifiedAssistantForCausalLM",
+            "gemma4_unified_assistant",
+            "gemma4_unified_text",
+        ),
+        _ => return Err("Gemma-4 assistant(MTP) 설정 불일치".into()),
+    };
+    let arch_ok = v["architectures"].as_array().into_iter().flatten().any(|s| s == want_arch);
     let types = ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"];
-    if v["backbone_hidden_size"] != target_h
-        || target_h != BACKBONE
+    let heads = t["num_attention_heads"].as_u64().unwrap_or(0) as usize;
+    let swa_kv = t["num_key_value_heads"].as_u64().unwrap_or(0) as usize;
+    let global_kv = t["num_global_key_value_heads"].as_u64().unwrap_or(0) as usize;
+    if v["model_type"] != want_mt
+        || !arch_ok
+        || t["model_type"] != want_text
         || t["hidden_size"] != H
-        || t["intermediate_size"] != INTER
-        || t["num_hidden_layers"] != LAYERS
-        || t["num_attention_heads"] != HEADS
-        || t["head_dim"] != SWA.0
-        || t["global_head_dim"] != GLOBAL.0
-        || t["vocab_size"] != VOCAB
+        || t["intermediate_size"] != 8192
+        || t["num_hidden_layers"] != 4
+        || t["num_attention_heads"] != heads
+        || heads == 0
+        || swa_kv == 0
+        || global_kv == 0
+        || heads % swa_kv != 0
+        || heads % global_kv != 0
+        || heads / swa_kv != 2
+        || !matches!(heads / global_kv, 8 | 16)
+        || t["head_dim"] != 256
+        || t["global_head_dim"] != 512
+        || t["vocab_size"] != 262144
         || t["hidden_activation"] != "gelu_pytorch_tanh"
         || t["rms_norm_eps"].as_f64() != Some(1e-6)
         || t["layer_types"] != serde_json::json!(types)
@@ -60,7 +98,15 @@ fn check_config(v: &Value, target_h: usize) -> R<()> {
     {
         return Err("Gemma-4 assistant(MTP) 설정 불일치".into());
     }
-    Ok(())
+    Ok(Shape {
+        backbone,
+        inter: 8192,
+        vocab: 262144,
+        heads,
+        layers: 4,
+        swa: (256, swa_kv),
+        global: (512, global_kv),
+    })
 }
 
 fn steps() -> R<usize> {
@@ -98,7 +144,7 @@ struct Weights<'d> {
 }
 
 impl<'d> Weights<'d> {
-    fn load(ex: &Gemma4GpuExec<'d>, dir: &Path) -> R<Self> {
+    fn load(ex: &Gemma4GpuExec<'d>, dir: &Path, sh: Shape) -> R<Self> {
         let pack = Fitq2Pack::open(dir).map_err(msg)?;
         let a = Fitq2GpuArena::load_on_current_ctx(ex.driver(), &pack, |_, _| true)?;
         let proj = |name: &str, n: usize, k: usize| -> R<Proj> {
@@ -115,16 +161,16 @@ impl<'d> Weights<'d> {
             }
             Ok(p)
         };
-        let mut layers = Vec::with_capacity(LAYERS);
-        for l in 0..LAYERS {
-            let d = if l == 3 { GLOBAL.0 } else { SWA.0 };
+        let mut layers = Vec::with_capacity(sh.layers);
+        for l in 0..sh.layers {
+            let d = if l + 1 == sh.layers { sh.global.0 } else { sh.swa.0 };
             let n = |s: &str| format!("model.layers.{l}.{s}");
             layers.push(Layer {
-                q: proj(&n("self_attn.q_proj.weight"), HEADS * d, H)?,
-                o: proj(&n("self_attn.o_proj.weight"), H, HEADS * d)?,
-                gate: proj(&n("mlp.gate_proj.weight"), INTER, H)?,
-                up: proj(&n("mlp.up_proj.weight"), INTER, H)?,
-                down: proj(&n("mlp.down_proj.weight"), H, INTER)?,
+                q: proj(&n("self_attn.q_proj.weight"), sh.heads * d, H)?,
+                o: proj(&n("self_attn.o_proj.weight"), H, sh.heads * d)?,
+                gate: proj(&n("mlp.gate_proj.weight"), sh.inter, H)?,
+                up: proj(&n("mlp.up_proj.weight"), sh.inter, H)?,
+                down: proj(&n("mlp.down_proj.weight"), H, sh.inter)?,
                 in_norm: a.exact_ptr(&n("input_layernorm.weight"))?,
                 q_norm: a.exact_ptr(&n("self_attn.q_norm.weight"))?,
                 post_attn: a.exact_ptr(&n("post_attention_layernorm.weight"))?,
@@ -134,10 +180,10 @@ impl<'d> Weights<'d> {
             });
         }
         Ok(Self {
-            pre: proj("pre_projection.weight", H, 2 * BACKBONE)?,
-            post: proj("post_projection.weight", BACKBONE, H)?,
+            pre: proj("pre_projection.weight", H, 2 * sh.backbone)?,
+            post: proj("post_projection.weight", sh.backbone, H)?,
             // tied: assistant lm_head = embed_tokens.
-            head: proj("model.embed_tokens.weight", VOCAB, H)?,
+            head: proj("model.embed_tokens.weight", sh.vocab, H)?,
             norm: a.exact_ptr("model.norm.weight")?,
             layers,
             arena: a,
@@ -174,6 +220,7 @@ struct Buffers {
 pub struct Gemma4Mtp<'d> {
     w: Weights<'d>,
     b: Buffers,
+    sh: Shape,
     t: Gemma4MtpShared,
     fq: Fitq2Kernels<'d>,
     bufs: Vec<DeviceBuf<'d>>,
@@ -191,23 +238,23 @@ impl<'d> Gemma4Mtp<'d> {
     pub fn vram_estimate(dir: &Path) -> R<u64> {
         let pack = Fitq2Pack::open(dir).map_err(msg)?;
         let bytes: u64 = plan_gpu_slabs(&pack, |_, _| true)?.iter().map(|p| p.total_bytes).sum();
-        Ok(bytes + (VOCAB * 4 + WORK_BYTES + (16 << 20)) as u64)
+        Ok(bytes + (262144 * 4 + WORK_BYTES + (16 << 20)) as u64)
     }
 
     pub fn load(ex: &mut Gemma4GpuExec<'d>, dir: &Path, v: &Value) -> R<Self> {
         let tc = ex.config();
-        check_config(v, tc.hidden_size)?;
-        if tc.vocab_size != VOCAB {
+        let sh = check_config(v, tc.hidden_size)?;
+        if tc.vocab_size != sh.vocab {
             return Err("MTP 타깃 어휘 불일치".into());
         }
         let t = ex.mtp_shared()?;
         if (tc.n_heads, tc.n_kv_swa, tc.n_kv_global, tc.head_dim_swa, tc.head_dim_global)
-            != (HEADS, SWA.1, GLOBAL.1, SWA.0, GLOBAL.0)
+            != (sh.heads, sh.swa.1, sh.global.1, sh.swa.0, sh.global.0)
         {
             return Err("MTP 타깃 어텐션 형상 불일치".into());
         }
         let taps = [tc.num_layers - 1];
-        let w = Weights::load(ex, dir)?;
+        let w = Weights::load(ex, dir, sh)?;
         let drv = ex.driver();
         let mut bufs = Vec::new();
         let mut alloc = |bytes: usize| -> R<u64> {
@@ -216,20 +263,20 @@ impl<'d> Gemma4Mtp<'d> {
             bufs.push(b);
             Ok(p)
         };
-        // A8 작업 버퍼는 가장 긴 입력(Global o_proj 32×512 = 16384)에 맞춘다.
-        let qd = HEADS * GLOBAL.0;
-        let max_k = (2 * BACKBONE).max(qd).max(INTER);
+        // A8 작업 버퍼는 가장 긴 입력(Global q/o 투영: heads × global_head_dim)에 맞춘다.
+        let qd = sh.heads * sh.global.0;
+        let max_k = (2 * sh.backbone).max(qd).max(sh.inter);
         let b = Buffers {
-            cat: alloc(2 * BACKBONE * 4)?,
+            cat: alloc(2 * sh.backbone * 4)?,
             x: alloc(H * 4)?,
             normed: alloc(H * 4)?,
             tmp: alloc(H * 4)?,
             q: alloc(qd * 4)?,
             attn: alloc(qd * 4)?,
-            gate: alloc(INTER * 4)?,
-            up: alloc(INTER * 4)?,
-            act: alloc(INTER * 4)?,
-            logits: alloc(VOCAB * 4)?,
+            gate: alloc(sh.inter * 4)?,
+            up: alloc(sh.inter * 4)?,
+            act: alloc(sh.inter * 4)?,
+            logits: alloc(sh.vocab * 4)?,
             ids: alloc(4)?,
             part_v: alloc(64 * 4)?,
             part_i: alloc(64 * 4)?,
@@ -243,6 +290,7 @@ impl<'d> Gemma4Mtp<'d> {
         Ok(Self {
             w,
             b,
+            sh,
             t,
             fq: Fitq2Kernels::load(drv)?,
             bufs,
@@ -269,12 +317,12 @@ impl<'d> Gemma4Mtp<'d> {
 
     /// 1스텝: cat → 로짓 argmax(`ids`) + post_projection(cat 뒤 절반). 그래프 캡처 대상.
     fn enqueue(&self, ex: &Gemma4GpuExec<'d>, path: GlobalPath) -> R<()> {
-        self.enqueue_n(ex, LAYERS, path)
+        self.enqueue_n(ex, self.sh.layers, path)
     }
 
-    /// `n < LAYERS`면 n층까지만 실행하고 `x`에 잔차를 남긴다(골든 층별 대조용).
+    /// `n < layers`면 n층까지만 실행하고 `x`에 잔차를 남긴다(골든 층별 대조용).
     fn enqueue_n(&self, ex: &Gemma4GpuExec<'d>, n: usize, path: GlobalPath) -> R<()> {
-        let (b, w, t) = (&self.b, &self.w, &self.t);
+        let (b, w, t, sh) = (&self.b, &self.w, &self.t, &self.sh);
         let st = ex.stream();
         let k = ex.kernels();
         let eps = t.eps;
@@ -285,40 +333,40 @@ impl<'d> Gemma4Mtp<'d> {
             if l == n {
                 return Ok(());
             }
-            let global = l == 3;
-            let (d, nkv) = if global { GLOBAL } else { SWA };
+            let global = l + 1 == sh.layers;
+            let (d, nkv) = if global { sh.global } else { sh.swa };
             let (rot, (cos, sin)) = if global {
                 (global_prope_rotated_pairs(d, GEMMA4_GLOBAL_PRO_PARTIAL), t.global_rope)
             } else {
                 (d / 2, t.swa_rope)
             };
             self.linear(ex, b.normed, &ly.q, b.q)?;
-            k.qk_norm_rope(st, b.q, ly.q_norm, cos, sin, pos_q, 1, HEADS, d, rot, eps)?;
+            k.qk_norm_rope(st, b.q, ly.q_norm, cos, sin, pos_q, 1, sh.heads, d, rot, eps)?;
             if global && matches!(path, GlobalPath::Select | GlobalPath::Reuse) {
                 ex.mtp_sparse_global(b.q, pos_kv, b.attn, matches!(path, GlobalPath::Select))?;
             } else if global {
                 let (base, cell, meta, k_norm) = t.global;
                 k.attn_global_rawwk_decode_i8(
-                    st, b.q, base, k_norm, cos, sin, t.partial, b.attn, pos_kv, 1, HEADS, nkv, cell, meta, eps,
+                    st, b.q, base, k_norm, cos, sin, t.partial, b.attn, pos_kv, 1, sh.heads, nkv, cell, meta, eps,
                 )?;
             } else {
                 let (base, cap, cell, vo, meta) = t.swa;
-                k.attn_swa_decode_i8(st, b.q, base, t.partial, b.attn, pos_kv, 1, HEADS, nkv, t.window, cap, cell, vo, meta)?;
+                k.attn_swa_decode_i8(st, b.q, base, t.partial, b.attn, pos_kv, 1, sh.heads, nkv, t.window, cap, cell, vo, meta)?;
             }
             self.linear(ex, b.attn, &ly.o, b.tmp)?;
             // x = x + norm(o)·w_post_attn, normed = norm(x)·w_pre_ff
             k.residual_norm(st, b.tmp, ly.post_attn, b.x, 0, b.x, ly.pre_ff, b.normed, H, eps, 1)?;
             self.linear(ex, b.normed, &ly.gate, b.gate)?;
             self.linear(ex, b.normed, &ly.up, b.up)?;
-            k.geglu(st, b.gate, b.up, b.act, INTER)?;
+            k.geglu(st, b.gate, b.up, b.act, sh.inter)?;
             self.linear(ex, b.act, &ly.down, b.tmp)?;
             // x = (x + norm(down)·w_post_ff)·layer_scalar, normed = 다음 층 input norm 또는 최종 norm
             let next = w.layers.get(l + 1).map_or(w.norm, |n| n.in_norm);
             k.residual_norm(st, b.tmp, ly.post_ff, b.x, ly.scalar, b.x, next, b.normed, H, eps, 1)?;
         }
         self.linear(ex, b.normed, &w.head, b.logits)?;
-        k.argmax_2pass(st, b.logits, VOCAB as u32, VOCAB as u32, b.ids, b.part_v, b.part_i, 1)?;
-        self.linear(ex, b.normed, &w.post, b.cat + (BACKBONE * 4) as u64)
+        k.argmax_2pass(st, b.logits, sh.vocab as u32, sh.vocab as u32, b.ids, b.part_v, b.part_i, 1)?;
+        self.linear(ex, b.normed, &w.post, b.cat + (sh.backbone * 4) as u64)
     }
 
     fn step(&mut self, ex: &mut Gemma4GpuExec<'d>, token: u32, emb: &mut [f32], j: usize) -> R<u32> {
@@ -362,10 +410,11 @@ impl<'d> Gemma4Mtp<'d> {
         meta[..4].copy_from_slice(&(pos as i32).to_le_bytes());
         meta[4..].copy_from_slice(&((pos - 1) as i32).to_le_bytes());
         ex.driver().memcpy_h2d_async_at(self.b.pos, &meta, st).map_err(msg)?;
-        let hidden = ptr + (row * BACKBONE * 4) as u64;
+        let backbone = self.sh.backbone;
+        let hidden = ptr + (row * backbone * 4) as u64;
         ex.kernels()
-            .rmsnorm_direct(st, hidden, self.t.final_norm, self.b.cat + (BACKBONE * 4) as u64, 1, BACKBONE, self.t.eps)?;
-        let mut emb = vec![0f32; BACKBONE];
+            .rmsnorm_direct(st, hidden, self.t.final_norm, self.b.cat + (backbone * 4) as u64, 1, backbone, self.t.eps)?;
+        let mut emb = vec![0f32; backbone];
         let mut token = root;
         for j in 0..self.steps {
             token = self.step(ex, token, &mut emb, j)?;
@@ -379,17 +428,18 @@ impl<'d> Gemma4Mtp<'d> {
     /// 타깃 층 58/59 슬롯을 덮어쓰므로 검사 전용 프로세스에서만 쓴다.
     pub fn check(&mut self, ex: &Gemma4GpuExec<'d>, path: &Path) -> R<()> {
         const CTX: usize = 12;
-        let (swa_n, glb_n) = (CTX * SWA.1 * SWA.0, CTX * GLOBAL.1 * GLOBAL.0);
-        let step_n = 1 + VOCAB + BACKBONE + H;
+        let (swa, global, backbone, vocab) = (self.sh.swa, self.sh.global, self.sh.backbone, self.sh.vocab);
+        let (swa_n, glb_n) = (CTX * swa.1 * swa.0, CTX * global.1 * global.0);
+        let step_n = 1 + vocab + backbone + H;
         let data = std::fs::read(path).map_err(msg)?;
         let f: Vec<f32> = data.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
-        let head = BACKBONE + 64 * BACKBONE + swa_n + glb_n;
+        let head = backbone + 64 * backbone + swa_n + glb_n;
         if f.len() != head + 4 * step_n {
             return Err("MTP 골든 길이 오류".into());
         }
-        let (hid, rest) = f.split_at(BACKBONE);
-        let (table, rest) = rest.split_at(64 * BACKBONE);
-        let (swa, rest) = rest.split_at(swa_n);
+        let (hid, rest) = f.split_at(backbone);
+        let (table, rest) = rest.split_at(64 * backbone);
+        let (swa_gold, rest) = rest.split_at(swa_n);
         let (glb, gold) = rest.split_at(glb_n);
         let drv = ex.driver();
         let st = ex.stream();
@@ -401,20 +451,20 @@ impl<'d> Gemma4Mtp<'d> {
             keep.push(b);
             Ok(p)
         };
-        let swa_p = up(f32_bytes(swa))?;
+        let swa_p = up(f32_bytes(swa_gold))?;
         let glb_p = up(f32_bytes(glb))?;
         let pos: Vec<u8> = (0..CTX as i32).flat_map(i32::to_le_bytes).collect();
         let pos_p = up(&pos)?;
-        let k_norm = up(&[0xcd, 0x3d].repeat(GLOBAL.0))?;
+        let k_norm = up(&[0xcd, 0x3d].repeat(global.0))?;
         let (sb, cap, cell, vo, meta) = self.t.swa;
-        ex.kernels().kv_append_swa_i8(st, swa_p, swa_p, sb, pos_p, CTX, SWA.1, SWA.0, cap, cell, vo, meta)?;
+        ex.kernels().kv_append_swa_i8(st, swa_p, swa_p, sb, pos_p, CTX, swa.1, swa.0, cap, cell, vo, meta)?;
         let (gb, gcell, gmeta, _) = self.t.global;
-        ex.kernels().kv_append_rawwk_i8(st, glb_p, gb, pos_p, CTX, GLOBAL.1, GLOBAL.0, ex.config().max_ctx, gcell, gmeta)?;
+        ex.kernels().kv_append_rawwk_i8(st, glb_p, gb, pos_p, CTX, global.1, global.0, ex.config().max_ctx, gcell, gmeta)?;
         self.t.global.3 = k_norm;
         (self.use_graph, self.graph, self.sparse) = (false, [None, None, None], false);
         let q = (CTX as i32 - 1).to_le_bytes();
         drv.memcpy_h2d_async_at(self.b.pos, &[q, q].concat(), st).map_err(msg)?;
-        drv.memcpy_h2d_async_at(self.b.cat + (BACKBONE * 4) as u64, f32_bytes(hid), st).map_err(msg)?;
+        drv.memcpy_h2d_async_at(self.b.cat + (backbone * 4) as u64, f32_bytes(hid), st).map_err(msg)?;
         let cos = |a: &[f32], b: &[f32]| {
             let (mut d, mut x, mut y) = (0f64, 0f64, 0f64);
             for (&p, &q) in a.iter().zip(b) {
@@ -431,11 +481,11 @@ impl<'d> Gemma4Mtp<'d> {
         };
         let (mut tok, mut ok) = (7u32, true);
         for (j, g) in gold.chunks_exact(step_n).enumerate() {
-            let row = (tok % 64) as usize * BACKBONE;
-            drv.memcpy_h2d_async_at(self.b.cat, f32_bytes(&table[row..row + BACKBONE]), st).map_err(msg)?;
+            let row = (tok % 64) as usize * backbone;
+            drv.memcpy_h2d_async_at(self.b.cat, f32_bytes(&table[row..row + backbone]), st).map_err(msg)?;
             if let (0, Ok(dump)) = (j, std::env::var("HD_MTP_DUMP")) {
                 let mut all = Vec::new();
-                for n in 0..LAYERS {
+                for n in 0..self.sh.layers {
                     self.enqueue_n(ex, n, GlobalPath::Dense)?;
                     all.extend(read(self.b.x, H)?);
                 }
@@ -443,12 +493,12 @@ impl<'d> Gemma4Mtp<'d> {
             }
             self.enqueue(ex, GlobalPath::Dense)?;
             let expected = g[0].to_bits();
-            let (gl, rest) = g[1..].split_at(VOCAB);
-            let (gp, gd) = rest.split_at(BACKBONE);
+            let (gl, rest) = g[1..].split_at(vocab);
+            let (gp, gd) = rest.split_at(backbone);
             let id = read(self.b.ids, 1)?[0].to_bits();
             let (cl, cp, cd) = (
-                cos(&read(self.b.logits, VOCAB)?, gl),
-                cos(&read(self.b.cat + (BACKBONE * 4) as u64, BACKBONE)?, gp),
+                cos(&read(self.b.logits, vocab)?, gl),
+                cos(&read(self.b.cat + (backbone * 4) as u64, backbone)?, gp),
                 cos(&read(self.b.normed, H)?, gd),
             );
             println!("[mtp-check] step={j} id={id} expected={expected} cos logits={cl:.6} post={cp:.6} hidden={cd:.6}");
@@ -472,7 +522,24 @@ mod tests {
             "architectures": ["Gemma4AssistantForCausalLM"], "model_type": "gemma4_assistant",
             "backbone_hidden_size": 5376, "tie_word_embeddings": true, "use_ordered_embeddings": false,
             "text_config": {
+                "model_type": "gemma4_text",
                 "hidden_size": 1024, "intermediate_size": 8192, "num_hidden_layers": 4, "num_attention_heads": 32,
+                "num_key_value_heads": 16, "num_global_key_value_heads": 4,
+                "head_dim": 256, "global_head_dim": 512, "vocab_size": 262144, "hidden_activation": "gelu_pytorch_tanh",
+                "rms_norm_eps": 1e-6,
+                "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"]
+            }
+        })
+    }
+
+    fn cfg_12b() -> Value {
+        json!({
+            "architectures": ["Gemma4UnifiedAssistantForCausalLM"], "model_type": "gemma4_unified_assistant",
+            "backbone_hidden_size": 3840, "tie_word_embeddings": true, "use_ordered_embeddings": false,
+            "text_config": {
+                "model_type": "gemma4_unified_text",
+                "hidden_size": 1024, "intermediate_size": 8192, "num_hidden_layers": 4, "num_attention_heads": 16,
+                "num_key_value_heads": 8, "num_global_key_value_heads": 1,
                 "head_dim": 256, "global_head_dim": 512, "vocab_size": 262144, "hidden_activation": "gelu_pytorch_tanh",
                 "rms_norm_eps": 1e-6,
                 "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"]
@@ -482,7 +549,8 @@ mod tests {
 
     #[test]
     fn accepts_official_31b_assistant() {
-        check_config(&cfg(), 5376).unwrap();
+        let sh = check_config(&cfg(), 5376).unwrap();
+        assert_eq!((sh.backbone, sh.heads, sh.swa, sh.global), (5376, 32, (256, 16), (512, 4)));
         assert!(check_config(&cfg(), 2816).is_err());
         let mut v = cfg();
         v["use_ordered_embeddings"] = json!(true);
@@ -490,5 +558,29 @@ mod tests {
         v = cfg();
         v["text_config"]["layer_types"][3] = json!("sliding_attention");
         assert!(check_config(&v, 5376).is_err());
+    }
+
+    #[test]
+    fn accepts_official_12b_unified_assistant() {
+        let sh = check_config(&cfg_12b(), 3840).unwrap();
+        assert_eq!((sh.backbone, sh.heads, sh.swa, sh.global), (3840, 16, (256, 8), (512, 1)));
+        assert_eq!(sh.heads / sh.global.1, 16);
+        assert!(check_config(&cfg_12b(), 5376).is_err());
+        // 31B/12B 식별자·형상 교차 불일치 거부
+        let mut v = cfg_12b();
+        v["model_type"] = json!("gemma4_assistant");
+        assert!(check_config(&v, 3840).is_err());
+        v = cfg_12b();
+        v["architectures"][0] = json!("Gemma4AssistantForCausalLM");
+        assert!(check_config(&v, 3840).is_err());
+        v = cfg_12b();
+        v["text_config"]["model_type"] = json!("gemma4_text");
+        assert!(check_config(&v, 3840).is_err());
+        v = cfg_12b();
+        v["text_config"]["num_global_key_value_heads"] = json!(4);
+        assert!(check_config(&v, 3840).is_err());
+        v = cfg_12b();
+        v["use_ordered_embeddings"] = json!(true);
+        assert!(check_config(&v, 3840).is_err());
     }
 }

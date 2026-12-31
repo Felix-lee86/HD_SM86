@@ -583,6 +583,27 @@ mod tests {
         assert!(dscore_launch(257, 10, 1).is_err());
     }
 
+    /// 12B 공식 MTP(16헤드 / 전역 KV 1헤드 = 그룹 16): 희소 버퍼·점수·선택 커널 경로가 허용 형상이어야 한다.
+    #[test]
+    fn mtp_12b_global_group16_sparse_geometry() {
+        let cfg = Gemma4GpuConfig {
+            hidden_size: 3840, num_layers: 48,
+            layer_is_global: (0..48).map(|i| (i + 1) % 6 == 0).collect(),
+            head_dim_swa: 256, head_dim_global: 512, n_heads: 16, n_kv_swa: 8, n_kv_global: 1,
+            attention_k_eq_v: true, sliding_window: 1024, num_kv_shared_layers: 0,
+            is_moe: false, num_experts: 0, top_k: 0, moe_inter: 0, dense_inter: 15360,
+            vocab_size: 262_144, max_ctx: 262_144, kv_is_int8: true,
+        };
+        let group = cfg.n_heads / cfg.n_kv_global;
+        assert_eq!(group, 16);
+        let lay = SdecLayout::new(&cfg, &cfg_with(&[])).expect("12B 그룹16 희소 레이아웃");
+        assert!(lay.total > 0);
+        // MTP l3 질의 1행 × 그룹 16 = 점수 쌍 16개, KV 헤드 1개.
+        let (name, p) = dscore_launch(1 * group, 8192, 1).unwrap();
+        assert_eq!(name, "gemma4_dscore_512_m1");
+        assert_eq!(p.grid, [128, 1, 1]);
+    }
+
     #[test]
     #[ignore = "SM86 GPU 필요"]
     fn gpu_tiled_decode_matches_ar_bitwise() {
