@@ -1,7 +1,7 @@
 //! 엔진 공용 FITQ 2.0 SM86 CUDA 커널 안전 실행 래퍼.
 //!
 //! `kernels/sm86/fitq2_sm86.cu`를 컴파일한 임베디드 cubin `"fitq2_sm86"`의 7개 심볼을 로드해
-//! Muse · Qwen4 · DFlash2 · Vision이 공통으로 호출한다.
+//! Gemma-4와 드래프터가 공통으로 호출한다.
 //! 모든 런치 그리드·블록·공유메모리 계산은 순수 함수로 분리해 GPU 없는 환경에서도
 //! 100% 단위 검증할 수 있다.
 
@@ -361,7 +361,7 @@ fn load_fitq2_cubin_bytes() -> Result<Vec<u8>, String> {
     if let Some(bytes) = embedded_cubin(FITQ2_CUBIN_STEM) {
         return Ok(bytes.to_vec());
     }
-    let runtime_manifest = std::env::var("DS_SM86_CUBIN_MANIFEST").ok();
+    let runtime_manifest = std::env::var("HD_SM86_CUBIN_MANIFEST").ok();
     for manifest in [runtime_manifest.as_deref(), Some(crate::BUILD_MANIFEST)]
         .into_iter()
         .flatten()
@@ -378,7 +378,7 @@ fn load_fitq2_cubin_bytes() -> Result<Vec<u8>, String> {
 
 /// 임베디드 `fitq2_sm86.cubin` 모듈과 7개 커널 안전 디스패치를 제공하는 공용 실행기.
 /// `fitq2_prefill_sm86` 청크 프리필 Dense GEMM(`M > 16`): 언팩된 INT8 가중치 × A8(b128) → FP32(+역 FHT).
-/// Qwen4 트랙 G에서 검증된 `fitq2_pf_dense_kernel`을 그대로 쓴다(64행 타일, cp.async 2단).
+/// 프리필 트랙 G에서 검증된 `fitq2_pf_dense_kernel`을 그대로 쓴다(64행 타일, cp.async 2단).
 pub struct Fitq2PrefillKernels<'d> {
     module: CudaModule<'d>,
 }
@@ -1680,7 +1680,7 @@ mod tests {
         assert_eq!(m128.shared_mem_bytes, 0);
 
         assert!(fitq2_gemv_launch(24, 128, 1, 1).is_err());
-        // Muse FITQ2-K6 디코드 투영 split-K 계획(목표 CTA 164).
+        // FITQ2-K6 디코드 투영 split-K 계획(목표 CTA 164).
         assert_eq!(fitq2_gemv_splitk_plan(256, 6656, 1, 164), Some(26)); // k/v
         assert_eq!(fitq2_gemv_splitk_plan(4096, 6656, 1, 164), Some(6)); // q/attn-gate
         assert_eq!(fitq2_gemv_splitk_plan(6656, 19968, 1, 164), Some(4)); // down

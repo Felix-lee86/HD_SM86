@@ -26,29 +26,13 @@ const QWEN4_SPLIT_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N
 /// 공백 연속 구간의 마지막 두 대안은 [`qwen4_pretokenize`]가 수동으로 처리한다.
 const QWEN4_SPLIT_HEAD: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+";
 
-/// Hy4.1-flash 공식 `tokenizer.json`의 3단 `Split` 시퀀스 패턴(검출 키).
-const HY41_SPLIT_DIGIT: &str = r"\p{N}{1,3}";
-const HY41_SPLIT_CJK: &str = "[一-龥぀-ゟ゠-ヿ]+";
-const HY41_SPLIT_MAIN: &str = r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"##;
-
-/// Hy4.1-flash 사전 토큰화용 컴파일된 정규식 3단.
-#[derive(Debug, Clone)]
-struct Hy41Patterns {
-    digit: regex::Regex,
-    cjk: regex::Regex,
-    main_head: regex::Regex,
-}
-
 /// 사전 토큰화(pre-tokenizer) 종류.
 ///
-/// `tokenizer.json`에서 Hy4.1-flash 3-Split 시퀀스가 검출되면 [`PreTokenizerKind::Hy41`],
-/// Qwen4 Split 패턴이 검출되면 [`PreTokenizerKind::Qwen4`]이며,
-/// Muse·Tekken·범용 토크나이저는 기존 경로(`Default`)를 그대로 쓴다.
+/// Qwen4 Split 패턴이 검출되면 [`PreTokenizerKind::Qwen4`], 그 외는 기존 경로(`Default`)를 쓴다.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreTokenizerKind {
     Default,
     Qwen4,
-    Hy41,
 }
 
 /// `tokenizer.json` 기반 BPE 토크나이저.
@@ -73,10 +57,9 @@ pub struct Tokenizer {
     /// 모든 `added_tokens`가 `'<'`로 시작하는지 여부(O(N) 고속 스캔 최적화).
     added_all_lt: bool,
     byte_level: bool,
-    muse_pattern: Option<regex::Regex>,
+    split_pattern: Option<regex::Regex>,
     pre_kind: PreTokenizerKind,
     qwen4_pattern: Option<regex::Regex>,
-    hy41_patterns: Option<Hy41Patterns>,
     byte_encoder: Vec<char>,
     byte_decoder: HashMap<char, u8>,
     /// `tiktoken.model` 네이티브 직로드 시 원시 바이트 → rank(토큰 ID) 테이블.
@@ -240,7 +223,7 @@ impl Tokenizer {
         let mut literal_ids: HashSet<u32> = HashSet::new();
         let mut pre_kind = PreTokenizerKind::Default;
         let mut qwen4_pattern = None;
-        let mut muse_pattern = None;
+        let mut split_pattern = None;
         let mut eos_token_str: Option<String> = None;
         let mut unk_token_str: Option<String> = None;
         let mut is_qwen4_class = false;
@@ -312,7 +295,7 @@ impl Tokenizer {
                     regex::Regex::new(&format!("^(?:{pat})"))
                 }
                 .map_err(|e| tok_err(format!("tiktoken 사전 토큰화 패턴 오류: {e}")))?;
-                muse_pattern = Some(compiled);
+                split_pattern = Some(compiled);
             }
         }
 
@@ -343,10 +326,9 @@ impl Tokenizer {
             added_all_angle,
             added_all_lt,
             byte_level: true,
-            muse_pattern,
+            split_pattern,
             pre_kind,
             qwen4_pattern,
-            hy41_patterns: None,
             byte_encoder: Vec::new(),
             byte_decoder: HashMap::new(),
             tiktoken_ranks: Some(tiktoken_ranks),
@@ -474,15 +456,15 @@ impl Tokenizer {
 
         // tokenizer.json의 Split 정규식을 읽어 사전 토큰화에 사용한다.
         // 마지막 공백 전방 탐색(\s+(?!\S)|\s+)은 Rust regex가 지원하지 않으므로
-        // muse_pretokenize의 꼬리 공백 분리 로직으로 동등하게 처리한다.
-        let muse_pattern = extract_split_regex(root.get("pre_tokenizer"))
+        // split_pretokenize의 꼬리 공백 분리 로직으로 동등하게 처리한다.
+        let split_pattern = extract_split_regex(root.get("pre_tokenizer"))
             .filter(|pattern| pattern.contains(r"\s+(?!\S)|\s+"))
             .map(|pattern| {
                 regex::Regex::new(&format!(
                     "^(?:{})",
                     pattern.replace(r"\s+(?!\S)|\s+", r"\s+")
                 ))
-                .map_err(|e| tok_err(format!("Muse 사전 토큰화 패턴 오류: {e}")))
+                .map_err(|e| tok_err(format!("사전 토큰화 패턴 오류: {e}")))
             })
             .transpose()?;
 
@@ -497,26 +479,18 @@ impl Tokenizer {
         let added_all_lt = !added_tokens.is_empty()
             && added_tokens.iter().all(|(s, _)| s.starts_with('<'));
 
-        let hy41_patterns = if byte_level {
-            compile_hy41_patterns(root.get("pre_tokenizer"))?
-        } else {
-            None
-        };
-        let (pre_kind, qwen4_pattern) = if hy41_patterns.is_some() {
-            (PreTokenizerKind::Hy41, None)
-        } else if byte_level && has_split_regex(root.get("pre_tokenizer"), QWEN4_SPLIT_PATTERN) {
+        let (pre_kind, qwen4_pattern) = if byte_level && has_split_regex(root.get("pre_tokenizer"), QWEN4_SPLIT_PATTERN) {
             let pattern = regex::Regex::new(&format!("^(?:{QWEN4_SPLIT_HEAD})"))
                 .map_err(|e| tok_err(format!("Qwen4 사전 토큰화 패턴 오류: {e}")))?;
             (PreTokenizerKind::Qwen4, Some(pattern))
         } else {
             (PreTokenizerKind::Default, None)
         };
-        // Qwen4·Hy41 Split 패턴도 꼬리 공백 전방 탐색을 포함하지만 전용 경로를 쓴다.
-        let muse_pattern = if matches!(pre_kind, PreTokenizerKind::Qwen4 | PreTokenizerKind::Hy41)
-        {
+        // Qwen4 Split 패턴도 꼬리 공백 전방 탐색을 포함하지만 전용 경로를 쓴다.
+        let split_pattern = if matches!(pre_kind, PreTokenizerKind::Qwen4) {
             None
         } else {
-            muse_pattern
+            split_pattern
         };
 
         Ok(Self {
@@ -531,162 +505,15 @@ impl Tokenizer {
             added_all_angle,
             added_all_lt,
             byte_level,
-            muse_pattern,
+            split_pattern,
             pre_kind,
             qwen4_pattern,
-            hy41_patterns,
             byte_encoder,
             byte_decoder,
             tiktoken_ranks: None,
             tiktoken_bytes: None,
             unk_token,
             eos_id: None,
-        })
-    }
-
-    /// 분리된 `vocab.json` + `merges.txt`(+ 설정 JSON)에서 BPE 토크나이저를 조립한다.
-    ///
-    /// Muse `.basalt` v2 팩은 HF 전체 `tokenizer.json` 대신 어휘를 별도 섹션으로
-    /// 저장한다. `config_json`은 `model: "gpt2"`/ByteLevel 여부와 `special_ids`를
-    /// 판별하는 데만 사용하며, 없으면 GPT-2 byte-level로 간주한다.
-    pub fn from_vocab_and_merges(
-        vocab_json: &str,
-        merges_txt: &str,
-        config_json: Option<&str>,
-    ) -> Result<Self> {
-        let vocab_value: Value = serde_json::from_str(vocab_json)
-            .map_err(|e| tok_err(format!("invalid vocab.json: {e}")))?;
-        let vocab_obj = vocab_value
-            .as_object()
-            .ok_or_else(|| tok_err("vocab.json must be a JSON object"))?;
-        if vocab_obj.is_empty() {
-            return Err(tok_err("vocab.json is empty"));
-        }
-        let (vocab, id_to_token) = collect_vocab(vocab_obj)?;
-
-        let mut merge_ranks = HashMap::new();
-        for (line_no, line) in merges_txt.lines().enumerate() {
-            let line = line.trim_end_matches('\r');
-            if line.is_empty() || line.starts_with("#version:") {
-                continue;
-            }
-            let (a, b) = line.split_once(' ').ok_or_else(|| {
-                tok_err(format!(
-                    "merges.txt line {} must contain a space",
-                    line_no + 1
-                ))
-            })?;
-            if a.is_empty() || b.is_empty() {
-                return Err(tok_err(format!(
-                    "merges.txt line {} has empty side",
-                    line_no + 1
-                )));
-            }
-            let rank = merge_ranks.len();
-            merge_ranks.entry(format!("{a} {b}")).or_insert(rank);
-        }
-
-        let config = match config_json {
-            Some(text) if !text.trim().is_empty() => Some(
-                serde_json::from_str::<Value>(text.trim())
-                    .map_err(|e| tok_err(format!("invalid tokenizer config json: {e}")))?,
-            ),
-            _ => None,
-        };
-        let byte_level = match &config {
-            Some(cfg) => config_is_byte_level(cfg),
-            None => true,
-        };
-        let (byte_encoder, byte_decoder) = if byte_level {
-            let enc = bytes_to_unicode();
-            let dec = enc
-                .iter()
-                .enumerate()
-                .map(|(b, &ch)| (ch, b as u8))
-                .collect();
-            (enc.to_vec(), dec)
-        } else {
-            (Vec::new(), HashMap::new())
-        };
-
-        let mut added_tokens: Vec<(String, u32)> = Vec::new();
-        let mut special_ids = HashSet::new();
-        let mut literal_ids = HashSet::new();
-        let mut eos_id = None;
-        if let Some(specials) = config
-            .as_ref()
-            .and_then(|cfg| cfg.get("special_ids"))
-            .and_then(Value::as_object)
-        {
-            for (key, id_value) in specials {
-                let Some(id_u64) = id_value.as_u64() else {
-                    continue;
-                };
-                let Ok(id) = u32::try_from(id_u64) else {
-                    continue;
-                };
-                let Some(content) = id_to_token
-                    .get(id as usize)
-                    .and_then(|t| t.as_ref())
-                    .cloned()
-                else {
-                    continue;
-                };
-                if key.ends_with("eos_token_id") {
-                    eos_id = Some(id);
-                }
-                if special_ids.insert(id) {
-                    literal_ids.insert(id);
-                    added_tokens.push((content, id));
-                }
-            }
-        }
-        let mut muse_pattern = None;
-        if let Some(cfg) = config.as_ref().filter(|c| c["pre"] == "museglimmer") {
-            // 분리형 팩의 special_ids에는 BOS/EOS/PAD만 있다. 구조 토큰도 원자적으로 처리한다.
-            for (token, &id) in &vocab {
-                if token.starts_with("<|") && token.ends_with("|>") && special_ids.insert(id) {
-                    literal_ids.insert(id);
-                    added_tokens.push((token.clone(), id));
-                }
-            }
-            if let Some(pattern) = cfg["pre_patterns"][0].as_str() {
-                // Rust regex가 지원하지 않는 마지막 공백 전방 탐색은 아래에서 처리한다.
-                let pattern = pattern.replace(r"\s+(?!\S)|\s+", r"\s+");
-                muse_pattern = Some(regex::Regex::new(&format!("^(?:{pattern})"))
-                    .map_err(|e| tok_err(format!("Muse 사전 토큰화 패턴 오류: {e}")))?);
-            }
-        }
-        added_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
-
-        let (pair_merges, char_to_id) = build_fast_bpe_tables(&vocab, &merge_ranks);
-        let added_all_angle = !added_tokens.is_empty()
-            && added_tokens.iter().all(|(s, _)| s.starts_with("<|"));
-        let added_all_lt = !added_tokens.is_empty()
-            && added_tokens.iter().all(|(s, _)| s.starts_with('<'));
-
-        Ok(Self {
-            vocab,
-            id_to_token,
-            special_ids,
-            literal_ids,
-            added_tokens,
-            merge_ranks,
-            pair_merges,
-            char_to_id,
-            added_all_angle,
-            added_all_lt,
-            byte_level,
-            muse_pattern,
-            pre_kind: PreTokenizerKind::Default,
-            qwen4_pattern: None,
-            hy41_patterns: None,
-            byte_encoder,
-            byte_decoder,
-            tiktoken_ranks: None,
-            tiktoken_bytes: None,
-            unk_token: None,
-            eos_id,
         })
     }
 
@@ -719,7 +546,7 @@ impl Tokenizer {
             })
     }
 
-    /// 사전 토큰화 종류(Hy41 3-Split/Qwen4 Split 패턴 검출 여부).
+    /// 사전 토큰화 종류(Qwen4 Split 패턴 검출 여부).
     pub fn pre_tokenizer_kind(&self) -> PreTokenizerKind {
         self.pre_kind
     }
@@ -789,7 +616,7 @@ impl Tokenizer {
     }
 
     fn match_added(&self, rest: &str) -> Option<(&str, u32)> {
-        if self.muse_pattern.is_some() && !rest.starts_with("<|") {
+        if self.split_pattern.is_some() && !rest.starts_with("<|") {
             return None;
         }
         self.added_tokens
@@ -808,14 +635,10 @@ impl Tokenizer {
             return Ok(());
         }
         if let Some(ranks) = self.tiktoken_ranks.as_ref() {
-            let pieces = if let Some(pats) = &self.hy41_patterns {
-                hy41_pretokenize(segment, pats)?
-            } else {
-                match (&self.muse_pattern, &self.qwen4_pattern) {
-                    (Some(pattern), _) => muse_pretokenize(segment, pattern)?,
-                    (None, Some(pattern)) => qwen4_pretokenize(segment, pattern)?,
-                    (None, None) => pretokenize(segment),
-                }
+            let pieces = match (&self.split_pattern, &self.qwen4_pattern) {
+                (Some(pattern), _) => split_pretokenize(segment, pattern)?,
+                (None, Some(pattern)) => qwen4_pretokenize(segment, pattern)?,
+                (None, None) => pretokenize(segment),
             };
             let mut parts_scratch = Vec::new();
             for piece in pieces {
@@ -839,14 +662,10 @@ impl Tokenizer {
             return Ok(());
         }
         if self.byte_level {
-            let pieces = if let Some(pats) = &self.hy41_patterns {
-                hy41_pretokenize(segment, pats)?
-            } else {
-                match (&self.muse_pattern, &self.qwen4_pattern) {
-                    (Some(pattern), _) => muse_pretokenize(segment, pattern)?,
-                    (None, Some(pattern)) => qwen4_pretokenize(segment, pattern)?,
-                    (None, None) => pretokenize(segment),
-                }
+            let pieces = match (&self.split_pattern, &self.qwen4_pattern) {
+                (Some(pattern), _) => split_pretokenize(segment, pattern)?,
+                (None, Some(pattern)) => qwen4_pretokenize(segment, pattern)?,
+                (None, None) => pretokenize(segment),
             };
             let mut encoded = String::new();
             let mut ids_scratch = Vec::new();
@@ -863,7 +682,7 @@ impl Tokenizer {
                 // Basalt의 ignore_merges 옵션은 완전 일치하는 일반 토큰을 우선한다.
                 // Qwen4(`ignore_merges: true`)도 동일하게 완전 일치 vocab 토큰을 우선한다.
                 let mut matched_whole = false;
-                if self.muse_pattern.is_some() || self.qwen4_pattern.is_some() {
+                if self.split_pattern.is_some() || self.qwen4_pattern.is_some() {
                     if let Some(&id) = self.vocab.get(&encoded) {
                         if !self.special_ids.contains(&id) {
                             out.push(id);
@@ -1198,21 +1017,6 @@ fn collect_vocab(
     Ok((vocab, id_to_token))
 }
 
-/// 분리 섹션용 설정 JSON이 GPT-2/ByteLevel BPE인지 판별한다.
-fn config_is_byte_level(cfg: &Value) -> bool {
-    if cfg
-        .get("model")
-        .and_then(Value::as_str)
-        .is_some_and(|m| m.eq_ignore_ascii_case("gpt2"))
-    {
-        return true;
-    }
-    if cfg.get("pre").and_then(Value::as_str) == Some("museglimmer") {
-        return true;
-    }
-    contains_type(Some(cfg), "ByteLevel")
-}
-
 fn parse_merge_entry(entry: &Value, rank: usize) -> Result<(String, String)> {
     match entry {
         Value::String(s) => {
@@ -1287,59 +1091,6 @@ fn extract_split_regex(pre_tokenizer: Option<&Value>) -> Option<&str> {
     split.get("pattern")?.get("Regex")?.as_str()
 }
 
-/// `pre_tokenizer`의 Split 정규식들을 순서대로 추출한다(`Sequence` 또는 단일 `Split`).
-fn extract_sequence_split_regexes(pre_tokenizer: Option<&Value>) -> Vec<&str> {
-    let Some(pre) = pre_tokenizer else {
-        return Vec::new();
-    };
-    let items: Vec<&Value> = match pre.get("type").and_then(Value::as_str) {
-        Some("Sequence") => pre
-            .get("pretokenizers")
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().collect())
-            .unwrap_or_default(),
-        Some("Split") => vec![pre],
-        _ => return Vec::new(),
-    };
-    items
-        .into_iter()
-        .filter(|p| p.get("type").and_then(Value::as_str) == Some("Split"))
-        .filter_map(|p| p.get("pattern")?.get("Regex")?.as_str())
-        .collect()
-}
-
-/// Hy4.1-flash 공식 3-Split Sequence(`\p{N}{1,3}` + CJK + 3번째 regex)를 컴파일한다.
-fn compile_hy41_patterns(pre_tokenizer: Option<&Value>) -> Result<Option<Hy41Patterns>> {
-    let splits = extract_sequence_split_regexes(pre_tokenizer);
-    // 공식 tokenizer.json은 3번째 패턴의 `\r\n`이 제어문자(CR/LF)로 디코드되어 있을 수 있다.
-    let main_normalized = splits
-        .get(2)
-        .map(|p| p.replace('\r', r"\r").replace('\n', r"\n"));
-    if splits.len() < 3
-        || splits[0] != HY41_SPLIT_DIGIT
-        || splits[1] != HY41_SPLIT_CJK
-        || main_normalized.as_deref() != Some(HY41_SPLIT_MAIN)
-    {
-        return Ok(None);
-    }
-    let digit = regex::Regex::new(splits[0])
-        .map_err(|e| tok_err(format!("Hy41 사전 토큰화 숫자 패턴 오류: {e}")))?;
-    let cjk = regex::Regex::new(splits[1])
-        .map_err(|e| tok_err(format!("Hy41 사전 토큰화 CJK 패턴 오류: {e}")))?;
-    // 전방 탐색을 쓰는 꼬리 공백 대안은 [split_hy41_main]이 수동 처리하므로 제거한다.
-    let main = splits[2];
-    let head = main
-        .strip_suffix(r"|\s+(?!\S)|\s+")
-        .unwrap_or(main);
-    let main_head = regex::Regex::new(&format!("^(?:{head})"))
-        .map_err(|e| tok_err(format!("Hy41 사전 토큰화 패턴 오류: {e}")))?;
-    Ok(Some(Hy41Patterns {
-        digit,
-        cjk,
-        main_head,
-    }))
-}
-
 /// JSON 트리 어디에든 `"type": target` 객체가 있는지 검사한다.
 fn contains_type(value: Option<&Value>, target: &str) -> bool {
     match value {
@@ -1373,11 +1124,11 @@ fn bytes_to_unicode() -> [char; 256] {
     table
 }
 
-fn muse_pretokenize<'a>(mut text: &'a str, pattern: &regex::Regex) -> Result<Vec<&'a str>> {
+fn split_pretokenize<'a>(mut text: &'a str, pattern: &regex::Regex) -> Result<Vec<&'a str>> {
     let mut pieces = Vec::new();
     while !text.is_empty() {
         let mut piece = pattern.find(text).filter(|m| !m.is_empty())
-            .ok_or_else(|| tok_err("Muse 사전 토큰화 실패"))?.as_str();
+            .ok_or_else(|| tok_err("사전 토큰화 실패"))?.as_str();
         // 뒤에 단어가 오면 마지막 공백을 다음 조각의 접두사로 남긴다.
         if piece.len() < text.len() && !piece.contains(['\r', '\n'])
             && piece.chars().all(char::is_whitespace)
@@ -1404,79 +1155,6 @@ fn has_split_regex(value: Option<&Value>, pattern: &str) -> bool {
         Some(Value::Array(arr)) => arr.iter().any(|v| has_split_regex(Some(v), pattern)),
         _ => false,
     }
-}
-
-/// 정규식 매치를 `Isolated` 동작으로 분리한다(매치와 매치 사이 공백 구간을 모두 조각으로 유지).
-fn split_isolated<'a>(text: &'a str, re: &regex::Regex, out: &mut Vec<&'a str>) {
-    let mut last = 0usize;
-    for m in re.find_iter(text) {
-        if m.start() > last {
-            out.push(&text[last..m.start()]);
-        }
-        if m.end() > m.start() {
-            out.push(&text[m.start()..m.end()]);
-        }
-        last = m.end();
-    }
-    if last < text.len() {
-        out.push(&text[last..]);
-    }
-}
-
-/// Hy41 3번째 Split(전방 탐색 포함)을 기존 Qwen4와 동일한 꼬리 공백 규칙으로 적용한다.
-fn split_hy41_main<'a>(
-    mut text: &'a str,
-    head: &regex::Regex,
-    out: &mut Vec<&'a str>,
-) -> Result<()> {
-    while !text.is_empty() {
-        let len = match head.find(text).filter(|m| !m.is_empty()) {
-            Some(m) => m.end(),
-            None => {
-                let ws_end = scan_class(text, 0, char::is_whitespace);
-                if ws_end == 0 {
-                    // Split(Isolated)의 비매치 구간: 다음 매치가 시작될 때까지를 한 조각으로 유지한다.
-                    let mut end = text.len();
-                    let mut idx = text.chars().next().map_or(1, char::len_utf8);
-                    while idx < text.len() {
-                        if head
-                            .find(&text[idx..])
-                            .is_some_and(|m| !m.is_empty() && m.start() == 0)
-                        {
-                            end = idx;
-                            break;
-                        }
-                        idx += text[idx..].chars().next().map_or(1, char::len_utf8);
-                    }
-                    out.push(&text[..end]);
-                    text = &text[end..];
-                    continue;
-                }
-                match text[..ws_end].char_indices().next_back() {
-                    Some((last, _)) if ws_end < text.len() && last > 0 => last,
-                    _ => ws_end,
-                }
-            }
-        };
-        out.push(&text[..len]);
-        text = &text[len..];
-    }
-    Ok(())
-}
-
-/// Hy4.1-flash 사전 토큰화: 3단 `Split` Isolated 시퀀스를 순서대로 적용한다.
-fn hy41_pretokenize<'a>(text: &'a str, pats: &Hy41Patterns) -> Result<Vec<&'a str>> {
-    let mut stage1 = Vec::new();
-    split_isolated(text, &pats.digit, &mut stage1);
-    let mut stage2 = Vec::new();
-    for piece in stage1 {
-        split_isolated(piece, &pats.cjk, &mut stage2);
-    }
-    let mut out = Vec::new();
-    for piece in stage2 {
-        split_hy41_main(piece, &pats.main_head, &mut out)?;
-    }
-    Ok(out)
 }
 
 /// Qwen4 사전 토큰화.
@@ -1741,8 +1419,6 @@ pub struct ChatMessage {
     pub tool_call_id: Option<String>,
     pub tool_name: Option<String>,
     pub tools: Vec<serde_json::Value>,
-    /// `tools`와 같은 순서의 원문 키 순서 보존본(없거나 `Null`이면 알파벳순 폴백). 공식 템플릿의 `tojson` 순서 재현용.
-    pub tools_ordered: Vec<crate::ordered_json::OJson>,
     pub response_format: Option<serde_json::Value>,
     pub tool_choice: Option<serde_json::Value>,
 }
@@ -1758,7 +1434,6 @@ impl ChatMessage {
             tool_call_id: None,
             tool_name: None,
             tools: Vec::new(),
-            tools_ordered: Vec::new(),
             response_format: None,
             tool_choice: None,
         }
@@ -1787,68 +1462,31 @@ impl ChatMessage {
     }
 }
 
-/// 지원 채팅 템플릿.
+/// 지원 채팅 템플릿(서버 테스트·범용 프롬프트 폴백용).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChatTemplate {
     /// `<|im_start|>role\ncontent<|im_end|>\n` + assistant 생성 프롬프트.
     ChatML,
-    /// Muse Glimmer 1.5 텍스트 채팅.
-    MuseGlimmer,
-    /// 기존 Muse/Tekken 계열: `<s>[SYSTEM_PROMPT]..[/SYSTEM_PROMPT][INST]..[/INST]`.
-    Muse,
-    /// 고전 Mistral: `<s>[INST] {system}\n\n{user} [/INST] ...`.
-    Mistral,
-    /// Hy4.1-flash (`hy_v4_flash`) 공식 템플릿.
-    Hy41,
 }
 
 impl ChatTemplate {
     /// 메시지 배열을 프롬프트 문자열로 변환한다.
-    ///
-    /// - `ChatML`: 마지막에 `<|im_start|>assistant\n` 생성 프롬프트를 항상 붙인다.
-    /// - `Muse`/`Mistral`: 마지막 메시지는 `user`여야 하며, system은 맨 앞에만 허용된다.
-    /// - `MuseGlimmer`: 공식 템플릿 기본값(`xhigh`, 강도 512)으로 렌더링한다.
     pub fn format(&self, messages: &[ChatMessage]) -> Result<String> {
-        self.format_internal(messages, None)
-    }
-
-    /// 요청의 Reasoning 수준을 반영해 메시지 배열을 프롬프트로 변환한다.
-    ///
-    /// `MuseGlimmer`는 공식 템플릿의 `reasoning_effort` 맵을 사용한다
-    /// (`None`/`Low`=8, `Medium`=32, `High`=256). 다른 템플릿은 수준을 무시한다.
-    pub fn format_with_reasoning(
-        &self,
-        messages: &[ChatMessage],
-        effort: ReasoningEffort,
-    ) -> Result<String> {
-        self.format_internal(messages, Some(effort))
-    }
-
-    fn format_internal(
-        &self,
-        messages: &[ChatMessage],
-        effort: Option<ReasoningEffort>,
-    ) -> Result<String> {
         if messages.is_empty() {
             return Err(tok_err("chat template: messages must not be empty"));
         }
         match self {
             Self::ChatML => Self::format_chatml(messages),
-            Self::Muse => Self::format_muse(messages),
-            Self::MuseGlimmer => Self::format_glimmer(messages, effort),
-            Self::Mistral => Self::format_mistral(messages),
-            Self::Hy41 => crate::hy41_chat::render_hy41_chat(
-                messages,
-                messages.first().map(|m| m.tools.as_slice()).unwrap_or(&[]),
-                &crate::hy41_chat::Hy41ChatOptions {
-                    enable_thinking: effort != Some(ReasoningEffort::None),
-                    reasoning_effort: effort,
-                    add_generation_prompt: true,
-                    preserve_thinking: None,
-                },
-            )
-            .map_err(|e| tok_err(format!("chat template (Hy41): {e}"))),
         }
+    }
+
+    /// 요청의 Reasoning 수준을 반영해 메시지 배열을 프롬프트로 변환한다(ChatML은 수준을 무시).
+    pub fn format_with_reasoning(
+        &self,
+        messages: &[ChatMessage],
+        _effort: ReasoningEffort,
+    ) -> Result<String> {
+        self.format(messages)
     }
 
     fn format_chatml(messages: &[ChatMessage]) -> Result<String> {
@@ -1864,232 +1502,10 @@ impl ChatTemplate {
         Ok(out)
     }
 
-    // 팩의 공식 chat_template.jinja 중 도구 없는 텍스트 대화 경로(100% 대조).
-    // 운영 렌더러처럼 호스트 날짜와 `Reasoning strength: <N>.`을 포함하고,
-    // assistant의 `reasoning_content`는 `to=self` 메시지로 보존한다.
-    fn format_glimmer(
-        messages: &[ChatMessage],
-        effort: Option<ReasoningEffort>,
-    ) -> Result<String> {
-        let escape = |s: &str| {
-            s.replace("<|", "< |")
-                .replace("<image>", "< image>")
-                .replace("<video>", "< video>")
-        };
-        let mut parts = vec![
-            "You are an open source large language model trained by Meta Superintelligence Labs"
-                .to_string(),
-            "Knowledge cutoff: 2026-02-28.".to_string(),
-            format!(
-                "Current date: {}.",
-                chrono::Local::now().date_naive()
-            ),
-        ];
-        let mut rest = messages;
-        let mut instructions = String::new();
-        if matches!(messages[0].role, Role::System | Role::Developer) {
-            instructions = escape(&messages[0].content)
-                .replace("Reasoning effort", "Reasoning strength")
-                .replace("Reasoning Effort", "Reasoning Strength")
-                .replace("reasoning effort", "reasoning strength")
-                .replace("REASONING EFFORT", "REASONING STRENGTH");
-            if !instructions.is_empty() {
-                parts.push(instructions.clone());
-            }
-            rest = &messages[1..];
-        }
-        let tools = &messages[0].tools;
-        if !tools.is_empty() { parts.push(crate::glimmer_tools::render_tool_defs_ordered(tools, &messages[0].tools_ordered)); }
-        if !tools.is_empty() {
-            match messages[0].tool_choice.as_ref() {
-                Some(serde_json::Value::String(choice)) if choice == "required" => parts.push("You must call at least one of the available functions before responding.".to_string()),
-                Some(serde_json::Value::Object(_)) => {
-                    if let Some(name) = messages[0].tool_choice.as_ref().and_then(|c| c.get("function")).and_then(|f| f.get("name")).and_then(serde_json::Value::as_str) {
-                        parts.push(format!("You must call the function {} before responding.", crate::glimmer_tools::esc(name)));
-                    }
-                }
-                _ => {}
-            }
-        }
-        if let Some(format) = &messages[0].response_format {
-            if format.get("type").and_then(serde_json::Value::as_str) == Some("json_schema") {
-                if let Some(schema) = format.get("json_schema").and_then(|v| v.get("schema")).filter(|v| v.is_object()) {
-                    parts.push(format!("In your final response to the user's latest message the output must adhere to the following json schema: {}", crate::glimmer_tools::esc(&crate::glimmer_tools::py_json(schema))));
-                }
-            } else if format.get("type").and_then(serde_json::Value::as_str) == Some("json_object") {
-                parts.push("In your final response to the user's latest message the output must be a valid JSON object.".to_string());
-            }
-        }
-        if !instructions.to_lowercase().contains("reasoning strength:") {
-            let strength = effort
-                .map(ReasoningEffort::glimmer_strength)
-                .unwrap_or(ReasoningEffort::GLIMMER_DEFAULT_STRENGTH);
-            parts.push(format!("Reasoning strength: {strength}."));
-        }
-        parts.push(crate::glimmer_tools::render_valid_recipients(tools));
-        let mut out = String::from("<|begin_of_text|><|start|>system<|message|>");
-        out.push_str(&parts.join("\n\n"));
-        out.push_str("<|eot|>");
-        for (message_index, msg) in rest.iter().enumerate() {
-            match msg.role {
-                Role::System | Role::Developer => {
-                    out.push_str(&format!("<|start|>{}<|message|>", msg.role.as_str()));
-                    out.push_str(&escape(&msg.content));
-                    out.push_str("<|eot|>");
-                }
-                Role::User => {
-                    out.push_str("<|start|>user<|message|>");
-                    let body = escape(&msg.content);
-                    let marker = IMAGE_MARKER.to_string();
-                    let body = if msg.images.is_empty() {
-                        body.replace(&marker, "")
-                    } else {
-                        body.replace(&marker, IMAGE_PLACEHOLDER)
-                    };
-                    out.push_str(&body);
-                    out.push_str("<|eot|>");
-                }
-                Role::Tool => {
-                    let name = msg.tool_name.as_deref().filter(|s| !s.is_empty()).or_else(|| {
-                        msg.tool_call_id.as_deref().and_then(|id| messages.iter().flat_map(|m| m.tool_calls.iter()).find(|tc| tc.get("id").and_then(serde_json::Value::as_str) == Some(id)).and_then(|tc| tc.get("function")).and_then(|f| f.get("name")).and_then(serde_json::Value::as_str))
-                    }).or(msg.tool_call_id.as_deref()).filter(|s| !s.is_empty()).ok_or_else(|| tok_err("도구 메시지 이름이 없습니다"))?;
-                    out.push_str(&format!("<|start|>tool {}<|message|><tool_output name=\"{}\">\n{}\n</tool_output><|eot|>", crate::glimmer_tools::esc_header(name), crate::glimmer_tools::esc_attr(name), escape(&msg.content)));
-                }
-                Role::Assistant => {
-                    let reasoning = msg
-                        .reasoning_content
-                        .as_deref()
-                        .filter(|value| !value.is_empty());
-                    if let Some(reasoning) = reasoning {
-                        out.push_str("<|start|>assistant to=self<|message|>");
-                        out.push_str(&escape(reasoning));
-                        out.push_str("<|eom|>");
-                    }
-                    let body = escape(&msg.content);
-                    if !msg.tool_calls.is_empty() {
-                        if !body.is_empty() { out.push_str("<|start|>assistant to=commentary<|message|>"); out.push_str(&body); out.push_str("<|eom|>"); }
-                        for (i, tc) in msg.tool_calls.iter().enumerate() {
-                            let f = tc.get("function").ok_or_else(|| tok_err("함수 호출 누락"))?;
-                            let name = f.get("name").and_then(serde_json::Value::as_str).ok_or_else(|| tok_err("함수 이름 누락"))?;
-                            let raw = f.get("arguments").ok_or_else(|| tok_err("함수 인자 누락"))?;
-                            let args = if let Some(text) = raw.as_str() { crate::ordered_json::OJson::parse(text).ok_or_else(|| tok_err("함수 인자 JSON 오류"))? } else { crate::ordered_json::OJson::from_value(raw) };
-                            out.push_str(&format!("<|start|>assistant to={}<|message|>", crate::glimmer_tools::esc_header(name)));
-                            out.push_str(&crate::glimmer_tools::render_atem_ordered(name, &args)?);
-                            out.push_str(if i + 1 < msg.tool_calls.len() || rest.get(message_index + 1).is_some_and(|next| next.role == Role::Assistant) { "<|eom|>" } else { "<|eot|>" });
-                        }
-                    } else if !body.is_empty() || reasoning.is_none() {
-                        out.push_str("<|start|>assistant to=user<|message|>");
-                        out.push_str(&body);
-                        out.push_str("<|eot|>");
-                    }
-                }
-            }
-        }
-        out.push_str("<|start|>assistant");
-        Ok(out)
-    }
-
-    fn format_muse(messages: &[ChatMessage]) -> Result<String> {
-        if messages.last().map(|m| m.role) != Some(Role::User) {
-            return Err(tok_err("chat template (Muse): last message must be user"));
-        }
-        let mut out = String::from("<s>");
-        let mut seen_non_system = false;
-        for msg in messages {
-            match msg.role {
-                Role::Developer | Role::Tool => return Err(tok_err("이 템플릿은 developer와 tool 역할을 지원하지 않습니다")),
-                Role::System => {
-                    if seen_non_system {
-                        return Err(tok_err(
-                            "chat template (Muse): system message must be first",
-                        ));
-                    }
-                    out.push_str("[SYSTEM_PROMPT]");
-                    out.push_str(&msg.content);
-                    out.push_str("[/SYSTEM_PROMPT]");
-                }
-                Role::User => {
-                    seen_non_system = true;
-                    out.push_str("[INST]");
-                    out.push_str(&msg.content);
-                    out.push_str("[/INST]");
-                }
-                Role::Assistant => {
-                    seen_non_system = true;
-                    out.push_str(&msg.content);
-                    out.push_str("</s>");
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    fn format_mistral(messages: &[ChatMessage]) -> Result<String> {
-        if messages.last().map(|m| m.role) != Some(Role::User) {
-            return Err(tok_err("chat template (Mistral): last message must be user"));
-        }
-        let mut out = String::from("<s>");
-        let mut system_parts: Vec<String> = Vec::new();
-        let mut seen_non_system = false;
-        for msg in messages {
-            match msg.role {
-                Role::Developer | Role::Tool => return Err(tok_err("이 템플릿은 developer와 tool 역할을 지원하지 않습니다")),
-                Role::System => {
-                    if seen_non_system {
-                        return Err(tok_err(
-                            "chat template (Mistral): system message must be first",
-                        ));
-                    }
-                    system_parts.push(msg.content.clone());
-                }
-                Role::User => {
-                    seen_non_system = true;
-                    out.push_str("[INST] ");
-                    if !system_parts.is_empty() {
-                        out.push_str(&system_parts.join("\n\n"));
-                        out.push_str("\n\n");
-                        system_parts.clear();
-                    }
-                    out.push_str(&msg.content);
-                    out.push_str(" [/INST]");
-                }
-                Role::Assistant => {
-                    seen_non_system = true;
-                    out.push(' ');
-                    out.push_str(&msg.content);
-                    out.push_str("</s>");
-                }
-            }
-        }
-        Ok(out)
-    }
-
     /// 템플릿이 사용하는 특수 토큰 문자열 목록.
     pub fn special_tokens(&self) -> &'static [&'static str] {
         match self {
             Self::ChatML => &["<|im_start|>", "<|im_end|>", "<|endoftext|>"],
-            Self::MuseGlimmer => &[
-                "<|begin_of_text|>", "<|end_of_text|>", "<|start|>", "<|message|>", "<|eom|>", "<|eot|>",
-            ],
-            Self::Muse => &[
-                "<s>",
-                "</s>",
-                "[SYSTEM_PROMPT]",
-                "[/SYSTEM_PROMPT]",
-                "[INST]",
-                "[/INST]",
-                "[TOOL_CALLS]",
-                "[ARGS]",
-            ],
-            Self::Mistral => &[
-                "<s>",
-                "</s>",
-                "[INST]",
-                "[/INST]",
-                "[TOOL_CALLS]",
-                "[ARGS]",
-            ],
-            Self::Hy41 => crate::hy41_chat::HY41_SPECIAL_TOKENS,
         }
     }
 
@@ -2103,47 +1519,8 @@ impl ChatTemplate {
 
     /// 생성 중지(stop) 토큰 ID 목록. 필수 stop 토큰이 없으면 에러.
     pub fn stop_token_ids(&self, tokenizer: &Tokenizer) -> Result<Vec<u32>> {
-        if matches!(self, Self::Hy41) {
-            // Hy4.1-flash EOS(`<｜hy_end:opensource｜>`) 고정 ID.
-            return Ok(vec![crate::hy41_chat::HY41_EOS_ID]);
-        }
-        if matches!(self, Self::MuseGlimmer) {
-            // `<|eot|>`는 턴 종료, `<|end_of_text|>`는 EOS다. `<|eom|>`은 다음 메시지
-            // 구분자이므로 Reasoning 채널 뒤 답변 생성을 계속하려면 stop에서 제외한다.
-            return ["<|eot|>", "<|end_of_text|>"].iter()
-                .map(|name| tokenizer.token_id(name).ok_or_else(|| tok_err(format!("Muse 종료 토큰 누락: {name}"))))
-                .collect();
-        }
-        if matches!(self, Self::Muse) {
-            // Muse v2는 `</s>` 없이 `<|end_of_text|>`(설정 eos_id)만 가진다.
-            let mut ids = Vec::new();
-            for name in ["</s>", "<|end_of_text|>"] {
-                if let Some(id) = tokenizer.token_id(name) {
-                    if !ids.contains(&id) {
-                        ids.push(id);
-                    }
-                }
-            }
-            if let Some(id) = tokenizer.eos_id() {
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
-            // 기존 `<|endoftext|>`만 가진 토크나이저는 폴백으로 지원한다.
-            if ids.is_empty() {
-                if let Some(id) = tokenizer.token_id("<|endoftext|>") {
-                    ids.push(id);
-                }
-            }
-            if ids.is_empty() {
-                return Err(tok_err("stop token '</s>' missing from tokenizer"));
-            }
-            return Ok(ids);
-        }
         let (required, optional): (&[&str], &[&str]) = match self {
             Self::ChatML => (&["<|im_end|>"], &["<|endoftext|>"]),
-            Self::Muse | Self::MuseGlimmer | Self::Hy41 => unreachable!(),
-            Self::Mistral => (&["</s>"], &[]),
         };
         let mut ids = Vec::new();
         for name in required {
@@ -2168,31 +1545,9 @@ impl ChatTemplate {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn 도구_호출과_응답을_공식_형식으로_렌더링한다() {
-        let mut developer = ChatMessage::new(Role::Developer, "지시");
-        developer.tools = vec![serde_json::json!({"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}})];
-        let mut assistant = ChatMessage::assistant("");
-        assistant.tool_calls = vec![serde_json::json!({"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"서울\"}"}})];
-        let mut tool = ChatMessage::new(Role::Tool, "서울 맑음 22도");
-        tool.tool_call_id = Some("call_1".to_string());
-        let prompt = ChatTemplate::MuseGlimmer.format_with_reasoning(&[developer, ChatMessage::user("날씨"), assistant, tool], ReasoningEffort::High).unwrap();
-        assert!(prompt.contains("// Function schemas"));
-        assert!(prompt.contains("<|start|>assistant to=get_weather<|message|><atem:function_calls>"));
-        assert!(prompt.contains("<|start|>tool get_weather<|message|><tool_output name=\"get_weather\">\n서울 맑음 22도\n</tool_output><|eot|>"));
-    }
-
-    #[test]
-    fn 응답_스키마와_후속_developer_지시를_포함한다() {
-        let mut user = ChatMessage::user("응답");
-        user.response_format = Some(serde_json::json!({"type":"json_schema","json_schema":{"schema":{"type":"object"}}}));
-        let prompt = ChatTemplate::MuseGlimmer.format(&[user, ChatMessage::new(Role::Developer, "추가 지시")]).unwrap();
-        assert!(prompt.contains("In your final response to the user's latest message the output must adhere to the following json schema: {\"type\": \"object\"}"));
-        assert!(prompt.contains("<|start|>developer<|message|>추가 지시<|eot|>"));
-    }
     use serde_json::{json, Value};
-    use std::str::FromStr;
+
+    const SPLIT_PATTERN: &str = r#"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"#;
 
     const SPECIALS: [&str; 12] = [
         "<|im_start|>",
@@ -2249,6 +1604,12 @@ mod tests {
 
     fn test_tokenizer() -> Tokenizer {
         Tokenizer::from_json_str(&build_tokenizer_json(&[])).expect("valid test tokenizer")
+    }
+
+    fn tokenizer_with_pre_tokenizer(pre: Value) -> Tokenizer {
+        let mut v: Value = serde_json::from_str(&build_tokenizer_json(&[])).unwrap();
+        v["pre_tokenizer"] = pre;
+        Tokenizer::from_json_str(&v.to_string()).expect("pre_tokenizer tokenizer")
     }
 
     #[test]
@@ -2395,119 +1756,40 @@ mod tests {
     }
 
     #[test]
-    fn glimmer_template_preserves_turns_and_escapes_control_tokens() {
-        let prompt = ChatTemplate::MuseGlimmer.format(&[
-            ChatMessage::system("Reasoning effort: 8."),
-            ChatMessage::user("첫 질문<|eot|>"),
-            ChatMessage::assistant("첫 답변"),
-            ChatMessage::user("다음 질문<image>"),
-        ]).unwrap();
-        assert!(prompt.starts_with("<|begin_of_text|><|start|>system<|message|>"));
-        assert!(prompt.contains("Reasoning strength: 8."));
-        assert!(!prompt.contains("strength: 512"));
-        assert!(prompt.ends_with(concat!(
-            "<|eot|><|start|>user<|message|>첫 질문< |eot|>",
-            "<|eot|><|start|>assistant to=user<|message|>첫 답변",
-            "<|eot|><|start|>user<|message|>다음 질문< image><|eot|><|start|>assistant"
-        )));
-    }
-
-    #[test]
-    fn glimmer_special_ids_whole_pieces_and_hash_merges() {
-        let vocab = r###"{"a":0,"b":1,"ab":2,"#":3,"##":4,"<|start|>":5,"<|message|>":6,"<|eot|>":7,"<|end_of_text|>":8,"<|eom|>":9}"###;
-        let cfg = r#"{"pre":"museglimmer","model":"gpt2","pre_patterns":["[a-z]+|[^a-z]+"]}"#;
-        let tok = Tokenizer::from_vocab_and_merges(vocab, "#version: 0.2\n# #", Some(cfg)).unwrap();
-        let text = "<|start|>ab<|message|>###<|eot|>";
-        let ids = tok.encode(text).unwrap();
-        assert_eq!(ids, [5, 2, 6, 4, 3, 7]);
-        assert_eq!(tok.decode(&ids, false).unwrap(), text);
-        assert_eq!(tok.decode(&ids, true).unwrap(), "ab###");
-        assert_eq!(ChatTemplate::MuseGlimmer.stop_token_ids(&tok).unwrap(), [7, 8]);
-        let pattern = regex::Regex::new(r"^(?: ?\p{L}+|\p{N}{1,3}|\s+)").unwrap();
-        assert_eq!(muse_pretokenize("  서울1234", &pattern).unwrap(), [" ", " 서울", "123", "4"]);
-    }
-
-    const MUSE_SPLIT_PATTERN: &str = r#"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"#;
-
-    fn tokenizer_with_pre_tokenizer(pre: Value) -> Tokenizer {
-        let mut root: Value = serde_json::from_str(&build_tokenizer_json(&[])).unwrap();
-        root["pre_tokenizer"] = pre;
-        Tokenizer::from_json_str(&root.to_string()).unwrap()
-    }
-
-    #[test]
-    fn tokenizer_json_sequence_split_loads_muse_pattern_and_pretokenizes() {
+    fn tokenizer_json_sequence_split_loads_split_pattern_and_pretokenizes() {
         let tok = tokenizer_with_pre_tokenizer(json!({
             "type": "Sequence",
             "pretokenizers": [
-                {"type": "Split", "pattern": {"Regex": MUSE_SPLIT_PATTERN}, "behavior": "Isolated", "invert": false},
+                {"type": "Split", "pattern": {"Regex": SPLIT_PATTERN}, "behavior": "Isolated", "invert": false},
                 {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}
             ]
         }));
-        let pattern = tok.muse_pattern.as_ref().expect("Split 정규식이 로드되어야 한다");
+        let pattern = tok.split_pattern.as_ref().expect("Split 정규식이 로드되어야 한다");
         assert_eq!(
-            muse_pretokenize("def f():\n    if x:\n        return 1\n", pattern).unwrap(),
+            split_pretokenize("def f():\n    if x:\n        return 1\n", pattern).unwrap(),
             ["def", " f", "():\n", "   ", " if", " x", ":\n", "       ", " return", " ", "1", "\n"]
         );
         assert_eq!(
-            muse_pretokenize("a\n\nb\n\n\nc\n", pattern).unwrap(),
+            split_pretokenize("a\n\nb\n\n\nc\n", pattern).unwrap(),
             ["a", "\n\n", "b", "\n\n\n", "c", "\n"]
         );
         assert_eq!(
-            muse_pretokenize("a_b(c, d=[1,2]) -> {x: y}; # !!\n", pattern).unwrap(),
+            split_pretokenize("a_b(c, d=[1,2]) -> {x: y}; # !!\n", pattern).unwrap(),
             ["a", "_b", "(c", ",", " d", "=[", "1", ",", "2", "])", " ->", " {", "x", ":", " y", "};", " #", " !!\n"]
         );
         assert_eq!(
-            muse_pretokenize("max_position_embeddings self_attn_layer ", pattern).unwrap(),
+            split_pretokenize("max_position_embeddings self_attn_layer ", pattern).unwrap(),
             ["max", "_position", "_embeddings", " self", "_attn", "_layer", " "]
         );
 
         // 단일 Split도 동일하게 로드된다.
         let single = tokenizer_with_pre_tokenizer(json!({
             "type": "Split",
-            "pattern": {"Regex": MUSE_SPLIT_PATTERN},
+            "pattern": {"Regex": SPLIT_PATTERN},
             "behavior": "Isolated",
             "invert": false
         }));
-        assert!(single.muse_pattern.is_some());
-    }
-
-    #[test]
-    fn tokenizer_json_hy41_sequence_split_detects_and_pretokenizes() {
-        let tok = tokenizer_with_pre_tokenizer(json!({
-            "type": "Sequence",
-            "pretokenizers": [
-                {"type": "Split", "pattern": {"Regex": HY41_SPLIT_DIGIT}, "behavior": "Isolated", "invert": false},
-                {"type": "Split", "pattern": {"Regex": HY41_SPLIT_CJK}, "behavior": "Isolated", "invert": false},
-                {"type": "Split", "pattern": {"Regex": HY41_SPLIT_MAIN}, "behavior": "Isolated", "invert": false},
-                {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}
-            ]
-        }));
-        assert_eq!(tok.pre_tokenizer_kind(), PreTokenizerKind::Hy41);
-        assert!(tok.muse_pattern.is_none());
-        assert!(tok.qwen4_pattern.is_none());
-        let pats = tok.hy41_patterns.as_ref().expect("Hy41 패턴이 로드되어야 한다");
-        assert_eq!(hy41_pretokenize("1234567", pats).unwrap(), ["123", "456", "7"]);
-        assert_eq!(
-            hy41_pretokenize("서울특별시 2026년", pats).unwrap(),
-            ["서울특별시", " ", "202", "6", "년"]
-        );
-        assert_eq!(hy41_pretokenize("   abc", pats).unwrap(), ["  ", " abc"]);
-        assert_eq!(
-            hy41_pretokenize("中文 测试！", pats).unwrap(),
-            ["中文", " ", "测试", "！"]
-        );
-        let ids = tok.encode("서울 123 abc").unwrap();
-        assert_eq!(tok.decode(&ids, false).unwrap(), "서울 123 abc");
-
-        // 3-Split 시퀀스가 아닌 일반 Split은 기존 Default 경로를 유지한다.
-        let generic = tokenizer_with_pre_tokenizer(json!({
-            "type": "Split",
-            "pattern": {"Regex": "[a-z]+|[^a-z]+"},
-            "behavior": "Isolated",
-            "invert": false
-        }));
-        assert_eq!(generic.pre_tokenizer_kind(), PreTokenizerKind::Default);
+        assert!(single.split_pattern.is_some());
     }
 
     #[test]
@@ -2516,7 +1798,7 @@ mod tests {
             "type": "Sequence",
             "pretokenizers": [{"type": "ByteLevel"}]
         }));
-        assert!(tok.muse_pattern.is_none());
+        assert!(tok.split_pattern.is_none());
         let text = "def f_e(): return 1\n  서울1234";
         let ids = tok.encode(text).unwrap();
         assert_eq!(tok.decode(&ids, false).unwrap(), text);
@@ -2528,148 +1810,8 @@ mod tests {
             "behavior": "Isolated",
             "invert": false
         }));
-        assert!(generic.muse_pattern.is_none());
+        assert!(generic.split_pattern.is_none());
         assert_eq!(generic.decode(&generic.encode(text).unwrap(), false).unwrap(), text);
-    }
-
-    #[test]
-    fn glimmer_reasoning_effort_strength_and_assistant_reasoning_render() {
-        let msg = ChatMessage::user("질문");
-        for (effort, strength) in [
-            (ReasoningEffort::None, 8),
-            (ReasoningEffort::Low, 8),
-            (ReasoningEffort::Medium, 32),
-            (ReasoningEffort::High, 256),
-        ] {
-            let prompt = ChatTemplate::MuseGlimmer
-                .format_with_reasoning(&[msg.clone()], effort)
-                .unwrap();
-            assert!(
-                prompt.contains(&format!("Reasoning strength: {strength}.")),
-                "effort={effort:?} prompt={prompt}"
-            );
-            assert!(prompt.ends_with("<|start|>assistant"));
-        }
-
-        let history = vec![
-            ChatMessage::user("질문"),
-            ChatMessage::assistant("답변").with_reasoning_content("사고<|eom|>"),
-            ChatMessage::user("후속"),
-        ];
-        let prompt = ChatTemplate::MuseGlimmer
-            .format_with_reasoning(&history, ReasoningEffort::High)
-            .unwrap();
-        assert!(prompt.contains(concat!(
-            "<|start|>assistant to=self<|message|>사고< |eom|><|eom|>",
-            "<|start|>assistant to=user<|message|>답변<|eot|>"
-        )));
-        assert!(prompt.ends_with("<|start|>user<|message|>후속<|eot|><|start|>assistant"));
-    }
-
-    #[test]
-    fn glimmer_system_reasoning_effort_rewrite_suppresses_default_strength() {
-        let prompt = ChatTemplate::MuseGlimmer
-            .format_with_reasoning(
-                &[
-                    ChatMessage::system("Reasoning effort: 123."),
-                    ChatMessage::user("hi"),
-                ],
-                ReasoningEffort::High,
-            )
-            .unwrap();
-        assert!(prompt.contains("Reasoning strength: 123."));
-        assert!(!prompt.contains("Reasoning strength: 256."));
-        assert!(!prompt.contains("Reasoning strength: 512."));
-    }
-
-    #[test]
-    fn muse_template_format_and_stop_ids() {
-        let tok = test_tokenizer();
-        let messages = vec![
-            ChatMessage::system("규칙"),
-            ChatMessage::user("질문1"),
-            ChatMessage::assistant("답변1"),
-            ChatMessage::user("질문2"),
-        ];
-        let prompt = ChatTemplate::Muse.format(&messages).unwrap();
-        assert_eq!(
-            prompt,
-            "<s>[SYSTEM_PROMPT]규칙[/SYSTEM_PROMPT][INST]질문1[/INST]답변1</s>[INST]질문2[/INST]"
-        );
-        assert_eq!(
-            ChatTemplate::Muse.stop_token_ids(&tok).unwrap(),
-            vec![tok.token_id("</s>").unwrap()]
-        );
-        let table = ChatTemplate::Muse.special_token_table(&tok);
-        assert!(table.iter().any(|(name, _)| *name == "[TOOL_CALLS]"));
-        assert!(table.iter().any(|(name, _)| *name == "[ARGS]"));
-
-        // 연속 system 메시지는 맨 앞에서만 허용된다.
-        let messages = vec![ChatMessage::user("u"), ChatMessage::system("late"), ChatMessage::user("u2")];
-        assert!(ChatTemplate::Muse.format(&messages).is_err());
-    }
-
-    #[test]
-    fn muse_v2_stop_ids_from_end_of_text_and_eos_id() {
-        // 실제 Muse v2 토크나이저처럼 `</s>` 없이 `<|end_of_text|>`(ID 200001)만 둔다.
-        let vocab = r#"{"a":0,"<|end_of_text|>":200001}"#;
-        let config =
-            r#"{"model":"gpt2","pre":"museglimmer","special_ids":{"tokenizer.ggml.eos_token_id":200001}}"#;
-        let tok = Tokenizer::from_vocab_and_merges(vocab, "", Some(config)).unwrap();
-        assert_eq!(tok.eos_id(), Some(200001));
-        assert_eq!(ChatTemplate::Muse.stop_token_ids(&tok).unwrap(), vec![200001]);
-
-        // 설정 없이 리터럴 `<|end_of_text|>`만 존재해도 찾아낸다.
-        let tok = Tokenizer::from_vocab_and_merges(vocab, "", None).unwrap();
-        assert_eq!(tok.eos_id(), None);
-        assert_eq!(ChatTemplate::Muse.stop_token_ids(&tok).unwrap(), vec![200001]);
-
-        // `<|endoftext|>` 폴백.
-        let tok = Tokenizer::from_json_str(
-            r#"{"model":{"type":"BPE","vocab":{"a":0,"<|endoftext|>":1},"merges":[]}}"#,
-        )
-        .unwrap();
-        assert_eq!(ChatTemplate::Muse.stop_token_ids(&tok).unwrap(), vec![1]);
-    }
-
-    #[test]
-    fn mistral_template_format_and_stop_ids() {
-        let tok = test_tokenizer();
-        let messages = vec![
-            ChatMessage::system("규칙"),
-            ChatMessage::user("질문1"),
-            ChatMessage::assistant("답변1"),
-            ChatMessage::user("질문2"),
-        ];
-        let prompt = ChatTemplate::Mistral.format(&messages).unwrap();
-        assert_eq!(
-            prompt,
-            "<s>[INST] 규칙\n\n질문1 [/INST] 답변1</s>[INST] 질문2 [/INST]"
-        );
-        assert_eq!(
-            ChatTemplate::Mistral.stop_token_ids(&tok).unwrap(),
-            vec![tok.token_id("</s>").unwrap()]
-        );
-
-        // system 없는 단일 턴.
-        let prompt = ChatTemplate::Mistral
-            .format(&[ChatMessage::user("안녕")])
-            .unwrap();
-        assert_eq!(prompt, "<s>[INST] 안녕 [/INST]");
-    }
-
-    #[test]
-    fn template_validation_errors() {
-        assert!(ChatTemplate::ChatML.format(&[]).is_err());
-        assert!(ChatTemplate::Mistral.format(&[]).is_err());
-        // Muse/Mistral은 마지막이 user가 아니면 에러.
-        assert!(ChatTemplate::Muse
-            .format(&[ChatMessage::user("u"), ChatMessage::assistant("a")])
-            .is_err());
-        assert!(ChatTemplate::Mistral
-            .format(&[ChatMessage::system("s")])
-            .is_err());
-        assert_eq!(Role::from_str("tool").unwrap(), Role::Tool);
     }
 
     #[test]
@@ -2705,8 +1847,6 @@ mod tests {
 
         // 필수 stop 토큰이 없으면 템플릿별 에러.
         assert!(ChatTemplate::ChatML.stop_token_ids(&tok).is_err());
-        assert!(ChatTemplate::Muse.stop_token_ids(&tok).is_err());
-        assert!(ChatTemplate::Mistral.stop_token_ids(&tok).is_err());
 
         // unk_token 설정 시 미등록 심볼은 unk ID로 대체된다.
         let tok = Tokenizer::from_json_str(
@@ -2714,31 +1854,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(tok.encode("z").unwrap(), vec![1]);
-    }
-
-    #[test]
-    fn from_vocab_and_merges_assembles_gpt2_pack_tokenizer() {
-        let vocab = r#"{"a":0,"b":1,"ab":2,"<|end_of_text|>":3}"#;
-        let merges = "a b\n# comment\n\n";
-        let config = r#"{"model":"gpt2","pre":"museglimmer","special_ids":{"tokenizer.ggml.eos_token_id":3}}"#;
-        let tok = Tokenizer::from_vocab_and_merges(vocab, merges, Some(config)).unwrap();
-        assert_eq!(tok.encode("ab").unwrap(), vec![2]);
-        assert_eq!(tok.decode(&[2], false).unwrap(), "ab");
-
-        // 설정 special_ids는 리터럴 매칭 + skip_special_tokens 대상으로 등록된다.
-        let ids = tok.encode("a<|end_of_text|>").unwrap();
-        assert_eq!(ids, vec![0, 3]);
-        assert_eq!(tok.decode(&ids, true).unwrap(), "a");
-        assert_eq!(tok.decode(&ids, false).unwrap(), "a<|end_of_text|>");
-
-        // 설정이 없으면 GPT-2 byte-level로 간주한다.
-        let tok_none = Tokenizer::from_vocab_and_merges(vocab, merges, None).unwrap();
-        assert_eq!(tok_none.encode("ab").unwrap(), vec![2]);
-
-        assert!(Tokenizer::from_vocab_and_merges(vocab, "nospace", None).is_err());
-        assert!(Tokenizer::from_vocab_and_merges("[]", merges, None).is_err());
-        assert!(Tokenizer::from_vocab_and_merges("{", merges, None).is_err());
-        assert!(Tokenizer::from_vocab_and_merges(vocab, merges, Some("{")).is_err());
     }
 
     #[test]

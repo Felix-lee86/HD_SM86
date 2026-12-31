@@ -1,4 +1,4 @@
-// Qwen4 FITQ 1.0 sm_86 커널 모음 (Muse-Glimmer `fitq_sm86.cu`와 완전히 분리된 신규 파일).
+// Qwen4 FITQ 1.0 sm_86 커널 모음(공용 선형 투영 모듈).
 //
 // 핵심 항등식(가중치 역회전 0회):
 //   W = diag(s_out) * H_out * W_rot * H_in * diag(s_in)

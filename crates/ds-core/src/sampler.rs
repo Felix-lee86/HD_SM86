@@ -1014,7 +1014,7 @@ const CAND_TOP: usize = 1024;
 /// - `top_k > 0`: 상위 `top_k`만(top-k 후 top-p 관례).
 /// - nucleus가 상위 1024 안에서 끝나면 그 1024개 + `top_p' = top_p·Z_all/Z_top`(같은 컷 지점).
 /// - 그 외(`top_p >= 1` 등): 전체 유한 어휘.
-/// 배치 Spec 공통(Muse C4-P26-2A2 · Qwen4 C4-P26-2B).
+/// 배치 Spec 공통.
 pub fn spec_row_candidates(logits: &[f32], temperature: f32, top_k: u32, top_p: f32) -> (Vec<(u32, f32)>, f32) {
     let mut all: Vec<(u32, f32)> = logits
         .iter()

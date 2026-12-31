@@ -6,7 +6,7 @@
 //!   바이트 단위 증분 상태 머신으로 강제한다.
 //! - [`VocabByteIndex`]: 토크나이저 어휘를 첫 바이트 256버킷으로 1회 색인해,
 //!   스텝마다 [`JsonGrammarState::allowed_first_bytes`] 256비트 마스크로 후보 버킷만 검사한다.
-//! - [`JsonLogitMasker`]: Muse(`to=user<|message|>`), Qwen4(`</think>`), Hy4.1(`</think:opensource>`)
+//! - [`JsonLogitMasker`]: 응답 형식·생성 종료 토큰 인식
 //!   사고 채널 종료 시점을 감지해 JSON 마스킹을 활성화하며, 후보가 0개인 막다른 길(dead-end)에서는
 //!   원본 로짓을 복원해 NaN/`-inf` 붕괴를 방지한다.
 
@@ -1436,12 +1436,6 @@ impl VocabByteIndex {
 pub enum MaskActivation {
     /// 첫 토큰부터 즉시 JSON 문법 강제.
     Immediate,
-    /// Muse Glimmer: `to=user<|message|>` 이후 활성화(또는 첫 비공백이 `{`/`[`면 즉시 활성화).
-    PendingMuseFinal,
-    /// Qwen4: `</think>` 이후 활성화(또는 첫 비공백이 `{`/`[`면 즉시 활성화).
-    PendingQwen4ThinkEnd,
-    /// Hy4.1: `</think:opensource>` 이후 활성화(또는 첫 비공백이 `{`/`[`면 즉시 활성화).
-    PendingHy41ThinkEnd,
     /// Gemma-4: 사고 채널 닫힘 `<channel|>` 이후 활성화(사고 없이 첫 비공백이 `{`/`[`면 즉시 활성화).
     PendingGemma4ChannelEnd,
 }
@@ -1570,9 +1564,6 @@ impl JsonLogitMasker {
                 self.active = true;
                 return;
             }
-            MaskActivation::PendingMuseFinal => "to=user<|message|>",
-            MaskActivation::PendingQwen4ThinkEnd => "</think>",
-            MaskActivation::PendingHy41ThinkEnd => "</think:opensource>",
             MaskActivation::PendingGemma4ChannelEnd => "<channel|>",
         };
 
@@ -1586,12 +1577,11 @@ impl JsonLogitMasker {
             return;
         }
 
-        // Muse·Gemma-4에서 사고 블록 없이 첫 비공백 문자가 바로 `{`/`[`로 시작한 경우에만 즉시 활성화한다.
-        // Qwen4/Hy4.1은 프롬프트가 이미 <think>/<think:opensource>로 끝나므로 닫힘 마커만 기다린다.
+        // Gemma-4에서 사고 블록 없이 첫 비공백 문자가 바로 `{`/`[`로 시작한 경우에만 즉시 활성화한다.
         // Gemma-4는 사고 켜짐 생성 프롬프트가 `<|turn>model\n`으로 끝나 사고 채널을 열지 않고 바로 답할 수 있다.
         let direct_ok = matches!(
             self.activation,
-            MaskActivation::PendingMuseFinal | MaskActivation::PendingGemma4ChannelEnd
+            MaskActivation::PendingGemma4ChannelEnd
         );
         if direct_ok && !self.saw_non_ws_prefix {
             let trimmed = self.pending_buf.trim_start();
@@ -1848,9 +1838,6 @@ mod tests {
         let g = JsonGrammar::json_object();
 
         for (act, close_tag) in [
-            (MaskActivation::PendingMuseFinal, "to=user<|message|>"),
-            (MaskActivation::PendingQwen4ThinkEnd, "</think>"),
-            (MaskActivation::PendingHy41ThinkEnd, "</think:opensource>"),
             (MaskActivation::PendingGemma4ChannelEnd, "<channel|>"),
         ] {
             let mut masker = JsonLogitMasker::new(vocab.clone(), vec![3], &g, act);
@@ -1895,7 +1882,7 @@ mod tests {
 
         // 1바이트씩 공급해 멀티바이트 UTF-8 키가 BPE 토큰 경계에서 쪼개진 상황을 재현한다.
         let mut st = g.initial_state();
-        for &b in "{\"이름\":\"돌쇠\",\"점수\":100}".as_bytes() {
+        for &b in "{\"이름\":\"향단\",\"점수\":100}".as_bytes() {
             assert!(st.feed_bytes(&[b]), "UTF-8 바이트 {b:#x} 거부");
         }
         assert!(st.is_complete());
@@ -1903,7 +1890,7 @@ mod tests {
         // \u0061 이스케이프 키가 스키마 속성 "a"로 디코딩되어 매칭되어야 한다.
         let esc = g
             .initial_state()
-            .advance_bytes(r#"{"이름":"돌쇠","점수":1,"\u0061":2}"#.as_bytes())
+            .advance_bytes(r#"{"이름":"향단","점수":1,"\u0061":2}"#.as_bytes())
             .expect("\\uXXXX 이스케이프 키 통과");
         assert!(esc.is_complete());
 
@@ -1954,9 +1941,6 @@ mod tests {
         let long_thought = format!("생각 시작 {} {{\"draft\": 1}} 계속 추론 중 ", "가".repeat(120));
 
         for (act, close_tag) in [
-            (MaskActivation::PendingQwen4ThinkEnd, "</think>"),
-            (MaskActivation::PendingHy41ThinkEnd, "</think:opensource>"),
-            (MaskActivation::PendingMuseFinal, "to=user<|message|>"),
         ] {
             let mut masker = JsonLogitMasker::new(vocab.clone(), vec![1], &g, act);
             masker.accept_token(99, Some(&long_thought));

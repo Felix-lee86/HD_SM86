@@ -1,4 +1,4 @@
-//! sm_86 Phase 3: Muse 30B 실추론 입구/출구 단계 커널.
+//! sm_86 Phase 3: 실추론 입구/출구 단계 커널.
 //!
 //! - `token_embd_lookup_bf16_kernel`: `token_ids[rows]` → BF16 임베딩 테이블
 //!   `[vocab, hidden]`에서 해당 행을 복사해 `hidden_out[rows, hidden]`(BF16)을
@@ -273,7 +273,7 @@ extern "C" __global__ void argmax_f32_kernel(
 //     `out_tokens[count_slot]`에는 `lm_head_topkp_finalize_kernel`이 접두 수락
 //     개수를 기록한다(총 17 u32 = 68B Pinned D2H).
 //   - 동적 공유 메모리: 선택 비트셋 `ceil(vocab/32) * 4` 바이트.
-//     (Muse vocab 202,112 기준 25,264 B로 sm_86 48KB 한도 내.)
+//     (vocab 202,112 기준 25,264 B로 sm_86 48KB 한도 내.)
 //   - 호스트는 매 스텝 seed/step과 top_k/temperature/top_p 버퍼만 H2D로
 //     갱신하므로 `verify_graph` 재캡처 없이 재생할 수 있다.
 

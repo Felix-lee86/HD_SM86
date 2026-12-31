@@ -1,6 +1,6 @@
 //! Qwen4 FITQ 1.0 CPU 참조 디코더(`FORMAT.md` §5–§7).
 //!
-//! Muse-Glimmer 경로와 완전히 격리된 신규 모듈로, Qwen4 `.fitq` 모델에 등장하는 모든 양자화 포맷을
+//! `.fitq` 모델에 등장하는 모든 양자화 포맷을
 //! 순수 Rust CPU만으로 복원한다.
 //!
 //! - 코덱 7종: `t2`, `t2p5`, `t3`(SyAv) + `t3p5`, `t4`, `t5`, `t6`(split-trellis) — [`decode_fitq_packed_tier`]

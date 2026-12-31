@@ -1,8 +1,6 @@
 # 향단엔진 (`HD_SM86`) — 조선 명기(藝妓)의 섬세함과 날렵함을 닮은 Direct Rust + CUDA 추론 엔진
 
-> *"무거운 짐을 짊어지는 우직한 장사가 **돌쇠(`DS_SM86`)**라면, 비단결 같은 선율 위에 번개처럼 가벼운 춤사위로 다재다능한 재주를 펼치는 조선의 **명기(名妓·藝妓)**가 **향단이(`HD_SM86`)**다."*
-
-**향단엔진 (`HD_SM86`, Hyangdan SM86)** 은 자매 엔진 [돌쇠엔진 (`DS_SM86`)](https://github.com/Felix-lee86/DS_SM86)의 Direct Rust + `sm_86` 오프라인 `.cubin` 아키텍처를 계승하여, **단일 소비자용 NVIDIA GPU (`sm_86`, RTX 3090 24GB 등)** 위에서 **Gemma-4 전 라인업(`26B-A4B MoE` · `12B Dense` · `31B Dense`)** 을 Python 런타임 없이 물리 한계까지 끌어올리는 전용 추론 엔진입니다.
+**향단엔진 (`HD_SM86`, Hyangdan SM86)** 은 Direct Rust + `sm_86` 오프라인 `.cubin` 아키텍처로, **단일 소비자용 NVIDIA GPU (`sm_86`, RTX 3090 24GB 등)** 위에서 **Gemma-4 전 라인업(`26B-A4B MoE` · `12B Dense` · `31B Dense`)** 을 Python 런타임 없이 물리 한계까지 끌어올리는 전용 추론 엔진입니다.
 
 ---
 
@@ -52,10 +50,6 @@
 
 ---
 
-## 자매 프로젝트
-
-- **돌쇠엔진 (`DS_SM86`)** — Muse-Glimmer / Qwen4 / Hy4.1: [`Felix-lee86/DS_SM86`](https://github.com/Felix-lee86/DS_SM86)
-
 ## 라이선스
 
-본 프로젝트는 `Apache-2.0` 라이선스 기반의 자매 엔진 `DS_SM86`을 계승합니다.
+본 프로젝트는 [`LICENSE`](LICENSE)를 따릅니다.

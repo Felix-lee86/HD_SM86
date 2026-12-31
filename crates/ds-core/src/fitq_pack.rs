@@ -1587,7 +1587,7 @@ mod tests {
             "activation_route": "a8",
             "model": {
                 "config_sha256": hex32('0').replace('0', "a"),
-                "model_type": "muse_glimmer"
+                "model_type": "gemma4"
             },
             "names": {
                 "embedding": "embed_tokens.weight",
@@ -1605,7 +1605,7 @@ mod tests {
                 "linear": "t4",
                 "target": {
                     "config_sha256": config,
-                    "model_type": "muse_glimmer"
+                    "model_type": "gemma4"
                 }
             },
             "names": {
@@ -1658,7 +1658,7 @@ mod tests {
         assert_eq!(f.header().format, "FITQ");
         assert_eq!(f.header().version, 1);
         assert_eq!(f.header().snapshot.as_deref(), Some("1.0"));
-        assert_eq!(f.header().model_type.as_deref(), Some("muse_glimmer"));
+        assert_eq!(f.header().model_type.as_deref(), Some("gemma4"));
         assert_eq!(
             f.header().config_sha256.as_deref(),
             Some(hex32('a').as_str())
@@ -1752,7 +1752,7 @@ mod tests {
         let t = FitqFile::open(&tp).unwrap();
         let d_ok = FitqFile::open(&op).unwrap();
         let d_bad = FitqFile::open(&bp).unwrap();
-        assert_eq!(d_ok.model_type(), Some("muse_glimmer"));
+        assert_eq!(d_ok.model_type(), Some("gemma4"));
         verify_drafter_pairing(&t, &d_ok).unwrap();
         let err = verify_drafter_pairing(&t, &d_bad).unwrap_err();
         match err {
@@ -1771,13 +1771,13 @@ mod tests {
     #[test]
     fn fitq_real_files_parse_and_pair_when_present() {
         let base = Path::new("/projects/models/fitq");
-        let target_path = base.join("Muse-Glimmer-1.5-30B-FITQ-t4/model.fitq");
+        let target_path = base.join("Gemma4-26B-FITQ-t4/model.fitq");
         if !target_path.exists() {
             return;
         }
         let target = FitqFile::open(&target_path).unwrap();
         assert_eq!(target.header().version, 1);
-        assert_eq!(target.header().model_type.as_deref(), Some("muse_glimmer"));
+        assert_eq!(target.header().model_type.as_deref(), Some("gemma4"));
         assert_eq!(
             target.header().config_sha256.as_deref(),
             Some("31b40c168a3f00c9ad4c4c480733b3329a11223fdd50b95d286350b3098cb30e")
@@ -1796,8 +1796,8 @@ mod tests {
         assert_eq!(target.read_tensor_bytes("HEAD.in.lm_head").unwrap().len(), 832);
 
         for rel in [
-            "Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2/drafter.fitq",
-            "Muse-Glimmer-1.5-30B-DFlash2-FITQ-t4/drafter.fitq",
+            "Gemma4-26B-DFlash2-FITQ-t2/drafter.fitq",
+            "Gemma4-26B-DFlash2-FITQ-t4/drafter.fitq",
         ] {
             let dp = base.join(rel);
             let d = FitqFile::open(&dp).unwrap();
@@ -1808,7 +1808,7 @@ mod tests {
                     .as_ref()
                     .and_then(|x| x.target.as_ref())
                     .map(|t| t.model_type.as_str()),
-                Some("muse_glimmer")
+                Some("gemma4")
             );
             verify_drafter_pairing(&target, &d).unwrap();
             d.verify_weights_sha256().unwrap();
@@ -1845,7 +1845,7 @@ mod tests {
         }
         let bad_target = FitqFile::open(&bad_path).unwrap();
         let d_t2 = FitqFile::open(
-            base.join("Muse-Glimmer-1.5-30B-DFlash2-FITQ-t2/drafter.fitq"),
+            base.join("Gemma4-26B-DFlash2-FITQ-t2/drafter.fitq"),
         )
         .unwrap();
         let err = verify_drafter_pairing(&bad_target, &d_t2).unwrap_err();

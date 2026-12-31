@@ -1375,7 +1375,7 @@ pub struct CudaGraphExec<'a> {
 
 // SAFETY: `CudaGraphExec`는 CUDA 그래프 실행 핸들의 단일 소유자이며, 실제
 // `cuGraphLaunch` 호출은 항상 실행 스레드가 Primary Context를 바인딩한 뒤
-// `&self`로 직렬 수행한다(동시 접근 없음). `MuseGpuSession::capture_graph`와
+// `&self`로 직렬 수행한다(동시 접근 없음). 그래프 캡처와
 // 동일한 소유 이동 전제로 스레드 간 전달을 허용한다.
 unsafe impl Send for CudaGraphExec<'_> {}
 
@@ -1405,10 +1405,10 @@ mod tests {
 
     #[test]
     fn missing_driver_returns_driver_unavailable() {
-        let result = CudaDriver::load_from("__ds_sm86_cuda_driver_missing__");
+        let result = CudaDriver::load_from("__hd_sm86_cuda_driver_missing__");
         match result {
             Err(CudaError::DriverUnavailable(msg)) => {
-                assert!(msg.contains("__ds_sm86_cuda_driver_missing__"));
+                assert!(msg.contains("__hd_sm86_cuda_driver_missing__"));
             }
             Err(other) => panic!("DriverUnavailable 기대, 실제: {other:?}"),
             Ok(_) => panic!("존재하지 않는 라이브러리가 로드됨"),

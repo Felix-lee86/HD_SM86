@@ -4,7 +4,7 @@
 //! 1. `DS_CUBIN_DIR`가 설정되면 NVCC 없이 해당 디렉터리의 `<stem>.cubin`을 사용한다
 //!    (하나라도 누락/빈 파일이면 목록을 출력하며 빌드 실패).
 //! 2. 아니면 `nvcc -O3 -arch=sm_86 -cubin`으로 컴파일한다(모듈별 병렬).
-//! 3. 둘 다 불가하면 경고 후 mock 모드(`DS_SM86_CUBIN_MOCK=1`)로 통과한다
+//! 3. 둘 다 불가하면 경고 후 mock 모드(`HD_SM86_CUBIN_MOCK=1`)로 통과한다
 //!    (로컬 개발 PC `cargo check`/`cargo test` 허용).
 //!
 //! 준비된 cubin은 `OUT_DIR/embedded_cubins.rs`에 `include_bytes!`로 내장되어
@@ -18,36 +18,11 @@ use std::process::Command;
 #[path = "src/cubin_dir.rs"]
 mod cubin_dir;
 
-fn build_avx2(out: &Path) {
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux")
-        || std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64")
-    {
-        return;
-    }
-    println!("cargo:rerun-if-changed=csrc/hy41_avx2.c");
-    println!("cargo:rerun-if-env-changed=CC");
-    println!("cargo:rerun-if-env-changed=AR");
-    let obj = out.join("hy41_avx2.o");
-    let status = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
-        .args(["-O3", "-mavx2", "-mfma", "-mf16c", "-std=c99", "-Wall", "-Wextra",
-               "-Werror", "-c", "csrc/hy41_avx2.c", "-o"])
-        .arg(&obj).status().expect("Hy41 C 컴파일러 실행 실패");
-    assert!(status.success(), "Hy41 AVX2 컴파일 실패");
-    let status = Command::new(std::env::var_os("AR").unwrap_or_else(|| "ar".into()))
-        .arg("crs").arg(out.join("libhy41_avx2.a")).arg(obj)
-        .status().expect("Hy41 ar 실행 실패");
-    assert!(status.success(), "Hy41 AVX2 정적 라이브러리 생성 실패");
-    println!("cargo:rustc-link-search=native={}", out.display());
-    println!("cargo:rustc-link-lib=static=hy41_avx2");
-    println!("cargo:rustc-link-lib=m");
-}
-
 fn main() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let kernel_dir = manifest_dir.join("../../kernels/sm86");
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
 
-    build_avx2(&out_dir);
     println!("cargo:rerun-if-changed={}", kernel_dir.display());
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=DS_CUBIN_DIR");
@@ -60,10 +35,6 @@ fn main() {
         );
         finish_mock(&out_dir);
         return;
-    }
-    // 전체 .cu 자동 수집을 유지하되, 부분 복사로 Hy41 모듈이 빠지면 빌드 단계에서 알린다.
-    for source in ["hy41_mla_sm86.cu", "hy41_indexer_sm86.cu", "hy41_moe_sm86.cu"] {
-        assert!(cu_files.contains(&kernel_dir.join(source)), "필수 커널 누락: {source}");
     }
     let stems: Vec<String> = cu_files
         .iter()
@@ -91,7 +62,7 @@ fn main() {
     let mut embedded = String::from("pub static EMBEDDED_CUBINS: &[(&str, &[u8])] = &[\n");
     for (stem, cubin) in &built {
         println!(
-            "cargo:rustc-env=DS_SM86_CUBIN_{}={}",
+            "cargo:rustc-env=HD_SM86_CUBIN_{}={}",
             stem.to_uppercase(),
             cubin.display()
         );
@@ -107,8 +78,8 @@ fn main() {
     }
     embedded.push_str("];\n");
     write_embedded(&out_dir, &embedded);
-    println!("cargo:rustc-env=DS_SM86_CUBIN_MOCK=0");
-    println!("cargo:rustc-env=DS_SM86_CUBIN_MANIFEST={manifest}");
+    println!("cargo:rustc-env=HD_SM86_CUBIN_MOCK=0");
+    println!("cargo:rustc-env=HD_SM86_CUBIN_MANIFEST={manifest}");
 }
 
 fn finish_mock(out_dir: &Path) {
@@ -116,8 +87,8 @@ fn finish_mock(out_dir: &Path) {
         out_dir,
         "pub static EMBEDDED_CUBINS: &[(&str, &[u8])] = &[];\n",
     );
-    println!("cargo:rustc-env=DS_SM86_CUBIN_MOCK=1");
-    println!("cargo:rustc-env=DS_SM86_CUBIN_MANIFEST=");
+    println!("cargo:rustc-env=HD_SM86_CUBIN_MOCK=1");
+    println!("cargo:rustc-env=HD_SM86_CUBIN_MANIFEST=");
 }
 
 fn write_embedded(out_dir: &Path, body: &str) {

@@ -4,9 +4,6 @@
 //! 신규 모델 등록은 아래 `registry!` 호출에 1줄만 추가한다.
 
 pub mod gemma4;
-pub mod hy41;
-pub mod muse_glimmer;
-pub mod qwen4;
 
 #[macro_export]
 macro_rules! registry {
@@ -77,9 +74,6 @@ macro_rules! registry {
 }
 
 crate::registry! {
-    Muse => muse_glimmer,
-    Qwen4 => qwen4,
-    Hy41 => hy41,
     Gemma4 => gemma4,
 }
 
@@ -87,21 +81,10 @@ use std::path::{Path, PathBuf};
 
 use ds_core::fitq2_pack::{detect_fitq_format, Fitq2Manifest, FitqFormatVersion};
 
-/// `model_type` 문자열을 [`ModelKind`]로 매핑한다(`hy_v4_flash`/`hy41*` → `Hy41`,
-/// `qwen4*` → `Qwen4`, `muse*` → `Muse`, `gemma4*`(`gemma4`·`gemma4_text`·`gemma4_unified`) → `Gemma4`).
+/// `model_type` 문자열을 [`ModelKind`]로 매핑한다(`gemma4*`만 지원).
 pub fn model_kind_from_model_type(model_type: &str) -> Option<ModelKind> {
     let lower = model_type.trim().to_ascii_lowercase();
-    if lower.contains("hy_v4_flash") || lower.starts_with("hy41") {
-        Some(ModelKind::Hy41)
-    } else if lower.starts_with("qwen4") {
-        Some(ModelKind::Qwen4)
-    } else if lower.starts_with("muse") {
-        Some(ModelKind::Muse)
-    } else if lower.starts_with("gemma4") {
-        Some(ModelKind::Gemma4)
-    } else {
-        None
-    }
+    lower.starts_with("gemma4").then_some(ModelKind::Gemma4)
 }
 
 /// 경로가 FITQ 2.0 체크포인트 디렉토리(`fitq_manifest.json` 포함) 또는
@@ -130,81 +113,6 @@ pub fn detect_fitq_version(path: &Path) -> u32 {
         return 2;
     }
     1
-}
-
-/// FITQ 2.0 디렉토리에서 비전 텐서만 담은 샤드(인덱스, 파일 경로, 양자화 포함 여부)를 찾는다.
-fn find_fitq2_vision_shard_info(dir: &Path, v: &serde_json::Value) -> Option<(PathBuf, bool)> {
-    let shards = v.get("meta")?.get("shards")?.as_array()?;
-    let tensors = v.get("tensors")?.as_object()?;
-    shards.iter().enumerate().find_map(|(i, sh)| {
-        let mut any = false;
-        let mut has_non_exact = false;
-        for (name, t) in tensors.iter() {
-            if t.get("shard").and_then(serde_json::Value::as_u64) != Some(i as u64) {
-                continue;
-            }
-            any = true;
-            let is_vis = t.get("role").and_then(serde_json::Value::as_str) == Some("vision")
-                || ds_cuda::is_muse_vision_tensor(name);
-            if !is_vis {
-                return None;
-            }
-            if matches!(t.get("kind").and_then(serde_json::Value::as_str), Some(k) if k != "exact") {
-                has_non_exact = true;
-            }
-        }
-        if !any {
-            return None;
-        }
-        let p = dir.join(sh.get("file")?.as_str()?);
-        p.is_file().then_some((p, has_non_exact))
-    })
-}
-
-/// FITQ 2.0 디렉토리에서 비전 로더 입력 경로를 찾는다.
-/// - 모든 비전 텐서가 `exact` BF16이면 해당 `.safetensors` 샤드 경로를 반환한다.
-/// - `packed`(`fq6` 등) 비전 텐서가 포함되면 `fitq_manifest.json` 경로를 반환해 온디맨드 역양자화 로더를 사용한다.
-pub fn fitq2_vision_shard(dir: &Path) -> Option<PathBuf> {
-    let manifest_path = dir.join("fitq_manifest.json");
-    let raw = std::fs::read(&manifest_path).ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
-    let (shard_path, has_non_exact) = find_fitq2_vision_shard_info(dir, &v)?;
-    if has_non_exact {
-        Some(manifest_path)
-    } else {
-        Some(shard_path)
-    }
-}
-
-/// FITQ 2.0 Muse의 텍스트 상주 VRAM 가중치 추정(바이트): 샤드 합 − 비전 샤드 − (exact BF16 head면) 호스트 임베딩.
-/// 24 GB 기동 전에 프리필 행·Near KV 기본값을 정하는 데 쓴다.
-pub fn fitq2_muse_resident_bytes(dir: &Path) -> Option<u64> {
-    let raw = std::fs::read(dir.join("fitq_manifest.json")).ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
-    let meta = v.get("meta")?;
-    let total: u64 = meta
-        .get("shards")?
-        .as_array()?
-        .iter()
-        .filter_map(|s| s.get("bytes").and_then(serde_json::Value::as_u64))
-        .sum();
-    let vision = find_fitq2_vision_shard_info(dir, &v)
-        .and_then(|(p, _)| std::fs::metadata(p).ok())
-        .map_or(0, |m| m.len());
-    let tensors = v.get("tensors")?.as_object()?;
-    let exact_bf16_bytes = |name: &str| -> Option<u64> {
-        let t = tensors.get(name)?;
-        (t.get("kind")?.as_str()? == "exact" && t.get("dtype")?.as_str()? == "BF16").then(|| {
-            t.get("shape")
-                .and_then(serde_json::Value::as_array)
-                .map_or(0, |s| s.iter().filter_map(serde_json::Value::as_u64).product::<u64>() * 2)
-        })
-    };
-    let names = meta.get("names")?;
-    let head = names.get("head")?.as_str()?;
-    let embed = names.get("embedding")?.as_str()?;
-    let host_embed = exact_bf16_bytes(head).map_or(0, |_| exact_bf16_bytes(embed).unwrap_or(0));
-    Some(total.saturating_sub(vision).saturating_sub(host_embed))
 }
 
 /// FITQ 2.0 `fitq_manifest.json`의 `Fitq2Manifest::model_type()`으로 아키텍처를 판별한다.
@@ -272,80 +180,43 @@ pub fn detect_model_kind_from_fitq1_header(fitq_path: &Path) -> Option<ModelKind
 }
 
 /// 모델 경로에서 `(ModelKind, fitq_version)`을 100% 자동 판별한다.
-///
-/// 우선순위:
-/// 1. FITQ 2.0(`fitq_manifest.json`) → `Fitq2Manifest::model_type()` (`fitq_version = 2`)
-/// 2. FITQ 1.0(`*.fitq` / `model.fitq`) → 헤더 `"model_type"` (`fitq_version = 1`)
-/// 3. `config.json` / `meta.toml` / 경로명 폴백 (`config.json`의 `model_type` 포함)
 pub fn detect_model_kind_and_fitq_version(model_path: Option<&str>) -> (ModelKind, u32) {
     let Some(raw) = model_path.filter(|s| !s.trim().is_empty()) else {
-        return (ModelKind::Muse, 1);
+        return (ModelKind::Gemma4, 1);
     };
     let path = Path::new(raw);
     let fitq_version = detect_fitq_version(path);
 
-    // 1차(정본): FITQ 2.0 manifest
     if fitq_version == 2 {
         if let Some(kind) = detect_model_kind_from_fitq2_manifest(path) {
             return (kind, 2);
         }
     }
 
-    // 2차(정본): FITQ 1.0 바이너리 헤더
     if let Some(fitq1) = resolve_fitq1_file(path, "model.fitq") {
         if let Some(kind) = detect_model_kind_from_fitq1_header(&fitq1) {
             return (kind, fitq_version);
         }
     }
 
-    // 3차 폴백: config.json / meta.toml / 경로명
     let dir = if path.is_file() {
         ds_core::paths::parent_or_cwd(path).unwrap_or(path)
     } else {
         path
     };
-    // Gemma 4는 HF config.json의 최상위 `model_type`(gemma4/gemma4_unified)로 폴더명과 무관하게 판별한다.
     let config_kind = std::fs::read_to_string(dir.join("config.json"))
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| v.get("model_type").and_then(serde_json::Value::as_str).map(str::to_string))
+        .and_then(|v| {
+            v.get("model_type")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
         .and_then(|mt| model_kind_from_model_type(&mt));
     if config_kind == Some(ModelKind::Gemma4) {
         return (ModelKind::Gemma4, fitq_version);
     }
-    let mut is_hy41 = raw.to_ascii_lowercase().contains("hy_v4_flash")
-        || raw.to_ascii_lowercase().contains("hy41")
-        || dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| {
-                let lower = s.to_ascii_lowercase();
-                lower.contains("hy_v4_flash") || lower.contains("hy41")
-            });
-    let mut is_qwen4 = raw.to_ascii_lowercase().contains("qwen4")
-        || dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.to_ascii_lowercase().contains("qwen4"));
-    for name in ["config.json", "meta.toml"] {
-        if let Ok(text) = std::fs::read_to_string(dir.join(name)) {
-            let lower = text.to_ascii_lowercase();
-            if lower.contains("hy_v4_flash") || lower.contains("hy41") {
-                is_hy41 = true;
-            }
-            if lower.contains("qwen4") {
-                is_qwen4 = true;
-            }
-        }
-    }
-    let kind = if is_hy41 {
-        ModelKind::Hy41
-    } else if is_qwen4 {
-        ModelKind::Qwen4
-    } else {
-        ModelKind::Muse
-    };
-    (kind, fitq_version)
+    (ModelKind::Gemma4, fitq_version)
 }
 
 #[cfg(test)]
@@ -432,46 +303,19 @@ mod format_detect_tests {
     }
 
     #[test]
-    fn detects_fitq2_qwen4_and_muse_regardless_of_dir_name() {
-        let dir_q = make_temp_dir("neutral_a");
-        write_valid_fitq2_manifest(&dir_q, "qwen4_moe");
-        let (kind_q, ver_q) = detect_model_kind_and_fitq_version(dir_q.to_str());
-        assert_eq!(kind_q, ModelKind::Qwen4);
-        assert_eq!(ver_q, 2);
-
-        // fitq_manifest.json 파일 직접 지정도 동일 감지
-        let manifest_file = dir_q.join("fitq_manifest.json");
-        let (kind_qf, ver_qf) = detect_model_kind_and_fitq_version(manifest_file.to_str());
-        assert_eq!(kind_qf, ModelKind::Qwen4);
-        assert_eq!(ver_qf, 2);
-
-        let dir_m = make_temp_dir("neutral_b");
-        write_valid_fitq2_manifest(&dir_m, "muse_glimmer");
-        let (kind_m, ver_m) = detect_model_kind_and_fitq_version(dir_m.to_str());
-        assert_eq!(kind_m, ModelKind::Muse);
-        assert_eq!(ver_m, 2);
-
-        // config.json 폴백 유지(FITQ2 manifest에 model_type 없어도 config.json으로 분기)
-        let dir_fb = make_temp_dir("neutral_c");
-        std::fs::write(
-            dir_fb.join("fitq_manifest.json"),
-            r#"{"format":"fitq","version":2,"meta":{}}"#,
-        )
-        .unwrap();
-        std::fs::write(dir_fb.join("config.json"), r#"{"model_type":"qwen4_moe"}"#).unwrap();
-        let (kind_fb, ver_fb) = detect_model_kind_and_fitq_version(dir_fb.to_str());
-        assert_eq!(kind_fb, ModelKind::Qwen4);
-        assert_eq!(ver_fb, 2);
-
-        let _ = std::fs::remove_dir_all(&dir_q);
-        let _ = std::fs::remove_dir_all(&dir_m);
-        let _ = std::fs::remove_dir_all(&dir_fb);
+    fn detects_fitq2_gemma4_regardless_of_dir_name() {
+        let dir = make_temp_dir("neutral_g4");
+        write_valid_fitq2_manifest(&dir, "gemma4");
+        let (kind, ver) = detect_model_kind_and_fitq_version(dir.to_str());
+        assert_eq!(kind, ModelKind::Gemma4);
+        assert_eq!(ver, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn detects_fitq1_version_and_none_default() {
         let (kind_none, ver_none) = detect_model_kind_and_fitq_version(None);
-        assert_eq!(kind_none, ModelKind::Muse);
+        assert_eq!(kind_none, ModelKind::Gemma4);
         assert_eq!(ver_none, 1);
 
         let dir_v1 = make_temp_dir("v1_model");
@@ -482,56 +326,9 @@ mod format_detect_tests {
     }
 
     #[test]
-    fn fitq2_vision_shard_finds_vision_only_shard() {
-        let dir = make_temp_dir("vision_shard");
-        std::fs::create_dir_all(&dir).unwrap();
-        let manifest = json!({
-            "format": "FITQ", "version": 2,
-            "meta": {"shards": [
-                {"file": "model-00001-of-00002.safetensors"},
-                {"file": "model-00002-of-00002.safetensors"}
-            ]},
-            "tensors": {
-                "model.language_model.layers.0.self_attn.q_proj.weight": {"shard": 0},
-                "lm_head.weight": {"shard": 0},
-                "model.vision_tower.patch_embedder.patch_embedding.weight": {"shard": 1},
-                "model.vision_projection.weight": {"shard": 1}
-            }
-        });
-        std::fs::write(dir.join("fitq_manifest.json"), manifest.to_string()).unwrap();
-        std::fs::write(dir.join("model-00001-of-00002.safetensors"), b"x").unwrap();
-        assert_eq!(fitq2_vision_shard(&dir), None, "비전 샤드 파일 부재 시 None");
-        std::fs::write(dir.join("model-00002-of-00002.safetensors"), b"x").unwrap();
-        assert_eq!(
-            fitq2_vision_shard(&dir),
-            Some(dir.join("model-00002-of-00002.safetensors"))
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn fitq2_muse_resident_bytes_excludes_vision_and_host_embed() {
-        let dir = make_temp_dir("resident");
-        std::fs::create_dir_all(&dir).unwrap();
-        let manifest = json!({
-            "format": "FITQ", "version": 2,
-            "meta": {
-                "names": {"embedding": "model.language_model.embed_tokens.weight", "head": "lm_head.weight"},
-                "shards": [
-                    {"file": "a.safetensors", "bytes": 1000},
-                    {"file": "b.safetensors", "bytes": 300}
-                ]
-            },
-            "tensors": {
-                "model.language_model.embed_tokens.weight": {"kind": "exact", "dtype": "BF16", "shape": [10, 8], "shard": 0},
-                "lm_head.weight": {"kind": "exact", "dtype": "BF16", "shape": [10, 8], "shard": 0},
-                "model.vision_projection.weight": {"kind": "exact", "dtype": "BF16", "shape": [4], "shard": 1}
-            }
-        });
-        std::fs::write(dir.join("fitq_manifest.json"), manifest.to_string()).unwrap();
-        std::fs::write(dir.join("b.safetensors"), vec![0u8; 300]).unwrap();
-        // 1000 + 300 − 비전 300 − 호스트 임베딩 10·8·2(=160) = 840
-        assert_eq!(fitq2_muse_resident_bytes(&dir), Some(840));
-        let _ = std::fs::remove_dir_all(&dir);
+    fn registry_has_only_gemma4() {
+        assert_eq!(ModelKind::from_arch_id("Gemma4"), Some(ModelKind::Gemma4));
+        assert_eq!(ModelKind::from_arch_id("Unknown"), None);
+        assert_eq!(ModelKind::PLUGIN_MODULES, &["gemma4"]);
     }
 }

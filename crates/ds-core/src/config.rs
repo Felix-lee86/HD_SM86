@@ -30,12 +30,6 @@ pub struct EngineConfig {
     /// VRAM 상주 KV 길이(토큰).
     #[serde(default = "default_kv_resident")]
     pub kv_resident: usize,
-    /// LEGO-KV exact 모드.
-    #[serde(default = "default_true")]
-    pub lego_kv_exact: bool,
-    /// LEGO-KV approx 모드.
-    #[serde(default)]
-    pub lego_kv_approx: bool,
     /// 스펙추레이티브 검증 윈도우 크기.
     #[serde(default = "default_spec_window")]
     pub spec_window: usize,
@@ -59,9 +53,6 @@ fn default_max_context() -> usize {
 fn default_kv_resident() -> usize {
     32_768
 }
-fn default_true() -> bool {
-    true
-}
 fn default_spec_window() -> usize {
     16
 }
@@ -77,8 +68,6 @@ impl Default for EngineConfig {
             max_context: default_max_context(),
             max_prompt_tokens: None,
             kv_resident: default_kv_resident(),
-            lego_kv_exact: true,
-            lego_kv_approx: false,
             spec_window: default_spec_window(),
             gpu_uuid: None,
             vram_limit_mib: DEFAULT_VRAM_LIMIT_MIB,
@@ -137,12 +126,6 @@ impl EngineConfig {
         if let Some(v) = env("DS_KV_RESIDENT") {
             self.kv_resident = parse_env("DS_KV_RESIDENT", &v)?;
         }
-        if let Some(v) = env("DS_LEGO_KV_EXACT") {
-            self.lego_kv_exact = parse_env("DS_LEGO_KV_EXACT", &v)?;
-        }
-        if let Some(v) = env("DS_LEGO_KV_APPROX") {
-            self.lego_kv_approx = parse_env("DS_LEGO_KV_APPROX", &v)?;
-        }
         if let Some(v) = env("DS_SPEC_WINDOW") {
             self.spec_window = parse_env("DS_SPEC_WINDOW", &v)?;
         }
@@ -177,8 +160,6 @@ mod tests {
         assert_eq!(cfg.bind_addr, "0.0.0.0:8096");
         assert_eq!(cfg.max_context, 1_048_576);
         assert_eq!(cfg.kv_resident, 32_768);
-        assert!(cfg.lego_kv_exact);
-        assert!(!cfg.lego_kv_approx);
         assert_eq!(cfg.spec_window, 16);
         assert_eq!(cfg.gpu_uuid, None);
         assert_eq!(cfg.vram_limit_mib, 22_500);
@@ -191,24 +172,20 @@ mod tests {
     fn toml_overrides() {
         let cfg = EngineConfig::from_toml_str(
             r#"
-            model_path = "models/muse.ds86"
+            model_path = "models/gemma4.fitq"
             bind_addr = "127.0.0.1:9000"
             max_context = 65536
             kv_resident = 8192
-            lego_kv_exact = false
-            lego_kv_approx = true
             spec_window = 8
             gpu_uuid = "GPU-1234"
             vram_limit_mib = 20000
             "#,
         )
         .unwrap();
-        assert_eq!(cfg.model_path.as_deref(), Some("models/muse.ds86"));
+        assert_eq!(cfg.model_path.as_deref(), Some("models/gemma4.fitq"));
         assert_eq!(cfg.bind_addr, "127.0.0.1:9000");
         assert_eq!(cfg.max_context, 65_536);
         assert_eq!(cfg.kv_resident, 8_192);
-        assert!(!cfg.lego_kv_exact);
-        assert!(cfg.lego_kv_approx);
         assert_eq!(cfg.spec_window, 8);
         assert_eq!(cfg.gpu_uuid.as_deref(), Some("GPU-1234"));
         assert_eq!(cfg.vram_limit_mib, 20_000);

@@ -16,7 +16,7 @@ def req(body):
         raise RuntimeError(f'HTTP {e.code}: {e.read().decode()}') from e
 
 def chat(messages, **kwargs):
-    return json.loads(req({'model':'muse-glimmer-1.5','messages':messages, **kwargs}))
+    return json.loads(req({'model':'gemma-4','messages':messages, **kwargs}))
 
 def run(name, fn):
     print('\n###', name, flush=True)
@@ -53,7 +53,7 @@ def stop():
 
 def tools(stream):
     messages = [{'role':'user','content':'서울 오늘 날씨 알려줘'}]
-    raw = req({'model':'muse-glimmer-1.5','messages':messages,'tools':TOOLS,'tool_choice':'auto','reasoning_effort':'low','max_tokens':800,'stream':stream,'stream_options':{'include_usage':True}})
+    raw = req({'model':'gemma-4','messages':messages,'tools':TOOLS,'tool_choice':'auto','reasoning_effort':'low','max_tokens':800,'stream':stream,'stream_options':{'include_usage':True}})
     print('1턴 원문:', raw, flush=True)
     if stream:
         chunks = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith('data: ') and line[6:] != '[DONE]']
@@ -79,7 +79,7 @@ def tools(stream):
     assert call['function']['name'] == 'get_weather'
     assert '서울' in json.dumps(json.loads(call['function']['arguments']), ensure_ascii=False)
     messages.extend([msg, {'role':'tool','tool_call_id':call['id'],'content':'서울 맑음 22도'}])
-    raw2 = req({'model':'muse-glimmer-1.5','messages':messages,'tools':TOOLS,'reasoning_effort':'low','max_tokens':800,'stream':stream})
+    raw2 = req({'model':'gemma-4','messages':messages,'tools':TOOLS,'reasoning_effort':'low','max_tokens':800,'stream':stream})
     print('2턴 원문:', raw2, flush=True)
     if stream:
         chunks = [json.loads(line[6:]) for line in raw2.splitlines() if line.startswith('data: ') and line[6:] != '[DONE]']

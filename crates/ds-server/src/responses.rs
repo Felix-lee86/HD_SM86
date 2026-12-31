@@ -19,7 +19,7 @@ use ds_models::CompletionStats;
 use serde_json::{json, Value};
 
 use crate::{
-    chat_template_for, json_error, now_secs, parse_body, parse_content_for_kind, parse_max_tokens,
+    json_error, now_secs, parse_body, parse_content_for_kind, parse_max_tokens,
     parse_penalties, parse_sampler_config, parse_stop, prompt_tokens, spawn_streaming_response,
     sse_response, stats_json, AppState, ContentStopFilter, OutputParser,
 };
@@ -186,7 +186,7 @@ fn parse_responses_tools(req: &Value) -> Result<(Vec<Value>, Option<Value>), Res
 
 pub(crate) fn parse_responses_input(
     req: &Value,
-    body: &[u8],
+    _body: &[u8],
     vision_max_tokens: Option<usize>,
     model_kind: ModelKind,
 ) -> Result<Vec<ChatMessage>, Response> {
@@ -308,11 +308,6 @@ pub(crate) fn parse_responses_input(
         first.tool_choice = tool_choice;
         if text_format.is_some() {
             first.response_format = text_format;
-        }
-        if !first.tools.is_empty() {
-            let text = std::str::from_utf8(body).unwrap_or("");
-            first.tools_ordered =
-                ds_core::glimmer_tools::ordered_tools_from_body(text, &first.tools);
         }
     }
     Ok(out)
@@ -795,11 +790,11 @@ pub(crate) async fn openai_responses(State(state): State<AppState>, body: Bytes)
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let template = chat_template_for(state.inner.model_kind, &state.inner.tokenizer);
     let mut reasoning_text = String::new();
     let mut answer = String::new();
     let mut tool_items = Vec::new();
-    if let Some(mut parser) = OutputParser::new(template, state.inner.model_kind, reasoning, &tools) {
+    {
+        let mut parser = OutputParser::new(state.inner.model_kind, reasoning, &tools);
         let mut deltas = parser.feed(&stats.output);
         deltas.extend(parser.finish());
         for delta in deltas {
@@ -822,8 +817,6 @@ pub(crate) async fn openai_responses(State(state): State<AppState>, body: Bytes)
                 }
             }
         }
-    } else {
-        answer = stats.output.clone();
     }
     let mut filter = ContentStopFilter::new(stops);
     let mut visible = filter.push(&answer);

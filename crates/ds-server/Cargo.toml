@@ -3,7 +3,7 @@ name = "ds-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/Felix-lee86/DS_SM86"
+repository = "https://github.com/Felix-lee86/HD_SM86"
 
 [dependencies]
 ds-core.workspace = true
@@ -14,3 +14,6 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time",
 tokio-stream = "0.1"
 rust-embed = "8"
 serde_json = "1"
+
+[dev-dependencies]
+ds-models = { workspace = true, features = ["test-support"] }

@@ -1,6 +1,6 @@
 //! Qwen4 FITQ GPU 커널 호스트 래퍼(`kernels/sm86/qwen4_fitq_sm86.cu`).
 //!
-//! Muse-Glimmer 경로(`muse_gpu_exec`, `KernelId`/`KERNEL_SPECS`)와 완전히 분리되어
+//! Gemma-4 공용 선형 투영 경로와 함께 동작하도록
 //! `embedded_cubin("qwen4_fitq_sm86")`로 독립 로드한다.
 //!
 //! 회전 기저 GEMV 항등식(가중치 역회전 0회):
@@ -15,6 +15,8 @@ use crate::qwen4_fitq_ref::FitqTier;
 
 /// `kernels/sm86/qwen4_fitq_sm86.cu` 내장 cubin 이름.
 pub const QWEN4_CUBIN_STEM: &str = "qwen4_fitq_sm86";
+/// 청크 프리필 커널 cubin 이름(`kernels/sm86/qwen4_prefill_sm86.cu`, Gemma-4 배치 프리필이 로드).
+pub const QWEN4_PREFILL_STEM: &str = "qwen4_prefill_sm86";
 /// 커널의 다중 행(M) 청크 크기(`_m4` 변형).
 pub const QWEN4_M_CHUNK: usize = 4;
 

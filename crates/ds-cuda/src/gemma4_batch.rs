@@ -3,7 +3,7 @@ use super::*;
 use crate::gemma4_kernels::Gemma4LaunchPlan;
 use crate::gemma4_layout::Gemma4KvSlotLayout;
 use crate::gemma4_weights::Gemma4MlpGpu;
-use crate::qwen4_chunk_prefill::QWEN4_PREFILL_STEM;
+use crate::qwen4_fitq_gpu::QWEN4_PREFILL_STEM;
 use crate::qwen4_cublas::CublasF16;
 use crate::qwen4_gpu_exec::kargs;
 

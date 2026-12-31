@@ -1,7 +1,7 @@
 //! 엔진 공용 FITQ 2.0 GPU 가중치 아레나 · 호스트 테이블 · MoE `ExpertSoA` 로더.
 //!
-//! Qwen4 · Muse · DFlash2 · Vision이 공유하는 단일 FITQ 2.0 적재 계층이다.
-//! 기존 FITQ 1.0(`fitq_weights.rs`, `qwen4_weights.rs`)과 완전히 격리되어 있으며,
+//! Gemma-4와 드래프터가 공유하는 단일 FITQ 2.0 적재 계층이다.
+//! 기존 FITQ 1.0(`fitq_weights.rs`)과 완전히 격리되어 있으며,
 //! SM86 CUDA 커널(`kernels/sm86/fitq2_sm86.{cuh,cu}`)과 아래 공유 ABI 계약을 정확히 맞춘다:
 //!
 //! - 코드 ID(`u32`): `0=fq0p5 .. 14=fq6`, `15=plain8`.

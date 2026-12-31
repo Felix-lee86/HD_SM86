@@ -512,13 +512,13 @@ extern "C" __global__ void __launch_bounds__(256) fitq2_pf_dense_packed_kernel(
 
 // 같은 본문·같은 누산 순서(비트 동일)의 SM당 2블록 판(레지스터 ≤128, SMEM 48 KiB×2).
 // 1블록/SM에서는 언팩(ALU) 단계와 MMA 단계가 __syncthreads로 직렬화되지만, 2블록이면 서로 다른 블록의
-// 언팩과 MMA가 겹친다(텐서·정수 파이프 동시 사용). Hy41 대배치 프리필 전용 진입점.
+// 언팩과 MMA가 겹친다(텐서·정수 파이프 동시 사용). 대배치 프리필 전용 진입점.
 extern "C" __global__ void __launch_bounds__(256, 2) fitq2_pf_dense_packed_b2_kernel(
     const void* w, const float* rows, const u32* signs, const int8_t* a,
     const float* scales, const int* sums, float* y, u32 N, u32 K, u32 M,
     u32 code, float unit, u32 rot) {
     __shared__ uint4 buf[2*fq2p::STAGE<64>];
-    // Hy41 코어 코드(fq4=10, fq5=12)만 특화 → 레지스터 128 이내 0 spill. 그 외 코드는 호스트가 기본 커널로 보낸다.
+    // 코어 코드(fq4=10, fq5=12)만 특화 → 레지스터 128 이내 0 spill. 그 외 코드는 호스트가 기본 커널로 보낸다.
     if (code == 10) dense_packed<10>(buf,w,rows,signs,a,scales,sums,y,N,K,M,unit,rot);
     else if (code == 12) dense_packed<12>(buf,w,rows,signs,a,scales,sums,y,N,K,M,unit,rot);
 }

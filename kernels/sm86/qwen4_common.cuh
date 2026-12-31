@@ -1,5 +1,5 @@
 // Qwen4 sm_86 커널 공통 헬퍼(헤더 전용, 자체 cubin 없음). `qwen4_fitq_sm86.cu`, `qwen4_layers_sm86.cu`가 include 한다.
-// Muse-Glimmer 커널과 이름이 겹치지 않도록 전부 `q4c_` 접두사를 쓴다.
+// 공용 커널과 이름이 겹치지 않도록 전부 `q4c_` 접두사를 쓴다.
 #pragma once
 #include <cuda_fp16.h>
 #include <stdint.h>

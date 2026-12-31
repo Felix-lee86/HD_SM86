@@ -3,7 +3,7 @@
 //! 이 모듈은 기존 FITQ 1.0(`fitq_pack.rs`) 경로와 완전히 격리된 신규 모듈이다.
 //! `fitq2_FORMAT.md`의 상수·수식·알고리즘을 1비트 오차 없이 그대로 구현하며,
 //! Phase 0에서는 CPU 규범 참조 경로와 스펙 적합성 테스트만 제공한다.
-//! CUDA 커널(`qwen4_fitq2_sm86.cu`)과 런타임 연동은 Phase 1/2에서 이 모듈을 계약으로 사용한다.
+//! CUDA 커널(`fitq2_sm86.cu`)과 런타임 연동은 Phase 1/2에서 이 모듈을 계약으로 사용한다.
 
 use std::collections::BTreeMap;
 use std::fs::File;

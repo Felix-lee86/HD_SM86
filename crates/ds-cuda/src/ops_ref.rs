@@ -719,18 +719,4 @@ mod tests {
         assert!(neox_rope_f16_launch(0, 1, 4, 10000.0, 0).is_err());
         assert!(neox_rope_f16_launch(1, 1, 4, -1.0, 0).is_err());
     }
-
-    #[test]
-    fn cuda_kernel_source_contract_present() {
-        let src = include_str!("../../../kernels/sm86/rmsnorm_rope.cu");
-        assert!(src.contains("rmsnorm_bf16_kernel"));
-        assert!(src.contains("rmsnorm_to_i8_kernel"));
-        assert!(src.contains("neox_rope_f16_kernel"));
-        assert!(src.contains("__shfl_xor_sync"));
-        assert!(src.contains("__float2bfloat16_rn"));
-        assert!(src.contains("__float2int_rn"));
-        assert!(src.contains("127.0f"));
-        assert!(src.contains("sincosf"));
-        assert!(src.contains("pos_offset"));
-    }
 }

@@ -1,10 +1,10 @@
 //! Anthropic Messages API (`/v1/messages`) 완전 호환 계층.
 //!
 //! Claude Code · `@anthropic-ai/sdk` · `anthropic` Python SDK가 기대하는
-//! 요청/응답/SSE 스트리밍 스펙을 Muse · Qwen4 · Hy4.1 통합 `OutputParser` 위에 구현한다.
+//! 요청/응답/SSE 스트리밍 스펙을 Gemma-4 `OutputParser` 위에 구현한다.
 //!
 //! 지원 항목:
-//! - 요청: `system`(문자열/텍스트 블록 배열), `messages`(`text`/`thinking`/`tool_use`/`tool_result`/`image` base64),
+//! - 요청: `system`(문자열/텍스트 블록 배열), `messages`(`text`/`thinking`/`tool_use`/`tool_result`),
 //!   `thinking`(`enabled`+`budget_tokens`/`disabled`/`adaptive`) 및 `output_config.effort`,
 //!   `tools`(`input_schema` → OpenAI `function.parameters` 변환) + `tool_choice`(`auto`/`any`/`none`/`tool`), `stop_sequences`.
 //! - 비스트리밍 응답: `thinking` → `text` → `tool_use` 블록 배열, 정확한 `stop_reason`
@@ -28,7 +28,7 @@ use ds_models::CompletionStats;
 use serde_json::{json, Value};
 
 use crate::{
-    chat_template_for, now_secs, parse_body, parse_max_tokens, parse_penalties,
+    now_secs, parse_body, parse_max_tokens, parse_penalties,
     parse_sampler_config, prompt_tokens, spawn_streaming_response_with_stop, sse_response,
     stats_json, AppState, ContentStopFilter, OutputParser,
 };
@@ -216,76 +216,15 @@ fn parse_anthropic_system(req: &Value) -> Result<Option<String>, Response> {
 }
 
 fn decode_anthropic_image(
-    block: &Value,
-    vision_max_tokens: Option<usize>,
-    model_kind: ModelKind,
+    _block: &Value,
+    _vision_max_tokens: Option<usize>,
+    _model_kind: ModelKind,
 ) -> Result<(ChatImage, String), Response> {
-    let Some(max_tokens) = vision_max_tokens else {
-        return Err(anthropic_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "이 서버는 비전 모델이 로드되지 않아 이미지 입력을 지원하지 않습니다(vision=false)",
-        ));
-    };
-    let source = block.get("source").and_then(Value::as_object).ok_or_else(|| {
-        anthropic_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            "image.source 객체 누락",
-        )
-    })?;
-    let src_type = source.get("type").and_then(Value::as_str).unwrap_or("");
-    if src_type != "base64" {
-        return Err(anthropic_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            &format!("지원하지 않는 image.source.type: {src_type} (base64만 지원)"),
-        ));
-    }
-    let media_type = source
-        .get("media_type")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            anthropic_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "image.source.media_type 누락",
-            )
-        })?;
-    let data = source
-        .get("data")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            anthropic_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                "image.source.data 누락",
-            )
-        })?;
-    let data_url = format!("data:{media_type};base64,{data}");
-    let img = match model_kind {
-        ModelKind::Qwen4 | ModelKind::Hy41 => {
-            ds_models::vision_input::load_image_url_qwen4(&data_url, max_tokens)
-        }
-        ModelKind::Muse => ds_models::vision_input::load_image_url(&data_url, max_tokens),
-        ModelKind::Gemma4 => Err("Gemma-4 서빙은 텍스트 전용입니다(이미지 미지원)".into()),
-    }
-    .map_err(|e| {
-        anthropic_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_request_error",
-            &format!("이미지 처리 실패: {e}"),
-        )
-    })?;
-    let placeholder = if model_kind == ModelKind::Hy41 {
-        "<｜hy_image▁start:opensource｜><｜hy_image▁pad:opensource｜><｜hy_image▁end:opensource｜>"
-            .to_string()
-    } else {
-        ds_core::IMAGE_MARKER.to_string()
-    };
-    Ok((img, placeholder))
+    Err(anthropic_error(
+        StatusCode::BAD_REQUEST,
+        "invalid_request_error",
+        "Gemma-4 서빙은 텍스트 전용입니다(이미지 미지원)",
+    ))
 }
 
 fn tool_result_content_text(content: Option<&Value>) -> String {
@@ -405,7 +344,7 @@ fn parse_anthropic_tools(req: &Value) -> Result<(Vec<Value>, Option<Value>), Res
 /// Anthropic `/v1/messages` 요청의 `system` + `messages` + `tools`를 내부 `Vec<ChatMessage>`로 변환한다.
 pub(crate) fn parse_anthropic_messages(
     req: &Value,
-    body: &[u8],
+    _body: &[u8],
     vision_max_tokens: Option<usize>,
     model_kind: ModelKind,
 ) -> Result<Vec<ChatMessage>, Response> {
@@ -587,11 +526,6 @@ pub(crate) fn parse_anthropic_messages(
     if let Some(first) = out.first_mut() {
         first.tools = tools;
         first.tool_choice = tool_choice;
-        if !first.tools.is_empty() {
-            let text = std::str::from_utf8(body).unwrap_or("");
-            first.tools_ordered =
-                ds_core::glimmer_tools::ordered_tools_from_body(text, &first.tools);
-        }
     }
     Ok(out)
 }
@@ -927,11 +861,11 @@ async fn anthropic_messages_inner(State(state): State<AppState>, body: Bytes) ->
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let template = chat_template_for(state.inner.model_kind, &state.inner.tokenizer);
     let mut reasoning_text = String::new();
     let mut answer = String::new();
     let mut tool_blocks = Vec::new();
-    if let Some(mut parser) = OutputParser::new(template, state.inner.model_kind, reasoning, &tools) {
+    {
+        let mut parser = OutputParser::new(state.inner.model_kind, reasoning, &tools);
         let mut deltas = parser.feed(&stats.output);
         deltas.extend(parser.finish());
         for delta in deltas {
@@ -952,8 +886,6 @@ async fn anthropic_messages_inner(State(state): State<AppState>, body: Bytes) ->
                 }
             }
         }
-    } else {
-        answer = stats.output.clone();
     }
     let mut filter = ContentStopFilter::new(stops);
     let mut visible = filter.push(&answer);

@@ -277,7 +277,7 @@ impl CublasBf16 {
         })
     }
 
-    /// 이 핸들(라이브러리)을 공유하는 추가 cuBLAS 심볼을 조회한다(Hy41 FP32 GEMV/GEMM 1핸들 공유).
+    /// 이 핸들(라이브러리)을 공유하는 추가 cuBLAS 심볼을 조회한다(FP32 GEMV/GEMM 1핸들 공유).
     ///
     /// # Safety
     /// `T`는 `name` 심볼의 C ABI 함수 포인터 타입이어야 하며, 반환값은 `self`보다 오래 쓰면 안 된다.
@@ -410,7 +410,7 @@ impl CublasBf16 {
     }
 
     /// [`Self::gemm_bf16_row_nt`]와 같되 C의 행 stride(`ldc >= n`, 원소 단위)를 지정한다.
-    /// Muse exact BF16 LM-head(실 vocab 202,048행 → 로짓 stride 202,112)용.
+    /// exact BF16 LM-head(실 vocab 202,048행 → 로짓 stride 202,112)용.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn gemm_bf16_row_nt_ldc(
         &self,
@@ -579,7 +579,7 @@ impl Drop for CublasBf16 {
     }
 }
 
-// SAFETY: 핸들은 단일 소유이며 MuseGpuSession 스레드에서만 호출된다.
+// SAFETY: 핸들은 단일 소유이며 단일 실행 스레드에서만 호출된다.
 unsafe impl Send for CublasBf16 {}
 
 #[cfg(test)]
@@ -588,7 +588,7 @@ mod tests {
 
     #[test]
     fn missing_bf16_library_returns_safe_error() {
-        match CublasBf16::load_from("__ds_sm86_missing_cublas_bf16__.so") {
+        match CublasBf16::load_from("__hd_sm86_missing_cublas_bf16__.so") {
             Err(CublasBf16Error::LibraryUnavailable(_)) => {}
             Err(other) => panic!("예상치 못한 에러: {other:?}"),
             Ok(_) => panic!("존재하지 않는 라이브러리가 로드되었습니다"),
