@@ -169,7 +169,10 @@ pub struct Gemma4Mtp<'d> {
     t: Gemma4MtpShared,
     fq: Fitq2Kernels<'d>,
     bufs: Vec<DeviceBuf<'d>>,
-    graph: Option<CudaGraphExec<'d>>,
+    /// `graph[sparse]`: l3 Global 정독/희소 스텝 그래프(첫 사용 시 캡처).
+    graph: [Option<CudaGraphExec<'d>>; 2],
+    /// 이번 라운드 l3 Global이 타깃 희소 디코드 구간인가([`Gemma4GpuExec::mtp_sparse_prepare`]).
+    sparse: bool,
     use_graph: bool,
     pub steps: usize,
     pub taps: [usize; 1],
@@ -235,7 +238,8 @@ impl<'d> Gemma4Mtp<'d> {
             t,
             fq: Fitq2Kernels::load(drv)?,
             bufs,
-            graph: None,
+            graph: [None, None],
+            sparse: false,
             use_graph: parse_cuda_graph_env(std::env::var("HD_CUDA_GRAPH").ok().as_deref())?,
             steps: steps()?,
             taps,
@@ -282,7 +286,9 @@ impl<'d> Gemma4Mtp<'d> {
             };
             self.linear(ex, b.normed, &ly.q, b.q)?;
             k.qk_norm_rope(st, b.q, ly.q_norm, cos, sin, pos_q, 1, HEADS, d, rot, eps)?;
-            if global {
+            if global && self.sparse {
+                ex.mtp_sparse_global(b.q, pos_kv, b.attn)?;
+            } else if global {
                 let (base, cell, meta, k_norm) = t.global;
                 k.attn_global_rawwk_decode_i8(
                     st, b.q, base, k_norm, cos, sin, t.partial, b.attn, pos_kv, 1, HEADS, nkv, cell, meta, eps,
@@ -311,10 +317,11 @@ impl<'d> Gemma4Mtp<'d> {
         ex.embed_scaled(token, emb)?;
         let st = ex.stream();
         ex.driver().memcpy_h2d_async_at(self.b.cat, f32_bytes(emb), st).map_err(msg)?;
-        if self.use_graph && self.graph.is_none() {
-            self.graph = Some(Gemma4Drafter::capture(ex, || self.enqueue(ex))?);
+        let g = usize::from(self.sparse);
+        if self.use_graph && self.graph[g].is_none() {
+            self.graph[g] = Some(Gemma4Drafter::capture(ex, || self.enqueue(ex))?);
         }
-        match &self.graph {
+        match &self.graph[g] {
             Some(g) => g.launch(st).map_err(msg)?,
             None => self.enqueue(ex)?,
         }
@@ -334,6 +341,8 @@ impl<'d> Gemma4Mtp<'d> {
         if pos == 0 {
             return Err("MTP는 확정 KV가 1개 이상 필요".into());
         }
+        // 확정 KV 끝(pos-1)이 타깃 희소 구간이면 l3 Global도 같은 영속 요약으로 희소 어텐션(요약은 그래프 밖에서 채움).
+        self.sparse = ex.mtp_sparse_prepare(pos - 1)?;
         let st = ex.stream();
         let mut meta = [0u8; 8];
         meta[..4].copy_from_slice(&(pos as i32).to_le_bytes());
@@ -388,7 +397,7 @@ impl<'d> Gemma4Mtp<'d> {
         let (gb, gcell, gmeta, _) = self.t.global;
         ex.kernels().kv_append_rawwk_i8(st, glb_p, gb, pos_p, CTX, GLOBAL.1, GLOBAL.0, ex.config().max_ctx, gcell, gmeta)?;
         self.t.global.3 = k_norm;
-        (self.use_graph, self.graph) = (false, None);
+        (self.use_graph, self.graph, self.sparse) = (false, [None, None], false);
         let q = (CTX as i32 - 1).to_le_bytes();
         drv.memcpy_h2d_async_at(self.b.pos, &[q, q].concat(), st).map_err(msg)?;
         drv.memcpy_h2d_async_at(self.b.cat + (BACKBONE * 4) as u64, f32_bytes(hid), st).map_err(msg)?;

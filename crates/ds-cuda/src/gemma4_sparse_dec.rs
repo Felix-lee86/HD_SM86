@@ -410,6 +410,34 @@ impl<'d> Gemma4GpuExec<'d> {
         sdec_launch(&self.kernels, &self.stream, &ptrs, &self.sdec, m, self.cfg.n_heads, nk, lay.ldt, slot.cell.cell_bytes,
             slot.cell.meta_offset, self.eps, mixed, self.tiled_decode(), self.attention_pack())
     }
+
+    /// MTP l3 Global 질의 1행(확정 KV 끝 위치 `p`)의 경로. 희소 구간이면 모자란 요약을 그래프 밖에서 채우고 `true`
+    /// (타깃 마지막 Global 생산층의 영속 요약 재사용, 추가 VRAM 0). 정독 구간·`HD_EXACT_DECODE=1`이면 `false`.
+    pub fn mtp_sparse_prepare(&mut self, p: usize) -> Result<bool, String> {
+        Ok(self.sdec_prepare(p, p)? == SdecMode::Pure)
+    }
+
+    /// [`Self::mtp_sparse_prepare`]가 `true`인 스텝의 MTP l3 희소 어텐션. `q` = q_norm·RoPE 끝난 32헤드×512,
+    /// `pos` = 확정 KV 끝 위치(디바이스 i32 1개). 고정 주소·디바이스 위치만 쓰므로 그래프에 캡처할 수 있다.
+    pub fn mtp_sparse_global(&self, q: u64, pos: u64, out: u64) -> Result<(), String> {
+        let mut last = None;
+        let mut gl = 0usize;
+        for layer in self.layers.iter() {
+            let b = self.kv_layout.binding(layer.index).ok_or("KV 바인딩 없음")?;
+            if b.kind.is_global() {
+                last = Some((gl, layer, b));
+                gl += 1;
+            }
+        }
+        let (gl, layer, b) = last.ok_or("MTP 희소: Global 층 없음")?;
+        if !b.is_producer {
+            return Err("MTP 희소: 마지막 Global 층이 KV 생산층이 아니다".into());
+        }
+        let slot = self.kv_layout.slot(b.slot).ok_or("KV 슬롯 없음")?;
+        let (cs, sn) = (self.aux_ptr(self.aux.global_cos), self.aux_ptr(self.aux.global_sin));
+        let partial = (self.aux_ptr(self.aux.attn_partial_o), self.aux_ptr(self.aux.attn_partial_ml));
+        self.sdec_global(gl, q, self.kv_ptr(b.offset), layer.attention.k_norm.ptr, cs, sn, partial, out, pos, 1, slot, false)
+    }
 }
 
 #[cfg(test)]
@@ -432,6 +460,16 @@ mod tests {
         assert!(cfg_with(&[("HD_EXACT_DECODE", "0")]).on);
         let c = cfg_with(&[("HD_SPARSE_DECODE_TOPK", "100"), ("HD_SPARSE_DECODE_LOCAL", "3"), ("HD_SPARSE_DECODE_ALPHA", "9")]);
         assert_eq!((c.k_t, c.lw, c.alpha), (4, VERIFY, 0.25));
+    }
+
+    /// MTP l3 희소 단문 검증 설정: FROM=64·LOCAL=16·SINK=32면 from=79, TOPK 2048은 후보 타일 전부를 고른다(키 전량 포함).
+    #[test]
+    fn mtp_short_sparse_config_covers_all_keys() {
+        let sd = cfg_with(&[("HD_SPARSE_DECODE_FROM", "64"), ("HD_SPARSE_DECODE_LOCAL", "16"), ("HD_SPARSE_DECODE_SINK", "32")]);
+        assert_eq!((sd.from, sd.sink_t, sd.lw), (2 * TILE + 15, 1, VERIFY));
+        for p in [sd.from, 100, 300] {
+            assert!(sd.sparse(p) && sd.nsel(p) == sd.l0(p) - sd.sink_t && sd.nv(p) == p + 1);
+        }
     }
 
     #[test]
