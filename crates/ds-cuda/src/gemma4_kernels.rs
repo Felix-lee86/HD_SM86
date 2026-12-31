@@ -2201,6 +2201,91 @@ mod tests {
         }
     }
 
+    /// HD-DEC-SPEED: 검증 M=2..8 packed GEMV(`gemma4_verify4_*`·`gemma4_verify_w16_*`, x 링 스트리밍판과
+    /// 작은 K·M≤4 기존판 양쪽)의 행별 출력이 같은 행을 M=1 AR(`p8_gemv`, rows=1)로 돌린 결과와 비트 동일한지.
+    #[test]
+    #[ignore = "SM86 GPU + 임베디드 gemma4_*_sm86 cubin 필요"]
+    fn gpu_verify_rows_match_ar_bitwise() {
+        use crate::driver::CU_STREAM_NON_BLOCKING;
+        let driver = CudaDriver::load().expect("드라이버");
+        driver.init().expect("init");
+        let ctx = driver.primary_ctx_retain(0).expect("ctx");
+        driver.ctx_set_current(ctx).expect("bind");
+        let mut g4 = Gemma4Kernels::load(&driver).expect("gemma4 cubin");
+        g4.fast = true;
+        let stream = driver.stream_create(CU_STREAM_NON_BLOCKING).expect("stream");
+        let words = |t: FitqTier| match t {
+            FitqTier::T2 => 16usize,
+            FitqTier::T2p5 => 20,
+            FitqTier::T3 => 24,
+            FitqTier::T3p5 => 28,
+            FitqTier::T4 => 32,
+            FitqTier::T5 => 40,
+            FitqTier::T6 => 48,
+        };
+        let mut st = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            st
+        };
+        // (tier, N, K): NW8 링판(K>3072), NW8 작은 K(M≤4 기존판·M>4 링판), NW16 양쪽.
+        let shapes = [
+            (FitqTier::T6, 4096usize, 3840usize),
+            (FitqTier::T6, 3840, 15360),
+            (FitqTier::T6, 4096, 2816),
+            (FitqTier::T4, 2816, 2112),
+            (FitqTier::T3, 2048, 4096),
+            (FitqTier::T5, 1536, 2816),
+            (FitqTier::T2p5, 8192, 2816),
+        ];
+        for (tier, n, k) in shapes {
+            let wbytes = (n / 16) * (k / 16) * words(tier) * 4;
+            let wv: Vec<u8> = (0..wbytes).map(|_| rnd() as u8).collect();
+            let sr: Vec<u8> = (0..n).flat_map(|_| 0x3C00u16.to_le_bytes()).collect();
+            let xq: Vec<u8> = (0..8 * k).map(|_| rnd() as u8).collect();
+            let xs: Vec<u8> = (0..8 * (k / 64))
+                .flat_map(|_| {
+                    let a = (rnd() % 1000) as f32 / 1.0e5 + 1.0e-4;
+                    let b = (rnd() % 2001) as f32 - 1000.0;
+                    [a.to_le_bytes(), b.to_le_bytes()].concat()
+                })
+                .collect();
+            let dw = driver.mem_alloc(wbytes).unwrap();
+            let dsr = driver.mem_alloc(sr.len()).unwrap();
+            let dxq = driver.mem_alloc(xq.len()).unwrap();
+            let dxs = driver.mem_alloc(xs.len()).unwrap();
+            let dy = driver.mem_alloc(8 * n * 4).unwrap();
+            let dy1 = driver.mem_alloc(n * 4).unwrap();
+            stream.memcpy_h2d_async(&dw, &wv).unwrap();
+            stream.memcpy_h2d_async(&dsr, &sr).unwrap();
+            stream.memcpy_h2d_async(&dxq, &xq).unwrap();
+            stream.memcpy_h2d_async(&dxs, &xs).unwrap();
+            let read = |buf: &crate::driver::DeviceBuf<'_>, len: usize| {
+                let mut out = vec![0u8; len * 4];
+                stream.memcpy_d2h_async(&mut out, buf).unwrap();
+                stream.synchronize().unwrap();
+                out.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<u32>>()
+            };
+            let unit = 0.01f32;
+            let mut ar = Vec::with_capacity(8);
+            for j in 0..8 {
+                let (xqj, xsj) = (dxq.as_raw() + (j * k) as u64, dxs.as_raw() + (j * (k / 64) * 8) as u64);
+                g4.p8_gemv(&stream, tier, xqj, xsj, dw.as_raw(), dsr.as_raw(), dy1.as_raw(), n, k, unit, 1).unwrap();
+                ar.push(read(&dy1, n));
+            }
+            for m in 2..=8usize {
+                g4.p8_gemv(&stream, tier, dxq.as_raw(), dxs.as_raw(), dw.as_raw(), dsr.as_raw(), dy.as_raw(), n, k, unit, m)
+                    .unwrap();
+                let y = read(&dy, m * n);
+                for j in 0..m {
+                    assert_eq!(&y[j * n..(j + 1) * n], &ar[j][..], "{tier:?} N={n} K={k} M={m} 행 {j} 비트 불일치");
+                }
+            }
+        }
+    }
+
     /// HD-P3-B2: `rht_in_q8`의 y가 `qwen4_rht_in_f32`와 비트 동일하고, xq/xs가 `quant_q8b64(y)`와 같은지.
     #[test]
     #[ignore = "SM86 GPU + 임베디드 cubin 필요"]
