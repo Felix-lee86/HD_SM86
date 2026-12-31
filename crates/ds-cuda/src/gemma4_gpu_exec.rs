@@ -798,6 +798,20 @@ fn validate_exact_bf16(desc: &Gemma4ExactDesc, what: &str) -> Result<(), String>
 }
 
 /// Gemma 4 GPU 실행기(1 토큰 순전파).
+/// [`Gemma4GpuExec::mtp_shared`] 결과. swa=(base, capacity, cell, v_offset, meta), global=(base, cell, meta, k_norm).
+#[derive(Clone, Copy, Debug)]
+pub struct Gemma4MtpShared {
+    pub layers: (usize, usize),
+    pub swa: (u64, usize, u64, u64, u64),
+    pub global: (u64, u64, u64, u64),
+    pub swa_rope: (u64, u64),
+    pub global_rope: (u64, u64),
+    pub partial: (u64, u64),
+    pub final_norm: u64,
+    pub window: usize,
+    pub eps: f32,
+}
+
 pub struct Gemma4GpuExec<'d> {
     drv: &'d CudaDriver,
     stream: CudaStream<'d>,
@@ -1301,6 +1315,34 @@ impl<'d> Gemma4GpuExec<'d> {
     pub fn embed_scaled(&mut self, token: u32, out: &mut [f32]) -> Result<(), String> {
         let s = (self.cfg.hidden_size as f32).sqrt();
         self.embed_row(token, s, out)
+    }
+
+    /// MTP(assistant) 드래프터가 읽는 타깃 자원: 마지막 SWA·Global 생산층 KV 슬롯, RoPE 표, 어텐션 부분합, final norm.
+    pub fn mtp_shared(&self) -> Result<Gemma4MtpShared, String> {
+        let find = |global: bool| {
+            self.layers
+                .iter()
+                .rev()
+                .find_map(|l| {
+                    let b = self.kv_layout.binding(l.index)?;
+                    let s = self.kv_layout.slot(b.slot)?;
+                    (b.is_producer && b.kind.is_global() == global).then_some((l, b, s))
+                })
+                .ok_or("MTP 공유 KV 생산층 없음")
+        };
+        let ((ls, bs, ss), (lg, bg, sg)) = (find(false)?, find(true)?);
+        Ok(Gemma4MtpShared {
+            layers: (ls.index, lg.index),
+            swa: (self.kv_ptr(bs.offset), ss.capacity, ss.cell.cell_bytes,
+                ss.cell.v_offset.ok_or("SWA v_offset 없음")?, ss.cell.meta_offset),
+            global: (self.kv_ptr(bg.offset), sg.cell.cell_bytes, sg.cell.meta_offset, lg.attention.k_norm.ptr),
+            swa_rope: (self.aux_ptr(self.aux.swa_cos), self.aux_ptr(self.aux.swa_sin)),
+            global_rope: (self.aux_ptr(self.aux.global_cos), self.aux_ptr(self.aux.global_sin)),
+            partial: (self.aux_ptr(self.aux.attn_partial_o), self.aux_ptr(self.aux.attn_partial_ml)),
+            final_norm: self.final_norm.ptr,
+            window: self.cfg.sliding_window,
+            eps: self.eps,
+        })
     }
 
     /// 보조 레이아웃.

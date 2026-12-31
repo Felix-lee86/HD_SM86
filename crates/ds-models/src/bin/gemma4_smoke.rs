@@ -224,9 +224,9 @@ fn run() -> Result<(), String> {
             let t = Instant::now();
             let dr = Gemma4Draft::load(&mut exec, d)?;
             match &dr {
-                Gemma4Draft::Eagle(_) => println!(
-                    "[eagle3] drafter {} load {:.1}s 가중치 {:.3} GiB 상태 {:.3} GiB 탭 {:?} 창={} K={}",
-                    d.display(), t.elapsed().as_secs_f64(), dr.weight_bytes() as f64 / GIB,
+                Gemma4Draft::Eagle(_) | Gemma4Draft::Mtp(_) => println!(
+                    "[{}] drafter {} load {:.1}s 가중치 {:.3} GiB 상태 {:.3} GiB 탭 {:?} 창={} K={}",
+                    dr.name(), d.display(), t.elapsed().as_secs_f64(), dr.weight_bytes() as f64 / GIB,
                     dr.state_bytes() as f64 / GIB, dr.tap_layers(), dr.tap_rows(), dr.steps()
                 ),
                 Gemma4Draft::DFlash(dr) => println!(

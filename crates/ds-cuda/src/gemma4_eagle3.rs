@@ -11,6 +11,7 @@ use crate::fitq2_weights::{plan_gpu_slabs, Fitq2GpuArena, Fitq2ProjBinding as Pr
 use crate::gemma4_dflash::{draft_linear, Gemma4Drafter, COUNTER_TILES, G4DF_DRAFTS, WORK_BYTES};
 use crate::gemma4_gpu_exec::{f32_bytes, parse_cuda_graph_env, Gemma4GpuExec};
 use crate::gemma4_kernels::{Gemma4Kernels, Gemma4LaunchPlan};
+use crate::gemma4_mtp::{self, Gemma4Mtp};
 
 type R<T> = Result<T, String>;
 const VOCAB: usize = 32000;
@@ -630,13 +631,17 @@ impl<'d> Eagle3<'d> {
     }
 }
 
-/// 두 드래프터는 같은 타깃 검증과 수락 루프를 쓴다.
+/// 세 드래프터는 같은 타깃 검증과 수락 루프를 쓴다.
 pub enum Gemma4Draft<'d> {
     DFlash(Box<Gemma4Drafter<'d>>),
     Eagle(Box<Eagle3<'d>>),
+    Mtp(Box<Gemma4Mtp<'d>>),
 }
 impl<'d> Gemma4Draft<'d> {
     pub fn vram_estimate(dir: &Path, h: usize, ctx: usize) -> R<u64> {
+        if gemma4_mtp::config(dir)?.is_some() {
+            return Gemma4Mtp::vram_estimate(dir);
+        }
         let Some(v) = config(dir)? else {
             return Gemma4Drafter::vram_estimate(dir, h, ctx);
         };
@@ -646,6 +651,9 @@ impl<'d> Gemma4Draft<'d> {
         Ok(bytes + (c.ring_bytes() * 2 + 3 * c.window.max(8) * h * 4 + WORK_BYTES + (16 << 20)) as u64)
     }
     pub fn load(ex: &mut Gemma4GpuExec<'d>, dir: &Path) -> R<Self> {
+        if let Some(v) = gemma4_mtp::config(dir)? {
+            return Ok(Self::Mtp(Box::new(Gemma4Mtp::load(ex, dir, &v)?)));
+        }
         match config(dir)? {
             Some(v) => Ok(Self::Eagle(Box::new(Eagle3::load(ex, dir, &v)?))),
             None => Ok(Self::DFlash(Box::new(Gemma4Drafter::load(ex, dir)?))),
@@ -655,36 +663,42 @@ impl<'d> Gemma4Draft<'d> {
         match self {
             Self::DFlash(_) => "dflash",
             Self::Eagle(_) => "eagle3",
+            Self::Mtp(_) => "mtp",
         }
     }
     pub fn steps(&self) -> usize {
         match self {
             Self::DFlash(d) => d.draft_steps(),
             Self::Eagle(d) => d.cfg.steps,
+            Self::Mtp(d) => d.steps,
         }
     }
     pub fn tap_layers(&self) -> &[usize] {
         match self {
             Self::DFlash(d) => d.tap_layers(),
             Self::Eagle(d) => &d.cfg.taps,
+            Self::Mtp(d) => &d.taps,
         }
     }
     pub fn tap_rows(&self) -> usize {
         match self {
             Self::DFlash(d) => d.opts.tap_rows,
             Self::Eagle(d) => d.cfg.window,
+            Self::Mtp(_) => 1,
         }
     }
     pub fn weight_bytes(&self) -> u64 {
         match self {
             Self::DFlash(d) => d.weight_bytes,
             Self::Eagle(d) => d.w.arena.total_vram_bytes(),
+            Self::Mtp(d) => d.weight_bytes(),
         }
     }
     pub fn state_bytes(&self) -> usize {
         match self {
             Self::DFlash(d) => d.state_bytes(),
             Self::Eagle(d) => d.bufs.iter().map(|x| x.len()).sum(),
+            Self::Mtp(d) => d.state_bytes(),
         }
     }
     pub fn has_svd(&self) -> bool {
@@ -694,12 +708,14 @@ impl<'d> Gemma4Draft<'d> {
         match self {
             Self::DFlash(d) => d.reset(),
             Self::Eagle(d) => d.start = 0,
+            Self::Mtp(_) => {}
         }
     }
     pub fn set_ctx_start(&mut self, p: usize) {
         match self {
             Self::DFlash(d) => d.set_ctx_start(p),
             Self::Eagle(d) => d.start = p,
+            Self::Mtp(_) => {}
         }
     }
     pub fn ctx_from_taps(&mut self, ex: &mut Gemma4GpuExec<'d>, rows: usize, pos: usize, ids: &[u32]) -> R<()> {
@@ -711,6 +727,8 @@ impl<'d> Gemma4Draft<'d> {
                     .ok_or("EAGLE-3 프리필 범위 오류")?;
                 d.context(ex, pos, rows, rows, next)
             }
+            // 마지막 프롬프트 행 탭은 첫 round가 직접 읽는다.
+            Self::Mtp(_) => Ok(()),
         }
     }
     pub fn round(
@@ -724,12 +742,14 @@ impl<'d> Gemma4Draft<'d> {
         match self {
             Self::DFlash(d) => d.round(ex, k, base, root, pos),
             Self::Eagle(d) => d.round(ex, k, base, root, pos),
+            Self::Mtp(d) => d.round(ex, k, root, pos),
         }
     }
     pub fn check(&mut self, ex: &Gemma4GpuExec<'d>, path: &Path) -> R<()> {
         match self {
             Self::Eagle(d) => d.check(ex, path),
-            _ => Err("--e3-check에는 EAGLE-3가 필요합니다".into()),
+            Self::Mtp(d) => d.check(ex, path),
+            _ => Err("--e3-check에는 EAGLE-3 또는 MTP가 필요합니다".into()),
         }
     }
 }
