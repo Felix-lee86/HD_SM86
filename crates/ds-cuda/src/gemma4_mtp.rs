@@ -145,6 +145,14 @@ impl<'d> Weights<'d> {
     }
 }
 
+/// l3 Global 경로: 정독(0) / 희소 select(j=0, tab 산출) / 희소 reuse(j>0, j=0의 tab 재사용).
+#[derive(Clone, Copy)]
+enum GlobalPath {
+    Dense,
+    Select,
+    Reuse,
+}
+
 struct Buffers {
     cat: u64,
     x: u64,
@@ -169,8 +177,8 @@ pub struct Gemma4Mtp<'d> {
     t: Gemma4MtpShared,
     fq: Fitq2Kernels<'d>,
     bufs: Vec<DeviceBuf<'d>>,
-    /// `graph[sparse]`: l3 Global 정독/희소 스텝 그래프(첫 사용 시 캡처).
-    graph: [Option<CudaGraphExec<'d>>; 2],
+    /// `graph[path]`(0=정독, 1=희소 select, 2=희소 reuse): l3 Global 경로별 스텝 그래프(첫 사용 시 캡처).
+    graph: [Option<CudaGraphExec<'d>>; 3],
     /// 이번 라운드 l3 Global이 타깃 희소 디코드 구간인가([`Gemma4GpuExec::mtp_sparse_prepare`]).
     sparse: bool,
     use_graph: bool,
@@ -238,7 +246,7 @@ impl<'d> Gemma4Mtp<'d> {
             t,
             fq: Fitq2Kernels::load(drv)?,
             bufs,
-            graph: [None, None],
+            graph: [None, None, None],
             sparse: false,
             use_graph: parse_cuda_graph_env(std::env::var("HD_CUDA_GRAPH").ok().as_deref())?,
             steps: steps()?,
@@ -260,12 +268,12 @@ impl<'d> Gemma4Mtp<'d> {
     }
 
     /// 1스텝: cat → 로짓 argmax(`ids`) + post_projection(cat 뒤 절반). 그래프 캡처 대상.
-    fn enqueue(&self, ex: &Gemma4GpuExec<'d>) -> R<()> {
-        self.enqueue_n(ex, LAYERS)
+    fn enqueue(&self, ex: &Gemma4GpuExec<'d>, path: GlobalPath) -> R<()> {
+        self.enqueue_n(ex, LAYERS, path)
     }
 
     /// `n < LAYERS`면 n층까지만 실행하고 `x`에 잔차를 남긴다(골든 층별 대조용).
-    fn enqueue_n(&self, ex: &Gemma4GpuExec<'d>, n: usize) -> R<()> {
+    fn enqueue_n(&self, ex: &Gemma4GpuExec<'d>, n: usize, path: GlobalPath) -> R<()> {
         let (b, w, t) = (&self.b, &self.w, &self.t);
         let st = ex.stream();
         let k = ex.kernels();
@@ -286,8 +294,8 @@ impl<'d> Gemma4Mtp<'d> {
             };
             self.linear(ex, b.normed, &ly.q, b.q)?;
             k.qk_norm_rope(st, b.q, ly.q_norm, cos, sin, pos_q, 1, HEADS, d, rot, eps)?;
-            if global && self.sparse {
-                ex.mtp_sparse_global(b.q, pos_kv, b.attn)?;
+            if global && matches!(path, GlobalPath::Select | GlobalPath::Reuse) {
+                ex.mtp_sparse_global(b.q, pos_kv, b.attn, matches!(path, GlobalPath::Select))?;
             } else if global {
                 let (base, cell, meta, k_norm) = t.global;
                 k.attn_global_rawwk_decode_i8(
@@ -313,17 +321,23 @@ impl<'d> Gemma4Mtp<'d> {
         self.linear(ex, b.normed, &w.post, b.cat + (BACKBONE * 4) as u64)
     }
 
-    fn step(&mut self, ex: &mut Gemma4GpuExec<'d>, token: u32, emb: &mut [f32]) -> R<u32> {
+    fn step(&mut self, ex: &mut Gemma4GpuExec<'d>, token: u32, emb: &mut [f32], j: usize) -> R<u32> {
         ex.embed_scaled(token, emb)?;
         let st = ex.stream();
         ex.driver().memcpy_h2d_async_at(self.b.cat, f32_bytes(emb), st).map_err(msg)?;
-        let g = usize::from(self.sparse);
+        let (g, path) = if !self.sparse {
+            (0, GlobalPath::Dense)
+        } else if j == 0 {
+            (1, GlobalPath::Select)
+        } else {
+            (2, GlobalPath::Reuse)
+        };
         if self.use_graph && self.graph[g].is_none() {
-            self.graph[g] = Some(Gemma4Drafter::capture(ex, || self.enqueue(ex))?);
+            self.graph[g] = Some(Gemma4Drafter::capture(ex, || self.enqueue(ex, path))?);
         }
         match &self.graph[g] {
             Some(g) => g.launch(st).map_err(msg)?,
-            None => self.enqueue(ex)?,
+            None => self.enqueue(ex, path)?,
         }
         let mut id = [0u8; 4];
         ex.driver().memcpy_d2h_async_at(&mut id, self.b.ids, st).map_err(msg)?;
@@ -354,7 +368,7 @@ impl<'d> Gemma4Mtp<'d> {
         let mut emb = vec![0f32; BACKBONE];
         let mut token = root;
         for j in 0..self.steps {
-            token = self.step(ex, token, &mut emb)?;
+            token = self.step(ex, token, &mut emb, j)?;
             self.last[j] = token;
         }
         Ok(self.last)
@@ -397,7 +411,7 @@ impl<'d> Gemma4Mtp<'d> {
         let (gb, gcell, gmeta, _) = self.t.global;
         ex.kernels().kv_append_rawwk_i8(st, glb_p, gb, pos_p, CTX, GLOBAL.1, GLOBAL.0, ex.config().max_ctx, gcell, gmeta)?;
         self.t.global.3 = k_norm;
-        (self.use_graph, self.graph, self.sparse) = (false, [None, None], false);
+        (self.use_graph, self.graph, self.sparse) = (false, [None, None, None], false);
         let q = (CTX as i32 - 1).to_le_bytes();
         drv.memcpy_h2d_async_at(self.b.pos, &[q, q].concat(), st).map_err(msg)?;
         drv.memcpy_h2d_async_at(self.b.cat + (BACKBONE * 4) as u64, f32_bytes(hid), st).map_err(msg)?;
@@ -422,12 +436,12 @@ impl<'d> Gemma4Mtp<'d> {
             if let (0, Ok(dump)) = (j, std::env::var("HD_MTP_DUMP")) {
                 let mut all = Vec::new();
                 for n in 0..LAYERS {
-                    self.enqueue_n(ex, n)?;
+                    self.enqueue_n(ex, n, GlobalPath::Dense)?;
                     all.extend(read(self.b.x, H)?);
                 }
                 std::fs::write(dump, f32_bytes(&all)).map_err(msg)?;
             }
-            self.enqueue(ex)?;
+            self.enqueue(ex, GlobalPath::Dense)?;
             let expected = g[0].to_bits();
             let (gl, rest) = g[1..].split_at(VOCAB);
             let (gp, gd) = rest.split_at(BACKBONE);

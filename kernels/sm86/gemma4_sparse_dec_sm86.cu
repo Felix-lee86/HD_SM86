@@ -144,6 +144,22 @@ __device__ __forceinline__ unsigned g4_fkey(float f) {
 // 인덱스). 8비트 4단계, 블록 공유 히스토그램 256칸(워프 match_any 집계 원자 가산).
 #define G4_DTOPK_PER 8
 
+// 스레드 연속 구간 [lo, lo+cnt) 점수 적재(1패스 통계·2패스 집계 공용). 16B 정렬 + cnt=4|8이면 float4로 읽는다.
+__device__ __forceinline__ void g4_load_scores(const float* __restrict__ src, int cnt, bool vec,
+                                               float (&x)[G4_DTOPK_PER]) {
+  if (vec) {
+    const float4 a = *reinterpret_cast<const float4*>(src);
+    x[0] = a.x; x[1] = a.y; x[2] = a.z; x[3] = a.w;
+    if (cnt == 8) {
+      const float4 b = *reinterpret_cast<const float4*>(src + 4);
+      x[4] = b.x; x[5] = b.y; x[6] = b.z; x[7] = b.w;
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < G4_DTOPK_PER; i++) x[i] = i < cnt ? src[i] : 0.f;
+  }
+}
+
 __device__ __forceinline__ unsigned g4_radix_top(const unsigned (&key)[G4_DTOPK_PER], unsigned valid, int need,
                                                  unsigned* hist, int* sm) {
   const int tid = threadIdx.x, lane = tid & 31;
@@ -233,14 +249,18 @@ __device__ __forceinline__ void g4_dtopk_g(const float* __restrict__ score, int*
   }
   const float* s0 = score + ((size_t)m * nq + kvh * G) * ldt + sink_t;
   const int per = (n + 1023) / 1024, lo = min(n, tid * per), cnt = min(n, lo + per) - lo;
+  // 256K(per=8)·128K(per=4)의 32B 스트라이드 스칼라 읽기를 16B 정렬 float4 벡터 적재로 바꾼다(원소 순서·산술 불변).
+  const bool vec = (cnt == 4 || cnt == 8) && ((reinterpret_cast<uintptr_t>(s0 + lo) & 15u) == 0);
   // 질의 헤드별 후보 최댓값·합·제곱합(헤드마다 원소 적재를 독립 발행).
 #pragma unroll 2
   for (int g = 0; g < G; g++) {
+    float xv[G4_DTOPK_PER];
+    g4_load_scores(s0 + (size_t)g * ldt + lo, cnt, vec, xv);
     float mx = G4_NEG_BIG, a1 = 0.f, a2 = 0.f;
 #pragma unroll
     for (int i = 0; i < G4_DTOPK_PER; i++)
       if (i < cnt) {
-        const float x = s0[(size_t)g * ldt + lo + i];
+        const float x = xv[i];
         mx = fmaxf(mx, x);
         a1 += x;
         a2 = fmaf(x, x, a2);
@@ -277,12 +297,13 @@ __device__ __forceinline__ void g4_dtopk_g(const float* __restrict__ score, int*
   }
 #pragma unroll 2
   for (int g = 0; g < G; g++) {
-    const float* sg = s0 + (size_t)g * ldt + lo;
+    float xv[G4_DTOPK_PER];
+    g4_load_scores(s0 + (size_t)g * ldt + lo, cnt, vec, xv);
     const float mxg = gmx[0][g], mug = gs1[0][g], ig = gs2[0][g];
 #pragma unroll
     for (int i = 0; i < G4_DTOPK_PER; i++) {
       if (i < cnt) {
-        const float x = sg[i];
+        const float x = xv[i];
         am[i] = fmaxf(am[i], x - mxg);
         az[i] = agg == 0 ? az[i] + __expf(x - mxg) : fmaxf(az[i], (x - mug) * ig);
       }
@@ -794,9 +815,11 @@ extern "C" __global__ void __launch_bounds__(256) gemma4_u16_list(
 }
 
 // 16행의 128개 질의 헤드가 키 재구성 1회를 공유한다. [타일,16키 절반,2행,레인,8점수].
-extern "C" __global__ void __launch_bounds__(256) gemma4_u16_qk(
-    const float* q, const uint8_t* kv, const __nv_bfloat16* kn, const float* cs, const float* sn,
-    const int* pos, const unsigned* list, float* scores, float* invs, int M, float eps) {
+// NW=4는 M<=8 전용(128스레드, 레지스터·공유 절반으로 2 CTA/SM), NW=8은 256스레드 16행.
+template <int NW>
+__device__ __forceinline__ void g4_u16_qk(const float* q, const uint8_t* kv, const __nv_bfloat16* kn, const float* cs,
+                                          const float* sn, const int* pos, const unsigned* list, float* scores,
+                                          float* invs, int M, float eps) {
   constexpr int KS = 520;
   __shared__ __align__(16) __half ks[16 * KS];
   __shared__ float knw[512];
@@ -805,13 +828,14 @@ extern "C" __global__ void __launch_bounds__(256) gemma4_u16_qk(
   const int last = pos[M - 1];
   list += (kvh * 32 + split) * 257;
   const int n = list[0];
-  for (int d = threadIdx.x; d < 512; d += 256) knw[d] = g4_bf16_at(kn, d);
+  if (blockIdx.z >= n) return;  // 블록 균일: 그리드 z=4 중 담당 타일이 없는 블록은 초기화 전에 종료
+  for (int d = threadIdx.x; d < 512; d += NW * 32) knw[d] = g4_bf16_at(kn, d);
   struct __align__(16) Row { uint2 raw[64]; float cos[64], sin[64]; __half scales[8]; };
   __shared__ Row next[16];
   auto load = [&](int index, int half) {
     const int first = (list[index + 1] & 65535) * 32 + half * 16;
 #pragma unroll
-    for (int i = w; i < 16; i += 8) {
+    for (int i = w; i < 16; i += NW) {
       const int t = min(first + i, last);
       const uint8_t* cell = kv + (size_t)t * 2080;
       g4_cp_async16_cg(next[i].raw + lane * 2, cell + kvh * 512 + lane * 16);
@@ -821,17 +845,21 @@ extern "C" __global__ void __launch_bounds__(256) gemma4_u16_qk(
     }
     g4_cp_commit();
   };
-  if (blockIdx.z < n) load(blockIdx.z, 0);
+  load(blockIdx.z, 0);
   unsigned qa[32][4];
 #pragma unroll
   for (int k = 0; k < 32; ++k) {
 #pragma unroll
     for (int r = 0; r < 2; ++r) {
-      const float* qp = q + (min(2 * w + r, M - 1) * 32 + kvh * 8 + g) * 512 + k * 16 + tq * 2;
-      const float2 a = *reinterpret_cast<const float2*>(qp);
-      const float2 b = *reinterpret_cast<const float2*>(qp + 8);
-      qa[k][r] = g4_h2(a.x, a.y);
-      qa[k][r + 2] = g4_h2(b.x, b.y);
+      if (2 * w + r < M) {  // M 초과 행은 list 마스크 비트가 없어 HMMA가 쓰지 않는다.
+        const float* qp = q + ((2 * w + r) * 32 + kvh * 8 + g) * 512 + k * 16 + tq * 2;
+        const float2 a = *reinterpret_cast<const float2*>(qp);
+        const float2 b = *reinterpret_cast<const float2*>(qp + 8);
+        qa[k][r] = g4_h2(a.x, a.y);
+        qa[k][r + 2] = g4_h2(b.x, b.y);
+      } else {
+        qa[k][r] = qa[k][r + 2] = 0u;
+      }
     }
   }
   __syncthreads();
@@ -844,8 +872,8 @@ extern "C" __global__ void __launch_bounds__(256) gemma4_u16_qk(
       g4_cp_wait<0>();
       __syncthreads();
 #pragma unroll
-      for (int i = 0; i < 2; ++i) {
-        const int j = w + 8 * i, t = base + h * 16 + j;
+      for (int i = 0; i < 16 / NW; ++i) {
+        const int j = w + NW * i, t = base + h * 16 + j;
         const __half* sc = next[j].scales + (kvh & 1) * 4;
         const uint2 a = next[j].raw[lane], b = next[j].raw[32 + lane];
         const float sa = __half2float(sc[lane / 16]), sb = __half2float(sc[2 + lane / 16]);
@@ -908,6 +936,19 @@ extern "C" __global__ void __launch_bounds__(256) gemma4_u16_qk(
       }
     }
   }
+}
+
+extern "C" __global__ void __launch_bounds__(256) gemma4_u16_qk(
+    const float* q, const uint8_t* kv, const __nv_bfloat16* kn, const float* cs, const float* sn,
+    const int* pos, const unsigned* list, float* scores, float* invs, int M, float eps) {
+  g4_u16_qk<8>(q, kv, kn, cs, sn, pos, list, scores, invs, M, eps);
+}
+
+// M<=8: 128스레드 4워프·행 8개, 레지스터·공유 절반으로 2 CTA/SM.
+extern "C" __global__ void __launch_bounds__(128, 2) gemma4_u16_qk_w4(
+    const float* q, const uint8_t* kv, const __nv_bfloat16* kn, const float* cs, const float* sn,
+    const int* pos, const unsigned* list, float* scores, float* invs, int M, float eps) {
+  g4_u16_qk<4>(q, kv, kn, cs, sn, pos, list, scores, invs, M, eps);
 }
 
 // 출력 차원 128개씩 나눠 16행 PV를 병렬 계산한다. V 블록 128B는 한 번만 읽는다.

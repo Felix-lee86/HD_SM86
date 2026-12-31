@@ -270,6 +270,8 @@ pub(super) fn sdec_launch(
     eps: f32,
     mixed: bool,
     tiled: bool,
+    allow_union: bool,
+    reuse_tab: bool,
     workspace: (u64, usize),
 ) -> Result<(), String> {
     let g = nq / nk;
@@ -285,17 +287,19 @@ pub(super) fn sdec_launch(
     };
     let (score_k, score_plan) = dscore_launch(m * g, ldt - sd.sink_t, nk)?;
     unsafe {
-        k.launch("gemma4_dq8_512", plan((m * nq).div_ceil(4), 1, 128), st,
-            &mut kargs![q, qq, qs, pos, mi, nqi, from, sink, kt, lw])?;
-        k.launch(score_k, score_plan, st, &mut kargs![qq, qs, sum, ssc, score, pos, mi, nqi, nki, ldti, from, sink, kt, lw])?;
-        k.launch(topk, plan(nk, m, 1024), st, &mut kargs![score, tab, pos, nqi, nki, ldti, from, sink, kt, lw, agg])?;
+        if !reuse_tab {
+            k.launch("gemma4_dq8_512", plan((m * nq).div_ceil(4), 1, 128), st,
+                &mut kargs![q, qq, qs, pos, mi, nqi, from, sink, kt, lw])?;
+            k.launch(score_k, score_plan, st, &mut kargs![qq, qs, sum, ssc, score, pos, mi, nqi, nki, ldti, from, sink, kt, lw])?;
+            k.launch(topk, plan(nk, m, 1024), st, &mut kargs![score, tab, pos, nqi, nki, ldti, from, sink, kt, lw, agg])?;
+        }
         // top-k 다음에는 score가 비어 있다. 합집합 목록은 여기에, 점수와 RMS 역수는
         // 프리필 팩 자리에 둔다. 추가 할당 없이 최대 8192타일/256선택까지 처리한다.
         let (scores, bytes) = workspace;
         let invs = scores + (ldt * 4 * 32 * 128 * 4) as u64;
         // 4개 KV 헤드 × 32개 분할마다 타일 수 1개와 마스크 포함 타일 256개.
         let list_fits = VERIFY * nq * ldt >= 4 * 32 * 257;
-        let union = tiled && list_fits && ldt <= MAX_CAND && sd.k_t <= 256
+        let union = allow_union && tiled && list_fits && ldt <= MAX_CAND && sd.k_t <= 256
             && bytes >= ldt * 4 * 32 * (128 + 1) * 4 && cell == 2080 && meta == 2048;
         let tiled = if union { 2i32 } else { i32::from(tiled) };
         if mixed && tiled != 0 {
@@ -307,10 +311,12 @@ pub(super) fn sdec_launch(
         }
         if union {
             let list = score;
+            let (qk, qk_block) = if m <= 8 { ("gemma4_u16_qk_w4", 128) } else { ("gemma4_u16_qk", 256) };
+            let qk_plan = Gemma4LaunchPlan { grid: [4, 32, 4], block: qk_block, smem: 0 };
             let tiles = Gemma4LaunchPlan { grid: [4, 32, 4], block: 256, smem: 0 };
             k.launch("gemma4_u16_list", plan(4, 32, 256), st,
                 &mut kargs![pos, tab, list, mi, from, sink, kt, lw])?;
-            k.launch("gemma4_u16_qk", tiles, st,
+            k.launch(qk, qk_plan, st,
                 &mut kargs![q, kv, kn, cs, sn, pos, list, scores, invs, mi, eps])?;
             k.launch("gemma4_u16_pv", tiles, st,
                 &mut kargs![kv, pos, list, scores, invs, po, pml, mi, from])?;
@@ -398,6 +404,8 @@ impl<'d> Gemma4GpuExec<'d> {
         m: usize,
         slot: &Gemma4KvSlotLayout,
         mixed: bool,
+        allow_union: bool,
+        reuse_tab: bool,
     ) -> Result<(), String> {
         let lay = self.sdec_lay.as_ref().ok_or("희소 디코드 레이아웃 없음")?;
         let base = self.sdec_buf.as_ref().ok_or("희소 디코드 버퍼 없음")?.as_raw();
@@ -408,7 +416,7 @@ impl<'d> Gemma4GpuExec<'d> {
             qq: base + lay.qq, qs: base + lay.qs, sum: base + s, ssc: base + c, score: base + lay.score, tab: base + lay.tab,
         };
         sdec_launch(&self.kernels, &self.stream, &ptrs, &self.sdec, m, self.cfg.n_heads, nk, lay.ldt, slot.cell.cell_bytes,
-            slot.cell.meta_offset, self.eps, mixed, self.tiled_decode(), self.attention_pack())
+            slot.cell.meta_offset, self.eps, mixed, self.tiled_decode(), allow_union, reuse_tab, self.attention_pack())
     }
 
     /// MTP l3 Global 질의 1행(확정 KV 끝 위치 `p`)의 경로. 희소 구간이면 모자란 요약을 그래프 밖에서 채우고 `true`
@@ -418,8 +426,9 @@ impl<'d> Gemma4GpuExec<'d> {
     }
 
     /// [`Self::mtp_sparse_prepare`]가 `true`인 스텝의 MTP l3 희소 어텐션. `q` = q_norm·RoPE 끝난 32헤드×512,
-    /// `pos` = 확정 KV 끝 위치(디바이스 i32 1개). 고정 주소·디바이스 위치만 쓰므로 그래프에 캡처할 수 있다.
-    pub fn mtp_sparse_global(&self, q: u64, pos: u64, out: u64) -> Result<(), String> {
+    /// `pos` = 확정 KV 끝 위치(디바이스 i32 1개). M=1은 합집합 없이 `hsparse_i8_g8` 직결(8워프·KV 1회 읽기)이며,
+    /// `select=false`는 같은 라운드 j=0이 채운 `tab`을 재사용해 dq8·dscore·dtopk를 생략한다.
+    pub fn mtp_sparse_global(&self, q: u64, pos: u64, out: u64, select: bool) -> Result<(), String> {
         let mut last = None;
         let mut gl = 0usize;
         for layer in self.layers.iter() {
@@ -436,7 +445,8 @@ impl<'d> Gemma4GpuExec<'d> {
         let slot = self.kv_layout.slot(b.slot).ok_or("KV 슬롯 없음")?;
         let (cs, sn) = (self.aux_ptr(self.aux.global_cos), self.aux_ptr(self.aux.global_sin));
         let partial = (self.aux_ptr(self.aux.attn_partial_o), self.aux_ptr(self.aux.attn_partial_ml));
-        self.sdec_global(gl, q, self.kv_ptr(b.offset), layer.attention.k_norm.ptr, cs, sn, partial, out, pos, 1, slot, false)
+        self.sdec_global(gl, q, self.kv_ptr(b.offset), layer.attention.k_norm.ptr, cs, sn, partial, out, pos, 1, slot, false,
+            false, !select)
     }
 }
 
@@ -738,7 +748,7 @@ mod tests {
                 };
                 let mixed = sd.mode(p0, p0 + m - 1) == SdecMode::Mixed;
                 sdec_launch(&k, &stream, &ptrs, &sd, m, n_q, n_kv, ldt, cell as u64, vec as u64, eps, mixed,
-                    tiled, (work.as_raw(), work.len())).unwrap();
+                    tiled, true, false, (work.as_raw(), work.len())).unwrap();
                 (f32s(read(&out, m * n_q * hd * 4)), i32s(read(&tab_d, m * n_kv * sd.k_t * 4)),
                     read(&qq_d, m * n_q * 1024).into_iter().map(|b| b as i8).collect::<Vec<i8>>(), f32s(read(&qs_d, m * n_q * 4)))
             };

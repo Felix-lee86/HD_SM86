@@ -2000,7 +2000,7 @@ impl<'d> Gemma4GpuExec<'d> {
                         positions_ptr, attn_ptr, m, hd, n_kv, slot, None, logits_rows > 0)?;
                 } else if sparse.on() {
                     self.sdec_global(gl, q_ptr, slot_base, layer.attention.k_norm.ptr, cos_ptr, sin_ptr,
-                        attn_partial, attn_ptr, positions_ptr, m, slot, sparse == SdecMode::Mixed)?;
+                        attn_partial, attn_ptr, positions_ptr, m, slot, sparse == SdecMode::Mixed, true, false)?;
                 } else if self.tiled_decode() {
                     sparse_dec::tiled_attention(&self.kernels, stream, q_ptr, slot_base, layer.attention.k_norm.ptr,
                         cos_ptr, sin_ptr, attn_partial, attn_ptr, positions_ptr, m, hd, slot.capacity,
