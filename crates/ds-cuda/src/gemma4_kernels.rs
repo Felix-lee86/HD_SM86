@@ -721,14 +721,13 @@ impl<'d> Gemma4Kernels<'d> {
     }
 
     pub(crate) fn load_module(driver: &'d CudaDriver, stem: &str) -> Result<Self, String> {
-        let image = embedded_cubin(stem).ok_or_else(|| {
-            format!(
-                "내장 cubin `{stem}`이 없다(mock 빌드: nvcc 필요 또는 DS_CUBIN_DIR 지정)"
-            )
-        })?;
-        let module = driver
-            .module_load_data(image)
-            .map_err(|e| format!("cubin 모듈 로드 실패: {e}"))?;
+        let module = if let Some(dir) = std::env::var_os("HD_CUBIN_DIR").filter(|s| !s.is_empty()) {
+            let path = std::path::PathBuf::from(dir).join(format!("{stem}.cubin"));
+            driver.module_load_file(&path).map_err(|e| format!("{} 적재 실패: {e}", path.display()))?
+        } else {
+            let image = embedded_cubin(stem).ok_or_else(|| format!("내장 cubin `{stem}` 없음(nvcc 또는 DS_CUBIN_DIR 필요)"))?;
+            driver.module_load_data(image).map_err(|e| format!("{stem} 모듈 적재 실패: {e}"))?
+        };
         let fast = !matches!(
             std::env::var("HD_FASTNORM").ok().as_deref().map(str::trim),
             Some("0") | Some("off") | Some("false")

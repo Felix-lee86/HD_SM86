@@ -1459,6 +1459,9 @@ async fn health(State(state): State<AppState>) -> Response {
         "near_cap": (state.inner.model_kind == ModelKind::Muse).then_some(state.inner.cfg.kv_resident),
         "spec_decode": state.inner.spec_decode_active,
         "drafter": state.inner.gemma4_info.as_ref().and_then(|i| i.drafter.clone()),
+        "drafter_type": state.inner.gemma4_info.as_ref().and_then(|i| i.drafter_type),
+        "draft_steps": state.inner.gemma4_info.as_ref().and_then(|i| i.draft_steps),
+        "draft_kv_window": state.inner.gemma4_info.as_ref().and_then(|i| i.draft_kv_window),
         "adaptive_spec": state.inner.qwen4_info.as_ref().is_some_and(|i| i.adaptive_spec),
         "ko_gate_alpha": state.inner.qwen4_info.as_ref().map(|i| i.ko_gate_alpha).unwrap_or(0.0),
         "qsa_budget": state.inner.qwen4_info.as_ref().map(|i| i.qsa_budget).unwrap_or(0),
@@ -2990,7 +2993,8 @@ fn apply_heavy_fitq2_muse_defaults(model_path: Option<&str>) {
 
 const USAGE: &str = "사용법: ds-server [--config <toml>] [--bind <addr>] [--model-kind gemma4|muse|qwen4|hy41] [--model <path>] [--model-path <path>] [--drafter-path <path>] [--no-drafter] [--tokenizer-path <path>] [--lego-kv on|off] [--require-gpu]
   Gemma-4(향단엔진 기본): --model-path 하나로 model.fitq(FITQ 1.0 파일/폴더)·fitq_manifest.json(FITQ 2.0 폴더)를 model_type으로 자동 분기,
-    <모델>/drafter/fitq_manifest.json이 있으면 Spec 7 드래프터 원클릭 자동 활성(--drafter-path 최우선, --no-drafter 또는 HD_DRAFTER=0이면 끔),
+    <모델>/drafter/fitq_manifest.json이 있으면 DFlash(K=7) 또는 EAGLE-3를 자동 감지(--drafter-path 최우선, --no-drafter 또는 HD_DRAFTER=0이면 끔),
+    EAGLE-3는 HD_E3_STEPS(3~6, 기본 4)와 HD_E3_KV_WIN(기본 4096)으로 제안 수와 KV 창을 지정,
     컨텍스트는 DS_MAX_CTX(또는 DS_MAX_CONTEXT) 명시값 우선, 없으면 여유 VRAM 기반 자동(최대 262144)
   --tokenizer-path (또는 DS_TOKENIZER_PATH): tokenizer.json 또는 tiktoken.model 파일/디렉토리 경로 명시
   --require-gpu (또는 DS_REQUIRE_GPU=1|true|on): CUDA sm_86 초기화/가중치 적재 실패 시 cpu_sim 폴백 없이 즉시 종료(exit 1)

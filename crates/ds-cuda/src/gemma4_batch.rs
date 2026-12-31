@@ -1155,7 +1155,7 @@ impl<'d> Gemma4GpuExec<'d> {
         let (rows, ntaps) = (rows.max(VERIFY).max(self.tap_cap), ntaps.max(self.tap_n).max(1));
         self.taps = Some(self.drv.mem_alloc(ntaps * rows * self.cfg.hidden_size * 4).map_err(|e| e.to_string())?);
         (self.tap_cap, self.tap_n) = (rows, ntaps);
-        self.verify_graph = [None, None];
+        self.verify_graph = Default::default();
         Ok(())
     }
 
@@ -1166,7 +1166,7 @@ impl<'d> Gemma4GpuExec<'d> {
 
     /// HD-P3-D: 연속 1~8개 입력을 검증하고 행별 argmax(GPU, `argmax_f32_kernel`: NaN→-inf, 동점은 작은 ID)만
     /// 돌려준다. 로짓 [M, vocab] D2H와 호스트 argmax가 없다. `taps`면 층 종료 잔차 [5][M][H]도 캡처한다.
-    /// M=8·탭 캡처는 CUDA Graph 1개로 캐시한다(`HD_CUDA_GRAPH`). 행 로짓은 [`Self::forward_batch_tokens`]와 같은
+    /// M=4~8·탭 캡처는 행 수별 CUDA Graph로 캐시한다(`HD_CUDA_GRAPH`). 행 로짓은 [`Self::forward_batch_tokens`]와 같은
     /// `enqueue_rows` 산출이라 AR M=1과 비트 동일하다.
     pub fn verify_greedy(
         &mut self,
@@ -1216,11 +1216,11 @@ impl<'d> Gemma4GpuExec<'d> {
         self.sdec_invalidate(start_pos);
         let sparse = self.sdec_prepare(start_pos, end - 1)?;
         let si = usize::from(sparse.on());
-        let cached = self.use_graph && m == VERIFY && taps.is_some() && sparse != SdecMode::Mixed;
+        let cached = self.use_graph && (4..=VERIFY).contains(&m) && taps.is_some() && sparse != SdecMode::Mixed;
         if cached {
             let key = taps.unwrap_or(&[]).to_vec();
-            if self.verify_graph[si].as_ref().map_or(true, |(_, k)| *k != key) {
-                self.verify_graph[si] = None;
+            if self.verify_graph[si][m - 1].as_ref().map_or(true, |(_, k)| *k != key) {
+                self.verify_graph[si][m - 1] = None;
                 self.stream.synchronize().map_err(|e| e.to_string())?;
                 self.stream
                     .begin_capture(StreamCaptureMode::ThreadLocal)
@@ -1229,9 +1229,9 @@ impl<'d> Gemma4GpuExec<'d> {
                 let g = self.stream.end_capture().map_err(|e| format!("검증 그래프 캡처 종료 실패: {e}"))?;
                 r?;
                 let exec = g.instantiate(0).map_err(|e| format!("검증 그래프 인스턴스화 실패: {e}"))?;
-                self.verify_graph[si] = Some((exec, key));
+                self.verify_graph[si][m - 1] = Some((exec, key));
             }
-            if let Some((g, _)) = &self.verify_graph[si] {
+            if let Some((g, _)) = &self.verify_graph[si][m - 1] {
                 g.launch(&self.stream).map_err(|e| format!("검증 그래프 리플레이 실패: {e}"))?;
             }
         } else {

@@ -4,7 +4,7 @@
 //!   (`Gemma4GpuWeights::load_from_fitq`), 원클릭 드래프터(`<모델>/drafter/fitq_manifest.json`, `--drafter-path` 최우선,
 //!   `--no-drafter`·`HD_DRAFTER=0`·`DS_SPEC_DECODE=0`으로 끔)
 //! - 컨텍스트: 사용자 명시(`DS_MAX_CTX`/`DS_MAX_CONTEXT`) 최우선, 아니면 `cuMemGetInfo_v2` 여유 VRAM 기반 자동(최대 262,144)
-//! - 디코드: T≤0.01·JSON 제약 없음 + 드래프터 → Spec 7(`gemma4_spec_generate`와 같은 순서·커널, AR과 비트 동일),
+//! - 디코드: T≤0.01·JSON 제약 없음 + 드래프터 → Spec K(`gemma4_spec_generate`와 같은 순서·커널, AR과 비트 동일),
 //!   그 밖(T>0·JSON 제약·드래프터 없음) → AR(호스트 로짓, JSON 마스킹, Coupled Gumbel-Max)
 //! - 멀티턴 Prefix 재사용(직전 KV 토큰 열과 공통 접두, SWA 링 경계 검사)과 취소·오류 시 KV 장부 롤백
 
@@ -18,7 +18,8 @@ use ds_core::{
     SamplerConfig, VocabByteIndex,
 };
 use ds_cuda::driver::CUcontext;
-use ds_cuda::gemma4_dflash::{accept_len, drafter_env_disabled, resolve_drafter_dir, Gemma4Drafter, G4DF_BLOCK, G4DF_DRAFTS};
+use ds_cuda::gemma4_dflash::{accept_len, drafter_env_disabled, resolve_drafter_dir, G4DF_BLOCK, G4DF_DRAFTS};
+use ds_cuda::gemma4_eagle3::Gemma4Draft;
 use ds_cuda::gemma4_gpu_exec::{exec_vram_estimate, Gemma4GpuExec};
 use ds_cuda::gemma4_weights::Gemma4GpuWeights;
 use ds_cuda::CudaDriver;
@@ -74,6 +75,9 @@ pub struct Gemma4RuntimeInfo {
     pub max_ctx: usize,
     pub spec_decode: bool,
     pub drafter: Option<String>,
+    pub drafter_type: Option<&'static str>,
+    pub draft_steps: Option<usize>,
+    pub draft_kv_window: Option<usize>,
     pub draft_svd: bool,
     pub cublas: bool,
     pub chunk_rows: usize,
@@ -95,7 +99,7 @@ pub struct Gemma4Request<'a> {
 /// Gemma 4 GPU 서빙 런타임. CUDA 자원은 프로세스 수명 동안 유지한다(드라이버·가중치 `Box::leak`).
 pub struct Gemma4GpuRuntime {
     // 필드 drop 순서: 드래프터 → 실행기(가중치·드라이버는 'static 누수).
-    drafter: Option<Gemma4Drafter<'static>>,
+    drafter: Option<Gemma4Draft<'static>>,
     exec: Gemma4GpuExec<'static>,
     drv: &'static CudaDriver,
     weights: &'static Gemma4GpuWeights<'static>,
@@ -203,7 +207,7 @@ impl Gemma4GpuRuntime {
         let hidden = cfg.hidden_size;
         let drafter_need = |ctx: usize| -> std::result::Result<u64, String> {
             match &drafter_dir {
-                Some(d) => Gemma4Drafter::vram_estimate(d, hidden, ctx),
+                Some(d) => Gemma4Draft::vram_estimate(d, hidden, ctx),
                 None => Ok(0),
             }
         };
@@ -235,15 +239,15 @@ impl Gemma4GpuRuntime {
         let drafter = match &drafter_dir {
             Some(d) => {
                 let t = Instant::now();
-                let dr = Gemma4Drafter::load(&mut exec, d)?;
+                let dr = Gemma4Draft::load(&mut exec, d)?;
                 eprintln!(
                     "[gemma4] 드래프터 {} 적재 {:.1}s 가중치 {:.3} GiB 상태 {:.3} GiB 탭 {:?} 탭행 {}",
                     d.display(),
                     t.elapsed().as_secs_f64(),
-                    dr.weight_bytes as f64 / GIB,
+                    dr.weight_bytes() as f64 / GIB,
                     dr.state_bytes() as f64 / GIB,
                     dr.tap_layers(),
-                    dr.opts.tap_rows
+                    dr.tap_rows()
                 );
                 Some(dr)
             }
@@ -259,7 +263,7 @@ impl Gemma4GpuRuntime {
         let free1 = drv.mem_get_info().map_err(|e| format!("mem_get_info 실패: {e}"))?.0;
         let rows = exec.aux_layout().rows;
         let (tap_layers, tap_rows) =
-            drafter.as_ref().map_or((Vec::new(), 0), |d| (d.tap_layers().to_vec(), d.opts.tap_rows));
+            drafter.as_ref().map_or((Vec::new(), 0), |d| (d.tap_layers().to_vec(), d.tap_rows()));
         let stop_ids = load_stop_ids(&dir, &tokenizer);
         let template = Gemma4ChatTemplate::for_config(&cfg);
         eprintln!(
@@ -272,7 +276,7 @@ impl Gemma4GpuRuntime {
             total as f64 / GIB,
             max_ctx,
             rows,
-            if drafter.is_some() { "7(fq4 드래프터)" } else { "꺼짐" },
+            drafter.as_ref().map_or_else(|| "꺼짐".into(), |d| format!("{}({})", d.steps(), d.name())),
             exec.cublas_active(),
             gpu_sm_count
         );
@@ -316,11 +320,14 @@ impl Gemma4GpuRuntime {
             max_ctx: self.max_ctx,
             spec_decode: self.drafter.is_some(),
             drafter: self.drafter_dir.as_ref().map(|d| d.display().to_string()),
+            drafter_type: self.drafter.as_ref().map(Gemma4Draft::name),
+            draft_steps: self.drafter.as_ref().map(Gemma4Draft::steps),
+            draft_kv_window: self.drafter.as_ref().and_then(|d| matches!(d, Gemma4Draft::Eagle(_)).then(|| d.tap_rows())),
             draft_svd: self.drafter.as_ref().is_some_and(|d| d.has_svd()),
             cublas: self.exec.cublas_active(),
             chunk_rows: self.rows,
             weights_bytes: self.weights.stats.total_slab_bytes
-                + self.drafter.as_ref().map_or(0, |d| d.weight_bytes),
+                + self.drafter.as_ref().map_or(0, |d| d.weight_bytes()),
             engine_vram_bytes: self.engine_vram_bytes,
             gpu_sm_count: self.gpu_sm_count,
         }
@@ -422,6 +429,7 @@ impl Gemma4GpuRuntime {
         self.hi_water = HI_WATER_POISON;
         let mut hi = floor;
         let t_pf = Instant::now();
+        // 타깃은 공통 접두를 재사용하되 두 드래프터 모두 이번 요청의 탭 구간만 읽는다.
         let tap_from = ids.len().saturating_sub(self.tap_rows).max(lcp);
         let pf = {
             let Self { exec, drafter, tap_layers, .. } = self;
@@ -433,7 +441,7 @@ impl Gemma4GpuRuntime {
                         lcp,
                         Some((tap_layers.as_slice(), tap_from)),
                         &is_cancelled,
-                        |e, rows, pos0| dr.ctx_from_taps(e, rows, pos0),
+                        |e, rows, pos0| dr.ctx_from_taps(e, rows, pos0, &ids),
                     );
                     dr.set_ctx_start(tap_from);
                     r
@@ -552,7 +560,7 @@ impl Gemma4GpuRuntime {
         }
     }
 
-    /// Spec 7(T=0): `gemma4_spec_generate`와 같은 순서(검증 M=8 → 수락 → 되감기 → 드래프트)·같은 커널.
+    /// Spec K(T=0): `gemma4_spec_generate`와 같은 순서(검증 M=K+1 → 수락 → 되감기 → 드래프트)·같은 커널.
     fn decode_spec<F: FnMut(&str) -> bool>(
         &mut self,
         ids: &[u32],
@@ -579,7 +587,7 @@ impl Gemma4GpuRuntime {
                 st.cancelled = true;
                 return Ok(());
             }
-            let m = G4DF_BLOCK.min(max_ctx.saturating_sub(pos));
+            let m = (dr.steps() + 1).min(max_ctx.saturating_sub(pos));
             if m == 0 {
                 st.ctx_full = true;
                 return Ok(());

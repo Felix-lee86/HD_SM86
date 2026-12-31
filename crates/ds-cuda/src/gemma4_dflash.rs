@@ -6,7 +6,7 @@
 //!   (RHT-128 + A8 → `mma_m16_fused`)로, 선형 사이 원소·norm·RoPE·어텐션은 `gemma4_sm86`의 `g4df_*`로 실행한다.
 //!   conv(`attention_conv`/`mlp_conv`)·선택기(`candidate_selector`)는 텐서 유무로 자동 판별한다(z-lab은 둘 다 없음 →
 //!   타깃 `lm_head` 로짓 argmax). 선택기 코드북 2개(BF16 256 MiB)는 핀 호스트(UVA)에 둔다.
-//! - [`gemma4_spec_generate`]: Spec 7 루프(검증 M=8 → 수락 → 컨텍스트 갱신 + 드래프트, ctx/draft CUDA Graph).
+//! - [`gemma4_spec_generate`]: 공용 루프(검증 M=K+1 → 수락 → 컨텍스트 갱신 + 드래프트, ctx/draft CUDA Graph).
 //! - [`resolve_drafter_dir`]: `<모델>/drafter/fitq_manifest.json` 자동 감지.
 //! - [`Gemma4DFlashRef`]: CPU f64 참조(같은 fq4 가중치 복원, GPU 커널과 독립 코드).
 
@@ -45,9 +45,9 @@ const TOPK_PART_STRIDE: usize = 34;
 const META_INTS: usize = 8;
 /// FITQ2 split-K 목표 CTA 수(타깃 `fitq2_linears`와 같은 값)와 타일 카운터 수.
 const TARGET_CTAS: u32 = 126;
-const COUNTER_TILES: u32 = 1024;
+pub(crate) const COUNTER_TILES: u32 = 1024;
 /// FITQ2 split-K 부분합 작업 공간.
-const WORK_BYTES: usize = 16 << 20;
+pub(crate) const WORK_BYTES: usize = 16 << 20;
 const PRED: &str = "candidate_selector.predecessor_codebook";
 const SUCC: &str = "candidate_selector.successor_codebook";
 
@@ -662,6 +662,27 @@ fn lp(grid: [usize; 3], block: u32, smem: u32) -> Gemma4LaunchPlan {
     Gemma4LaunchPlan { grid: [grid[0] as u32, grid[1] as u32, grid[2] as u32], block, smem }
 }
 
+/// DFlash와 EAGLE-3 공용 FITQ2 B128 선형. 작업 주소는 A8, scale/sum, 부분합, 카운터 순이다.
+pub(crate) fn draft_linear(
+    ex: &Gemma4GpuExec<'_>, fq: &Fitq2Kernels<'_>, p: &Fitq2ProjBinding,
+    x: u64, y: u64, m: usize, [q, sx, w, c]: [u64; 4],
+) -> R<()> {
+    let st = ex.stream();
+    let m32 = m as u32;
+    let sum = sx + (m * (p.k as usize / 128) * 4) as u64;
+    fq.quant_a8_b128_f32(st, x, p.sign_in, q, sx, sum, m32, p.k, p.rot_in)?;
+    // HD-P3-B3: 공용 m16_fused와 같은 S·같은 산술의 심층 cp.async 커널(비트 동일 → 드래프트·τ 불변).
+    if let Some(s) = crate::fitq2_exec::fitq2_m16_fused_plan(p.n, p.k, m32, p.code_id, p.rot_out, TARGET_CTAS, true) {
+        if ex.g4q_enabled() && ex.kernels().fq2_mma(st, &[(*p, y)], q, sx, sum, m32, s, w, WORK_BYTES, c, COUNTER_TILES)? {
+            return Ok(());
+        }
+    }
+    if !fq.mma_m16_fused(st, p, q, sx, sum, y, m32, w, WORK_BYTES, c, COUNTER_TILES, TARGET_CTAS, true)? {
+        fq.mma_s8_b128_f32(st, p, q, sx, sum, y, m32)?;
+    }
+    Ok(())
+}
+
 /// Gemma-4 드래프터 GPU 실행기. 타깃 실행기의 스트림·`lm_head`·임베딩·탭 버퍼를 공유한다.
 pub struct Gemma4Drafter<'d> {
     drv: &'d CudaDriver,
@@ -966,24 +987,10 @@ impl<'d> Gemma4Drafter<'d> {
     /// FITQ2 선형 1개: 입력 `x`([m][K] f32) → 행렬별 RHT-128 부호 + 128원소 A8 → `mma_m16_fused`(가중치 1회 적재,
     /// 4워드 배수 타일이 아니거나 N이 128 배수가 아니면 `mma_s8_b128`).
     fn lin(&self, ex: &Gemma4GpuExec<'d>, x: u64, p: &Fitq2ProjBinding, y: u64, m: usize) -> R<()> {
-        let st = ex.stream();
         if p.k as usize > self.max_k || !(1..=G4DF_BLOCK).contains(&m) {
             return Err(format!("드래프터 선형 K {} / m {m} 범위 초과", p.k));
         }
-        let (q, sx, m32) = (self.b.a_q, self.b.a_s, m as u32);
-        let sum = sx + (m * (p.k as usize / 128) * 4) as u64;
-        self.fq.quant_a8_b128_f32(st, x, p.sign_in, q, sx, sum, m32, p.k, p.rot_in)?;
-        let (w, c) = (self.b.work, self.b.counters);
-        // HD-P3-B3: 공용 m16_fused와 같은 S·같은 산술의 심층 cp.async 커널(비트 동일 → 드래프트·τ 불변).
-        if let Some(s) = crate::fitq2_exec::fitq2_m16_fused_plan(p.n, p.k, m32, p.code_id, p.rot_out, TARGET_CTAS, true) {
-            if ex.g4q_enabled() && ex.kernels().fq2_mma(st, &[(*p, y)], q, sx, sum, m32, s, w, WORK_BYTES, c, COUNTER_TILES)? {
-                return Ok(());
-            }
-        }
-        if !self.fq.mma_m16_fused(st, p, q, sx, sum, y, m32, w, WORK_BYTES, c, COUNTER_TILES, TARGET_CTAS, true)? {
-            self.fq.mma_s8_b128_f32(st, p, q, sx, sum, y, m32)?;
-        }
-        Ok(())
+        draft_linear(ex, &self.fq, p, x, y, m, [self.b.a_q, self.b.a_s, self.b.work, self.b.counters])
     }
 
     /// RMSNorm → `xn`. `o`가 있으면 먼저 h += a(conv면 finish conv, 아니면 o 그대로).
@@ -1236,7 +1243,7 @@ impl<'d> Gemma4Drafter<'d> {
         }
     }
 
-    fn capture(ex: &Gemma4GpuExec<'d>, f: impl FnOnce() -> R<()>) -> R<CudaGraphExec<'d>> {
+    pub(crate) fn capture(ex: &Gemma4GpuExec<'d>, f: impl FnOnce() -> R<()>) -> R<CudaGraphExec<'d>> {
         let st = ex.stream();
         st.synchronize().map_err(s)?;
         st.begin_capture(StreamCaptureMode::ThreadLocal).map_err(|e| format!("드래프터 그래프 캡처 시작 실패: {e}"))?;
@@ -1361,15 +1368,16 @@ impl<'d> Gemma4Drafter<'d> {
     }
 }
 
-/// Spec 7 통계(호스트 벽시계, 단계마다 스트림 동기화 지점에서 측정).
+/// 투기 디코드 통계(호스트 벽시계, 단계마다 스트림 동기화 지점에서 측정).
 #[derive(Default, Debug, Clone)]
 pub struct Gemma4SpecStats {
     pub rounds: usize,
+    pub proposed: usize,
     pub prefill_s: f64,
     pub decode_s: f64,
-    /// 드래프트(앵커 임베딩·메타 H2D + ctx 그래프 + draft 그래프 + 28 B D2H).
+    /// 드래프트(입력·타깃 탭 갱신, 드래프트 실행 및 ID 회수).
     pub draft_s: f64,
-    /// 검증(입력 H2D + 검증 그래프 + argmax 8개 D2H).
+    /// 검증(입력 H2D + 검증 그래프 + argmax M개 D2H).
     pub verify_s: f64,
     /// 수락 길이 k(1..=8) 히스토그램.
     pub k_hist: [usize; 9],
@@ -1382,18 +1390,18 @@ impl Gemma4SpecStats {
         tot as f64 / self.rounds.max(1) as f64
     }
 
-    /// 드래프트 수락률(수락 드래프트 / 제안 7개).
+    /// 드래프트 수락률(수락 드래프트 / 실제 검증한 제안 수).
     pub fn accept_rate(&self) -> f64 {
         let acc: usize = (1..=8).map(|k| self.k_hist[k] * (k - 1)).sum();
-        acc as f64 / (self.rounds.max(1) * G4DF_DRAFTS) as f64
+        acc as f64 / self.proposed.max(1) as f64
     }
 }
 
-/// Spec 7 탐욕 생성: 탭 캡처 프리필 → (검증 M=8 → 수락 → 컨텍스트 갱신 + 드래프트) 반복.
+/// 탐욕 생성: 탭 캡처 프리필 → (검증 M=K+1 → 수락 → 컨텍스트 갱신 + 드래프트) 반복.
 /// 결과 토큰은 AR(M=1, 같은 프리필)과 같다. `eos`를 만나면 그 토큰까지(포함), 최대 `n_gen`개.
 pub fn gemma4_spec_generate<'d>(
     ex: &mut Gemma4GpuExec<'d>,
-    dr: &mut Gemma4Drafter<'d>,
+    dr: &mut crate::gemma4_eagle3::Gemma4Draft<'d>,
     prompt: &[u32],
     n_gen: usize,
     eos: &[u32],
@@ -1407,9 +1415,9 @@ pub fn gemma4_spec_generate<'d>(
     dr.reset();
     let taps = dr.tap_layers().to_vec();
     let p = prompt.len();
-    let tap_from = p.saturating_sub(dr.opts.tap_rows);
+    let tap_from = p.saturating_sub(dr.tap_rows());
     let t0 = Instant::now();
-    let logits = ex.prefill_tokens_tapped(prompt, 0, &taps, tap_from, |e, rows, pos0| dr.ctx_from_taps(e, rows, pos0))?;
+    let logits = ex.prefill_tokens_tapped(prompt, 0, &taps, tap_from, |e, rows, pos0| dr.ctx_from_taps(e, rows, pos0, prompt))?;
     dr.set_ctx_start(tap_from);
     let mut root = argmax_first(&logits);
     st.prefill_s = t0.elapsed().as_secs_f64();
@@ -1423,7 +1431,7 @@ pub fn gemma4_spec_generate<'d>(
         let mut drafts = dr.round(ex, 0, 0, root, pos)?;
         st.draft_s += td.elapsed().as_secs_f64();
         loop {
-            let m = G4DF_BLOCK.min(max_ctx.saturating_sub(pos));
+            let m = (dr.steps() + 1).min(max_ctx.saturating_sub(pos));
             if m == 0 {
                 break;
             }
@@ -1440,6 +1448,7 @@ pub fn gemma4_spec_generate<'d>(
             }
             ex.rewind_verified(pos + k)?;
             st.k_hist[k] += 1;
+            st.proposed += m - 1;
             st.rounds += 1;
             let from = out.len();
             out.extend_from_slice(&window[1..k]);
@@ -1947,11 +1956,19 @@ mod tests {
         assert_eq!((default_tap_rows(4096), default_tap_rows(262_144)), (G4DF_TAP_ROWS, G4DF_TAP_ROWS_LONG));
         let mut st = Gemma4SpecStats::default();
         st.rounds = 4;
+        st.proposed = st.rounds * G4DF_DRAFTS;
         st.k_hist[1] = 1;
         st.k_hist[3] = 2;
         st.k_hist[8] = 1;
         assert!((st.tau() - 3.75).abs() < 1e-12);
         assert!((st.accept_rate() - 11.0 / 28.0).abs() < 1e-12);
+        // K=3 두 라운드와 컨텍스트 끝에서 제안 1개만 검증한 라운드.
+        let mut short = Gemma4SpecStats::default();
+        short.rounds = 3;
+        short.proposed = 3 + 3 + 1;
+        short.k_hist[4] = 1;
+        short.k_hist[2] = 2;
+        assert!((short.accept_rate() - 5.0 / 7.0).abs() < 1e-12);
     }
 
     #[test]

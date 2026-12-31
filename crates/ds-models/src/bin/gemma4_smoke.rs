@@ -2,16 +2,17 @@
 //! `--gpu`이면 GPU 적재 → 탐욕(T=0) 생성 → 텍스트·VRAM·tok/s 출력.
 //!
 //! 사용: `gemma4_smoke <model_dir> [--gpu] [--chat] [--specmem] [--verify8] [--max-ctx N] [--gen N] [--prompt TEXT]...
-//!        [--drafter-path DIR] [--no-drafter]`
+//!        [--drafter-path DIR] [--no-drafter] [--e3-check FILE]`
 //! GPU 선택은 `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=<n>`로 외부에서 고정한다.
-//! HD-P3-D: `--drafter-path`가 최우선이고, 없으면 `<model_dir>/drafter/fitq_manifest.json`이 있을 때 Spec 7을
+//! HD-P3-D: `--drafter-path`가 최우선이고, 없으면 `<model_dir>/drafter/fitq_manifest.json`이 있을 때 DFlash/EAGLE-3를
 //! 자동으로 켠다(드래프터 = FITQ 2.0 `fitq_manifest.json` 폴더, `HD_DRAFTER=0`·`--no-drafter`로 끔). 드래프터가 없으면
 //! 기존 AR·SpecMem 경로 그대로다.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
-use ds_cuda::gemma4_dflash::{drafter_env_disabled, gemma4_spec_generate, resolve_drafter_dir, Gemma4Drafter};
+use ds_cuda::gemma4_dflash::{drafter_env_disabled, gemma4_spec_generate, resolve_drafter_dir};
+use ds_cuda::gemma4_eagle3::Gemma4Draft;
 use ds_cuda::gemma4_gpu_exec::Gemma4GpuExec;
 use ds_cuda::gemma4_weights::{Gemma4GpuWeights, Gemma4WeightPlan};
 use ds_cuda::CudaDriver;
@@ -33,6 +34,7 @@ struct Args {
     drafter_path: Option<PathBuf>,
     no_drafter: bool,
     df_check: bool,
+    e3_check: Option<PathBuf>,
     max_ctx: usize,
     gen: usize,
     prompts: Vec<String>,
@@ -43,7 +45,7 @@ fn parse_args() -> Result<Args, String> {
     let dir = PathBuf::from(it.next().ok_or("모델 디렉터리 인자 누락")?);
     let mut a = Args {
         dir, gpu: false, chat: false, cpu_ref: false, specmem: false, verify8: false, drafter_path: None,
-        no_drafter: false, df_check: false, max_ctx: 4096, gen: 48, prompts: Vec::new(),
+        no_drafter: false, df_check: false, e3_check: None, max_ctx: 4096, gen: 48, prompts: Vec::new(),
     };
     while let Some(k) = it.next() {
         match k.as_str() {
@@ -55,6 +57,7 @@ fn parse_args() -> Result<Args, String> {
             "--drafter-path" => a.drafter_path = Some(PathBuf::from(it.next().ok_or("--drafter-path 값")?)),
             "--no-drafter" => a.no_drafter = true,
             "--df-check" => a.df_check = true,
+            "--e3-check" => a.e3_check = Some(PathBuf::from(it.next().ok_or("--e3-check 골든 파일")?)),
             "--max-ctx" => a.max_ctx = it.next().ok_or("--max-ctx 값")?.parse().map_err(|e| format!("{e}"))?,
             "--gen" => a.gen = it.next().ok_or("--gen 값")?.parse().map_err(|e| format!("{e}"))?,
             "--prompt" => a.prompts.push(it.next().ok_or("--prompt 값")?),
@@ -65,6 +68,9 @@ fn parse_args() -> Result<Args, String> {
             }
             other => return Err(format!("알 수 없는 인자 {other}")),
         }
+    }
+    if a.e3_check.is_some() && (!a.gpu || a.df_check || a.cpu_ref) {
+        return Err("--e3-check FILE은 --gpu 단독 검사에서 사용합니다".into());
     }
     if a.prompts.is_empty() {
         a.prompts = vec!["The capital of South Korea is".into(), "대한민국의 수도는".into()];
@@ -203,7 +209,7 @@ fn run() -> Result<(), String> {
     let disabled = a.no_drafter || drafter_env_disabled(std::env::var("HD_DRAFTER").ok().as_deref());
     let drafter_dir = resolve_drafter_dir(&a.dir, a.drafter_path.as_deref(), disabled);
     let drafter_reserve = match &drafter_dir {
-        Some(d) => Gemma4Drafter::vram_estimate(d, gcfg.hidden_size, a.max_ctx)?,
+        Some(d) => Gemma4Draft::vram_estimate(d, gcfg.hidden_size, a.max_ctx)?,
         None => 0,
     };
     let hold = if drafter_reserve > 0 {
@@ -216,17 +222,24 @@ fn run() -> Result<(), String> {
     let mut drafter = match &drafter_dir {
         Some(d) => {
             let t = Instant::now();
-            let dr = Gemma4Drafter::load(&mut exec, d)?;
-            println!(
-                "[dflash] drafter {} load {:.1}s 가중치 VRAM {:.3} GiB 핀 호스트 {:.3} GiB 상태 {:.3} GiB 선택기 {} opts {:?}",
-                d.display(),
-                t.elapsed().as_secs_f64(),
-                dr.weight_bytes as f64 / GIB,
-                dr.host_bytes as f64 / GIB,
-                dr.state_bytes() as f64 / GIB,
-                dr.has_selector(),
-                dr.opts
-            );
+            let dr = Gemma4Draft::load(&mut exec, d)?;
+            match &dr {
+                Gemma4Draft::Eagle(_) => println!(
+                    "[eagle3] drafter {} load {:.1}s 가중치 {:.3} GiB 상태 {:.3} GiB 탭 {:?} 창={} K={}",
+                    d.display(), t.elapsed().as_secs_f64(), dr.weight_bytes() as f64 / GIB,
+                    dr.state_bytes() as f64 / GIB, dr.tap_layers(), dr.tap_rows(), dr.steps()
+                ),
+                Gemma4Draft::DFlash(dr) => println!(
+                    "[dflash] drafter {} load {:.1}s 가중치 VRAM {:.3} GiB 핀 호스트 {:.3} GiB 상태 {:.3} GiB 선택기 {} opts {:?}",
+                    d.display(),
+                    t.elapsed().as_secs_f64(),
+                    dr.weight_bytes as f64 / GIB,
+                    dr.host_bytes as f64 / GIB,
+                    dr.state_bytes() as f64 / GIB,
+                    dr.has_selector(),
+                    dr.opts
+                ),
+            }
             Some(dr)
         }
         None => None,
@@ -242,6 +255,9 @@ fn run() -> Result<(), String> {
     );
 
     println!("[gpu] 청크 최대 {}행", exec.aux_layout().rows);
+    if let Some(path) = &a.e3_check {
+        return drafter.as_mut().ok_or("--e3-check 드래프터 없음")?.check(&exec, path);
+    }
     let eos: Vec<u32> = ["<eos>", "<turn|>", "<end_of_turn>"]
         .iter()
         .filter_map(|s| tok.token_id(s))
@@ -263,6 +279,7 @@ fn run() -> Result<(), String> {
         }
         if let (Some(dr), true, Some(d)) = (drafter.as_mut(), a.df_check, drafter_dir.as_ref()) {
             let t = Instant::now();
+            let Gemma4Draft::DFlash(dr) = dr else { return Err("--df-check에는 DFlash가 필요합니다".into()); };
             let (cos, drafts) = ds_cuda::gemma4_dflash::gemma4_drafter_check(&mut exec, dr, d, &ids)?;
             println!("[df-check] {} tok 행별 cos {:?} drafts {:?} ({:.1}s)", ids.len(), cos, drafts, t.elapsed().as_secs_f64());
             continue;
@@ -280,7 +297,8 @@ fn run() -> Result<(), String> {
             println!("[text] {decoded}");
             let r = st.rounds.max(1) as f64;
             println!(
-                "[dflash] rounds={} tau={:.3} accept={:.2}% draft={:.3} ms verify={:.3} ms round={:.3} ms hist={:?}",
+                "[{}] rounds={} tau={:.3} accept={:.2}% draft={:.3} ms verify={:.3} ms round={:.3} ms hist={:?}",
+                dr.name(),
                 st.rounds,
                 st.tau(),
                 100.0 * st.accept_rate(),

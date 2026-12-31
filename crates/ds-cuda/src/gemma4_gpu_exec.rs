@@ -850,10 +850,10 @@ pub struct Gemma4GpuExec<'d> {
     /// HD-P3-D: 탭 버퍼 용량(행·탭 수). 검증 그래프가 주소를 굳히므로 그래프 캡처 전에 [`Self::reserve_taps`]로 확정한다.
     tap_cap: usize,
     tap_n: usize,
-    /// HD-P3-D: GPU argmax(`embed_lmhead`)와 검증 ID 출력 버퍼, M=8·탭 캡처 검증 그래프(탭 층 키).
+    /// HD-P3-D: GPU argmax(`embed_lmhead`)와 검증 ID 출력 버퍼, [밀집/희소][M-1] 검증 그래프(탭 층 키).
     argmax_mod: Option<Gemma4Kernels<'d>>,
     verify_ids: Option<DeviceBuf<'d>>,
-    verify_graph: [Option<(CudaGraphExec<'d>, Vec<usize>)>; 2],
+    verify_graph: [[Option<(CudaGraphExec<'d>, Vec<usize>)>; VERIFY]; 2],
     /// HD-DEC-LONG: 장문 디코드·검증 희소 전역 어텐션 설정·버퍼와 요약 완료 타일 수([`sparse_dec`]).
     sdec: SparseDecCfg,
     sdec_lay: Option<sparse_dec::SdecLayout>,
@@ -973,7 +973,7 @@ pub(crate) fn chunk_trim(w: &Gemma4GpuWeights<'_>, cfg: &Gemma4GpuConfig) -> Aux
     t
 }
 
-fn f32_bytes(values: &[f32]) -> &[u8] {
+pub(crate) fn f32_bytes(values: &[f32]) -> &[u8] {
     // SAFETY: f32는 self-describing POD이고 슬라이스 수명 동안 유효하다.
     unsafe {
         std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * 4)
@@ -1227,7 +1227,7 @@ impl<'d> Gemma4GpuExec<'d> {
             chunk,
             batch, taps: None, tap_rows: 0, rewind_floor: 0,
             graphs: [[None, None], [None, None]],
-            tap_cap: 0, tap_n: 0, argmax_mod: None, verify_ids: None, verify_graph: [None, None],
+            tap_cap: 0, tap_n: 0, argmax_mod: None, verify_ids: None, verify_graph: Default::default(),
             sdec, sdec_lay, sdec_buf, sum_hi: 0,
         })
     }
@@ -1466,7 +1466,7 @@ impl<'d> Gemma4GpuExec<'d> {
         Ok(())
     }
 
-    fn embed_row(&mut self, token: u32, scale: f32, out: &mut [f32]) -> Result<(), String> {
+    pub(crate) fn embed_row(&mut self, token: u32, scale: f32, out: &mut [f32]) -> Result<(), String> {
         if let Some((pack, shard)) = &self.mapped_embed {
             let data = pack.shard_bytes(*shard).ok_or("임베딩 mmap 누락")?;
             lookup_embed_scaled(&mut std::io::Cursor::new(data), &self.embed_tokens, token, scale, out)
