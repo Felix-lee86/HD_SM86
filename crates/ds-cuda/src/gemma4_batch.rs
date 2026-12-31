@@ -25,7 +25,7 @@ pub(super) struct Batch<'d> {
 /// - 전역 희소: 청크 시작 ≥ `HD_SPARSE_FROM`이면 싱크 `HD_SPARSE_SINK`키 + 선택 `HD_SPARSE_TOPK`키(32키 타일)
 ///   + 국소 `HD_SPARSE_LOCAL`키 + 청크 자신만 본다. 선택은 표본 `HD_SPARSE_SAMPLE`행 × 그룹 질의의 거친 질량
 ///   (q·중앙 + `HD_SPARSE_ALPHA`·|q|·반경), 프롬프트 마지막 청크의 끝 `HD_SPARSE_TAIL`행은 전체 키를 정독한다.
-///   KV 캐시는 그대로 전량 저장되고 디코드·검증은 항상 전체를 읽는다.
+///   KV 캐시는 그대로 전량 저장된다(디코드·검증의 장문 희소는 `gemma4_sparse_dec`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PfAttnCfg {
     /// `HD_EXACT_PREFILL=1`: 66fcfb17 경로(2-pass·완전 정독·고정 크기 청크 분할).
@@ -1056,7 +1056,10 @@ impl<'d> Gemma4GpuExec<'d> {
                 .map_err(|e| e.to_string())?;
         }
         self.kv_pos = start;
-        self.enqueue_rows(m, logits_rows, taps)?;
+        // HD-DEC-LONG: M <= 8 행 묶음의 마지막 위치가 희소면 요약 보충 후 희소 커널(청크는 프리필 경로 그대로).
+        self.sdec_invalidate(start);
+        let sparse = if m <= VERIFY { self.sdec_prepare(start, end - 1)? } else { SdecMode::Off };
+        self.enqueue_rows(m, logits_rows, taps, sparse)?;
         let mut out = vec![0f32; logits_rows * self.cfg.vocab_size];
         if !out.is_empty() {
             let ptr = if logits_rows > 1 {
@@ -1152,7 +1155,7 @@ impl<'d> Gemma4GpuExec<'d> {
         let (rows, ntaps) = (rows.max(VERIFY).max(self.tap_cap), ntaps.max(self.tap_n).max(1));
         self.taps = Some(self.drv.mem_alloc(ntaps * rows * self.cfg.hidden_size * 4).map_err(|e| e.to_string())?);
         (self.tap_cap, self.tap_n) = (rows, ntaps);
-        self.verify_graph = None;
+        self.verify_graph = [None, None];
         Ok(())
     }
 
@@ -1209,26 +1212,30 @@ impl<'d> Gemma4GpuExec<'d> {
             .map_err(|e| e.to_string())?;
         self.kv_pos = start_pos;
         let tap_arg = taps.map(|t| (t, 0usize));
-        let cached = self.use_graph && m == VERIFY && taps.is_some();
+        // HD-DEC-LONG: 마지막 행이 희소면 요약 보충(그래프 밖) 후 희소 검증 그래프(슬롯 1). 경계 혼합 묶음은 eager.
+        self.sdec_invalidate(start_pos);
+        let sparse = self.sdec_prepare(start_pos, end - 1)?;
+        let si = usize::from(sparse.on());
+        let cached = self.use_graph && m == VERIFY && taps.is_some() && sparse != SdecMode::Mixed;
         if cached {
             let key = taps.unwrap_or(&[]).to_vec();
-            if self.verify_graph.as_ref().map_or(true, |(_, k)| *k != key) {
-                self.verify_graph = None;
+            if self.verify_graph[si].as_ref().map_or(true, |(_, k)| *k != key) {
+                self.verify_graph[si] = None;
                 self.stream.synchronize().map_err(|e| e.to_string())?;
                 self.stream
                     .begin_capture(StreamCaptureMode::ThreadLocal)
                     .map_err(|e| format!("검증 그래프 캡처 시작 실패: {e}"))?;
-                let r = self.enqueue_rows(m, m, tap_arg).and_then(|_| self.enqueue_argmax(m));
+                let r = self.enqueue_rows(m, m, tap_arg, sparse).and_then(|_| self.enqueue_argmax(m));
                 let g = self.stream.end_capture().map_err(|e| format!("검증 그래프 캡처 종료 실패: {e}"))?;
                 r?;
                 let exec = g.instantiate(0).map_err(|e| format!("검증 그래프 인스턴스화 실패: {e}"))?;
-                self.verify_graph = Some((exec, key));
+                self.verify_graph[si] = Some((exec, key));
             }
-            if let Some((g, _)) = &self.verify_graph {
+            if let Some((g, _)) = &self.verify_graph[si] {
                 g.launch(&self.stream).map_err(|e| format!("검증 그래프 리플레이 실패: {e}"))?;
             }
         } else {
-            self.enqueue_rows(m, m, tap_arg)?;
+            self.enqueue_rows(m, m, tap_arg, sparse)?;
             self.enqueue_argmax(m)?;
         }
         let mut raw = [0u8; 32];

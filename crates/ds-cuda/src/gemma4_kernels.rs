@@ -2609,7 +2609,8 @@ mod tests {
         assert!(src.contains(&format!("#define G4_ATTN_MAX_SPLITS {GEMMA4_ATTN_SPLITS}")));
         assert!(src.contains("const int c = (n + n_splits - 1) / n_splits;"));
         assert!(src.contains("*n_active = (n + c - 1) / c;"));
-        assert_eq!(src.matches("if (split >= n_active) return;  // 블록 균일 가드(빈 분할)").count(), 2);
+        // SWA·Global 정독 + HD-DEC-LONG 희소 스텝(정독 행 dmix·희소 행 gsparse) 4곳.
+        assert_eq!(src.matches("if (split >= n_active) return;  // 블록 균일 가드(빈 분할)").count(), 4);
         assert!(src.contains("extern \"C\" __global__ void __launch_bounds__(128)\ngemma4_attn_splitkv_reduce_f32"));
         // 디코드 어텐션 커널은 위치를 디바이스 positions에서만 읽는다(그래프 호환).
         assert!(src.contains("const int pos = positions[m];"));

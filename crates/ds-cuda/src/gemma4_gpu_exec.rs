@@ -845,18 +845,27 @@ pub struct Gemma4GpuExec<'d> {
     taps: Option<DeviceBuf<'d>>,
     tap_rows: usize,
     rewind_floor: usize,
-    graphs: [Option<CudaGraphExec<'d>>; 2],
+    /// `graphs[희소][compute_logits]`(HD-DEC-LONG: 희소 스텝은 별도 그래프, 정독 그래프는 기존 그대로).
+    graphs: [[Option<CudaGraphExec<'d>>; 2]; 2],
     /// HD-P3-D: 탭 버퍼 용량(행·탭 수). 검증 그래프가 주소를 굳히므로 그래프 캡처 전에 [`Self::reserve_taps`]로 확정한다.
     tap_cap: usize,
     tap_n: usize,
     /// HD-P3-D: GPU argmax(`embed_lmhead`)와 검증 ID 출력 버퍼, M=8·탭 캡처 검증 그래프(탭 층 키).
     argmax_mod: Option<Gemma4Kernels<'d>>,
     verify_ids: Option<DeviceBuf<'d>>,
-    verify_graph: Option<(CudaGraphExec<'d>, Vec<usize>)>,
+    verify_graph: [Option<(CudaGraphExec<'d>, Vec<usize>)>; 2],
+    /// HD-DEC-LONG: 장문 디코드·검증 희소 전역 어텐션 설정·버퍼와 요약 완료 타일 수([`sparse_dec`]).
+    sdec: SparseDecCfg,
+    sdec_lay: Option<sparse_dec::SdecLayout>,
+    sdec_buf: Option<DeviceBuf<'d>>,
+    sum_hi: usize,
 }
 
 #[path = "gemma4_batch.rs"]
 mod batch;
+#[path = "gemma4_sparse_dec.rs"]
+mod sparse_dec;
+pub use sparse_dec::{SdecMode, SparseDecCfg};
 /// 청크 프리필 1회 행 수 상한. 1024행 대비 4096행은 GEMM 타일 효율(N=3840·5376 127→190 TOPS)·
 /// 청크당 전문가 전체 디코드·가중치 언팩 횟수를 개선한다(4K 실측 26B/12B/31B +18~24%).
 const CHUNK: usize = 4096;
@@ -885,7 +894,9 @@ fn rows_bytes(w: &Gemma4GpuWeights<'_>, cfg: &Gemma4GpuConfig, rows: usize) -> R
     let (q, s) = a8_buf_bytes(cfg, aux.max_lin_k)?;
     let moe = if cfg.is_moe { moe_slot_layout(cfg)?.total_bytes * rows as u64 } else { 0 };
     let work = batch::work_bytes(w, cfg, rows, true)? as u64;
-    Ok(kv + scratch + aux.total_bytes + (q + s) * rows as u64 + moe + work)
+    // HD-DEC-LONG 희소 디코드 버퍼(행 수와 무관한 상수, 꺼지면 0)도 같은 예산에서 판정한다.
+    let sdec = sparse_dec::sdec_bytes(cfg);
+    Ok(kv + scratch + aux.total_bytes + (q + s) * rows as u64 + moe + work + sdec)
 }
 
 /// HD-P4A 서빙 자동 ctx 예산용: 청크 1024행(행 선택의 최소 단계) 기준 실행기 VRAM 수요
@@ -1173,6 +1184,12 @@ impl<'d> Gemma4GpuExec<'d> {
         };
 
         let batch = batch::Batch::new(driver, weights, &cfg, rows, chunk)?;
+        let sdec = SparseDecCfg::from_env();
+        let sdec_lay = sparse_dec::SdecLayout::new(&cfg, &sdec);
+        let sdec_buf = match &sdec_lay {
+            Some(l) => Some(alloc(l.total, "희소 디코드 버퍼")?),
+            None => None,
+        };
         Ok(Self {
             drv: driver,
             stream,
@@ -1209,8 +1226,9 @@ impl<'d> Gemma4GpuExec<'d> {
             a8_s_off: a8_q_bytes * rows as u64,
             chunk,
             batch, taps: None, tap_rows: 0, rewind_floor: 0,
-            graphs: [None, None],
-            tap_cap: 0, tap_n: 0, argmax_mod: None, verify_ids: None, verify_graph: None,
+            graphs: [[None, None], [None, None]],
+            tap_cap: 0, tap_n: 0, argmax_mod: None, verify_ids: None, verify_graph: [None, None],
+            sdec, sdec_lay, sdec_buf, sum_hi: 0,
         })
     }
 
@@ -1219,6 +1237,7 @@ impl<'d> Gemma4GpuExec<'d> {
         self.kv_pos = 0;
         self.rewind_floor = 0;
         self.tap_rows = 0;
+        self.sum_hi = 0;
     }
 
     /// 마지막으로 기록한 시퀀스 위치의 다음 값.
@@ -1622,15 +1641,18 @@ impl<'d> Gemma4GpuExec<'d> {
         self.stream
             .synchronize()
             .map_err(|e| format!("입력 H2D 동기화 실패: {e}"))?;
+        // HD-DEC-LONG: 희소 행이면 모자란 확정 타일 요약을 그래프 밖에서 채우고 희소 그래프를 쓴다.
+        self.sdec_invalidate(pos);
+        let sparse = self.sdec_prepare(pos, pos)?;
 
         // 2. 층 루프 + (선택) 로짓: Graph 리플레이 또는 eager.
         if self.use_graph {
-            let gi = usize::from(compute_logits);
-            if self.graphs[gi].is_none() {
+            let (si, gi) = (usize::from(sparse.on()), usize::from(compute_logits));
+            if self.graphs[si][gi].is_none() {
                 self.stream
                     .begin_capture(StreamCaptureMode::ThreadLocal)
                     .map_err(|e| format!("그래프 캡처 시작 실패: {e}"))?;
-                let r = self.enqueue_token(compute_logits);
+                let r = self.enqueue_token(compute_logits, sparse);
                 let g = self
                     .stream
                     .end_capture()
@@ -1639,14 +1661,14 @@ impl<'d> Gemma4GpuExec<'d> {
                 let exec = g
                     .instantiate(0)
                     .map_err(|e| format!("그래프 인스턴스화 실패: {e}"))?;
-                self.graphs[gi] = Some(exec);
+                self.graphs[si][gi] = Some(exec);
             }
-            if let Some(g) = &self.graphs[gi] {
+            if let Some(g) = &self.graphs[si][gi] {
                 g.launch(&self.stream)
                     .map_err(|e| format!("그래프 리플레이 실패: {e}"))?;
             }
         } else {
-            self.enqueue_token(compute_logits)?;
+            self.enqueue_token(compute_logits, sparse)?;
         }
         self.kv_pos = pos + 1;
         self.rewind_floor = self.kv_pos;
@@ -1682,11 +1704,18 @@ impl<'d> Gemma4GpuExec<'d> {
     /// CUDA Graph 계약: 고정 주소 버퍼와 디바이스 `positions`만 읽고, 호스트 D2H·동기화·토큰 의존
     /// 호스트 분기가 없다(아래 `graph-body` 구간은 계약 테스트가 정적으로 검사한다).
     // <graph-body-begin>
-    fn enqueue_token(&self, compute_logits: bool) -> Result<(), String> {
-        self.enqueue_rows(1, usize::from(compute_logits), None)
+    fn enqueue_token(&self, compute_logits: bool, sparse: SdecMode) -> Result<(), String> {
+        self.enqueue_rows(1, usize::from(compute_logits), None, sparse)
     }
 
-    fn enqueue_rows(&self, m: usize, logits_rows: usize, taps: Option<(&[usize], usize)>) -> Result<(), String> {
+    /// `sparse`(HD-DEC-LONG): M <= 8 Global 어텐션을 행별 희소 경로로 낸다(정독 행은 기존과 비트 동일).
+    fn enqueue_rows(
+        &self,
+        m: usize,
+        logits_rows: usize,
+        taps: Option<(&[usize], usize)>,
+        sparse: SdecMode,
+    ) -> Result<(), String> {
         let compute_logits = logits_rows > 0;
         let h = self.cfg.hidden_size;
         let x_ptr = self.scratch_ptr(self.scratch.x);
@@ -1720,6 +1749,7 @@ impl<'d> Gemma4GpuExec<'d> {
         let stream = &self.stream;
         // HD-P3-C: 앞 층 끝 잔차·norm이 만든 이 층 qkv 입력 A8(청크 Dense만).
         let mut pre_qkv: Option<(u64, u64, u64)> = None;
+        let mut gl = 0usize;
 
         for (li, layer) in self.layers.iter().enumerate() {
             let binding = self
@@ -1838,6 +1868,9 @@ impl<'d> Gemma4GpuExec<'d> {
                 if m > VERIFY {
                     self.tile_attention(q_ready, q_ptr, slot_base, layer.attention.k_norm.ptr, cos_ptr, sin_ptr,
                         positions_ptr, attn_ptr, m, hd, n_kv, slot, None, logits_rows > 0)?;
+                } else if sparse.on() {
+                    self.sdec_global(gl, q_ptr, slot_base, layer.attention.k_norm.ptr, cos_ptr, sin_ptr,
+                        attn_partial, attn_ptr, positions_ptr, m, slot, sparse == SdecMode::Mixed)?;
                 } else {
                     self.kernels.attn_global_rawwk_decode_i8(
                         stream,
@@ -1857,6 +1890,7 @@ impl<'d> Gemma4GpuExec<'d> {
                         eps,
                     )?;
                 }
+                gl += 1;
             } else {
                 // HD-PF-2000: 청크(M>8)는 K norm·RoPE + V unit norm + INT8 셀 기록을 1-Pass로(같은 식·같은 바이트,
                 // HD_KV_FUSE=0이면 기존 3커널).
@@ -3722,7 +3756,7 @@ mod tests {
         assert!(body.contains("self.moe_gemv(") && body.contains("moe_dn_reduce"));
         assert!(!body.contains("experts_gate_up[") && !body.contains("experts_down["));
         // 어텐션 디코드는 Split-KV 부분합(고정 주소 aux 버퍼) 경로만 사용한다.
-        assert_eq!(body.matches("attn_partial,").count(), 2);
+        assert_eq!(body.matches("attn_partial,").count(), 3);
         assert!(body.contains("attn_partial_o") && body.contains("attn_partial_ml"));
     }
 
