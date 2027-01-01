@@ -460,7 +460,7 @@ impl<'d> Gemma4GpuExec<'d> {
                     unsafe {
                         self.kernels.launch(
                             "gemma4_bf16_gemm",
-                            plan(n / 32, m.div_ceil(64), 256),
+                            plan(n.div_ceil(128), m.div_ceil(32), 256),
                             st,
                             &mut kargs![x, data, y, mi, ni, ki],
                         )?;

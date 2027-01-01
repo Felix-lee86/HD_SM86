@@ -176,44 +176,107 @@ gemma4_residual_norm_a8(const float* __restrict__ x, const __nv_bfloat16* __rest
   if (!tid) g4_a8_meta(sx, sum, row, mx, scale, s, v2);
 }
 
-// 청크 라우터(ExactBf16): y[M,N] = x[M,K]·W[N,K]ᵀ, f32 누산. 64행×32열 타일, BK=32,
-// 스레드당 2행×4열. 행마다 GEMV를 반복하면 가중치를 M번 다시 읽는다. N%32==0, K%32==0.
-extern "C" __global__ void __launch_bounds__(256)
+// 청크 라우터(ExactBf16): y[M,N] = x[M,K]·W[N,K]ᵀ, f32 누산.
+// BF16 텐서코어(m16n8k16, f32 누산)로 32토큰×128열 타일을 처리한다. 가중치는 BF16 원본을
+// 그대로 A로 쓰고, f32 입력 x는 BF16 hi+lo 두 조각으로 나눠 두 번 누산해 정밀도를 유지한다.
+// 계약: N % 16 == 0, K % 32 == 0. grid((N+127)/128, ceil(M/32)), block(256).
+namespace g4r {
+constexpr int BM = 32, BN = 128, BK = 32, WST = 20, XST = 20, OST = 132;
+
+__device__ __forceinline__ void split_bf2(float a, float b, uint32_t& hi, uint32_t& lo) {
+  const __nv_bfloat16 ha = __float2bfloat16_rn(a), hb = __float2bfloat16_rn(b);
+  hi = uint32_t(__bfloat16_as_ushort(ha)) | (uint32_t(__bfloat16_as_ushort(hb)) << 16);
+  const __nv_bfloat16 la = __float2bfloat16_rn(a - __bfloat162float(ha));
+  const __nv_bfloat16 lb = __float2bfloat16_rn(b - __bfloat162float(hb));
+  lo = uint32_t(__bfloat16_as_ushort(la)) | (uint32_t(__bfloat16_as_ushort(lb)) << 16);
+}
+
+__device__ __forceinline__ void mma_bf16(float (&c)[4], uint32_t a0, uint32_t a1,
+                                         uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+}  // namespace g4r
+
+extern "C" __global__ void __launch_bounds__(256, 2)
 gemma4_bf16_gemm(const float* __restrict__ x, const __nv_bfloat16* __restrict__ w,
                  float* __restrict__ y, int M, int N, int K) {
-  __shared__ __align__(16) float xs[32][66];
-  __shared__ __align__(16) float ws[32][36];
-  const int tid = threadIdx.x, m0 = blockIdx.y * 64, n0 = blockIdx.x * 32;
-  const int tm = (tid >> 3) * 2, tn = (tid & 7) * 4;
-  float acc[2][4] = {};
-  for (int k0 = 0; k0 < K; k0 += 32) {
+  using namespace g4r;
+  __shared__ __align__(16) uint32_t sw[BN][WST];
+  __shared__ __align__(16) uint32_t sxh[BM][XST], sxl[BM][XST];
+  __shared__ __align__(16) float so[BM][OST];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int g = lane >> 2, t = lane & 3, wm = warp >> 1, wt = warp & 1;
+  const int n0 = blockIdx.x * BN, m0 = blockIdx.y * BM;
+  float acc[2][2][4] = {};
+  for (int k0 = 0; k0 < K; k0 += BK) {
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      const int i = tid + j * 256, r = i >> 5, c = i & 31;
-      xs[c][r] = m0 + r < M ? x[(size_t)(m0 + r) * K + k0 + c] : 0.f;
+    for (int j = 0; j < 2; ++j) {
+      const int id = tid + j * 256, row = id >> 2, chunk = id & 3;
+      uint4 v = make_uint4(0, 0, 0, 0);
+      if (n0 + row < N)
+        v = __ldg(reinterpret_cast<const uint4*>(w + (size_t)(n0 + row) * K + k0) + chunk);
+      *reinterpret_cast<uint4*>(&sw[row][chunk * 4]) = v;
     }
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const int i = tid + j * 256, r = i >> 5, c = i & 31;
-      ws[c][r] = __bfloat162float(w[(size_t)(n0 + r) * K + k0 + c]);
+    {
+      const int row = tid >> 3, chunk = tid & 7;
+      float4 xv = make_float4(0.f, 0.f, 0.f, 0.f);
+      if (m0 + row < M)
+        xv = __ldg(reinterpret_cast<const float4*>(x + (size_t)(m0 + row) * K + k0) + chunk);
+      uint32_t h0, h1, l0, l1;
+      split_bf2(xv.x, xv.y, h0, l0);
+      split_bf2(xv.z, xv.w, h1, l1);
+      *reinterpret_cast<uint2*>(&sxh[row][chunk * 2]) = make_uint2(h0, h1);
+      *reinterpret_cast<uint2*>(&sxl[row][chunk * 2]) = make_uint2(l0, l1);
     }
     __syncthreads();
 #pragma unroll
-    for (int k = 0; k < 32; ++k) {
-      const float2 a = *reinterpret_cast<const float2*>(&xs[k][tm]);
-      const float4 b = *reinterpret_cast<const float4*>(&ws[k][tn]);
-      acc[0][0] = fmaf(a.x, b.x, acc[0][0]); acc[0][1] = fmaf(a.x, b.y, acc[0][1]);
-      acc[0][2] = fmaf(a.x, b.z, acc[0][2]); acc[0][3] = fmaf(a.x, b.w, acc[0][3]);
-      acc[1][0] = fmaf(a.y, b.x, acc[1][0]); acc[1][1] = fmaf(a.y, b.y, acc[1][1]);
-      acc[1][2] = fmaf(a.y, b.z, acc[1][2]); acc[1][3] = fmaf(a.y, b.w, acc[1][3]);
+    for (int kb = 0; kb < BK; kb += 16) {
+      uint32_t a[2][4];
+#pragma unroll
+      for (int mt = 0; mt < 2; ++mt) {
+        const int r0 = wm * 32 + mt * 16, wc = (kb >> 1) + 2 * t;
+        const uint2 v0 = *reinterpret_cast<const uint2*>(&sw[r0 + g][wc]);
+        const uint2 v8 = *reinterpret_cast<const uint2*>(&sw[r0 + g + 8][wc]);
+        a[mt][0] = v0.x; a[mt][2] = v0.y; a[mt][1] = v8.x; a[mt][3] = v8.y;
+      }
+#pragma unroll
+      for (int nt = 0; nt < 2; ++nt) {
+        const int tok = wt * 16 + nt * 8 + g, wc = (kb >> 1) + 2 * t;
+        const uint2 bh = *reinterpret_cast<const uint2*>(&sxh[tok][wc]);
+        const uint2 bl = *reinterpret_cast<const uint2*>(&sxl[tok][wc]);
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt) {
+          float part[4] = {};
+          mma_bf16(part, a[mt][0], a[mt][1], a[mt][2], a[mt][3], bh.x, bh.y);
+          mma_bf16(part, a[mt][0], a[mt][1], a[mt][2], a[mt][3], bl.x, bl.y);
+#pragma unroll
+          for (int e = 0; e < 4; ++e) acc[mt][nt][e] += part[e];
+        }
+      }
     }
     __syncthreads();
   }
 #pragma unroll
-  for (int r = 0; r < 2; ++r)
-    if (m0 + tm + r < M)
-      *reinterpret_cast<float4*>(y + (size_t)(m0 + tm + r) * N + n0 + tn) =
-          make_float4(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
+  for (int mt = 0; mt < 2; ++mt) {
+    const int r0 = wm * 32 + mt * 16;
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+      const int tok0 = wt * 16 + nt * 8 + 2 * t;
+      so[tok0][r0 + g] = acc[mt][nt][0];
+      so[tok0 + 1][r0 + g] = acc[mt][nt][1];
+      so[tok0][r0 + g + 8] = acc[mt][nt][2];
+      so[tok0 + 1][r0 + g + 8] = acc[mt][nt][3];
+    }
+  }
+  __syncthreads();
+  const int rows = min(BM, M - m0), cols = min(BN, N - n0);
+  for (int idx = tid; idx < rows * BN; idx += 256) {
+    const int rr = idx >> 7, cc = idx & 127;
+    if (cc < cols) y[(size_t)(m0 + rr) * N + n0 + cc] = so[rr][cc];
+  }
 }
 
 // 청크 FFN 1-Pass 헬퍼(g4_epi4·g4_h128_out·g4_a8_col·g4_a8_meta)는 gemma4_common.cuh(커스텀 GEMM 융합과 공유).
