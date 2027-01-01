@@ -1066,7 +1066,7 @@ impl<'d> Gemma4GpuExec<'d> {
         unsafe { self.kernels.launch("gemma4_group_down", launch, st, &mut a) }
     }
 
-    /// 디코드와 프리필은 슬롯을 나열하는 방식만 다르다.
+    /// 검증은 두 투영에서 고유 전문가 목록을 공유하고 프리필은 정렬한 작업 목록을 사용한다.
     pub(super) fn fitq2_moe(
         &self, d: MoeLayerDispatch, m: usize, x: u64, ids: u64, gu: u64, xdn: u64, dn: u64,
         work: Option<(u64, u64, u64, usize)>,
@@ -1075,15 +1075,22 @@ impl<'d> Gemma4GpuExec<'d> {
         let st = &self.stream;
         let (q, sx) = self.a8_ptrs();
         let slots = m * 8;
+        let mut group = 0;
+        if work.is_none() && m > 1 && slots <= 128 {
+            if let Some(buf) = &self.moe_group_buf {
+                group = buf.as_raw();
+                self.kernels.moe_group(st, ids, m, 8, group)?;
+            }
+        }
         let sum = sx + (m * (d.gu_k / 128) * 4) as u64;
         fq.quant_a8_b128_f32(st, x, d.gu_sign_in, q, sx, sum, m as u32, d.gu_k as u32, 128)?;
-        fq.g4_moe(st, d.gu, q, sx, sum, gu, d.gu_n as u32, d.gu_k as u32, ids, work, slots, false)?;
+        fq.g4_moe(st, d.gu, q, sx, sum, gu, d.gu_n as u32, d.gu_k as u32, ids, work, slots, group, false)?;
         self.kernels.moe_gu_post(st, gu, ids, d.gu.out_signs, d.dn.sign_in, xdn, 0, 0,
             8, d.dn_k, d.gu_rot_out, d.dn_rot_in, m)?;
         // xdn에는 전문가별 부호와 H64가 이미 적용됐다.
         let sum = sx + (slots * (d.dn_k / 64) * 4) as u64;
         fq.quant_g4(st, xdn, 0, q, sx, sum, slots as u32, d.dn_k as u32, 1)?;
-        fq.g4_moe(st, d.dn, q, sx, sum, dn, d.dn_n as u32, d.dn_k as u32, ids, work, slots, true)
+        fq.g4_moe(st, d.dn, q, sx, sum, dn, d.dn_n as u32, d.dn_k as u32, ids, work, slots, group, true)
     }
 
     fn run_rows(

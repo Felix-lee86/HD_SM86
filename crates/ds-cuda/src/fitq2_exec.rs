@@ -622,31 +622,51 @@ impl<'d> Fitq2Kernels<'d> {
             &mut crate::gemma4_kernels::kargs![x, sign, q, sx, sum, k, block])
     }
 
-    pub(crate) fn g4_raw(
+    pub(crate) fn g4_split(
         &self, st: &CudaStream<'_>, p: &Fitq2ProjBinding, q: u64, sx: u64, sum: u64, y: u64, m: u32,
+        part: u64, bytes: usize, counters: u64, target: u32,
     ) -> Result<(), String> {
         let (n, k, w, sr, code, unit) = (p.n, p.k, p.streams, p.s_row, p.code_id, p.unit);
+        let (signs, rot) = (p.out_signs, p.rot_out);
+        let width = if rot == 128 { 128 } else { 64 };
+        let tiles = n / width;
+        // M에 따라 분할 경계가 바뀌면 검증과 단일 토큰의 반올림이 달라진다.
+        let splits = target.div_ceil(tiles).min(k / p.a8_block_size);
+        if tiles * m.div_ceil(8) > 256 || n as usize * m as usize * splits as usize * 4 > bytes {
+            return Err("FITQ2 밀집 분할 공간 부족".into());
+        }
         let cfg = Fitq2LaunchConfig {
-            grid: [n / 64, m.div_ceil(8), 1], block: [128, 1, 1], shared_mem_bytes: 0,
+            grid: [tiles, m.div_ceil(8), splits], block: [width * 2, 1, 1], shared_mem_bytes: 0,
         };
-        self.launch("fitq2_g4_raw_kernel", cfg, st,
-            &mut crate::gemma4_kernels::kargs![q, sx, sum, y, n, k, m, w, sr, code, unit])
+        self.launch("fitq2_g4_split_kernel", cfg, st, &mut crate::gemma4_kernels::kargs![
+            q, sx, sum, y, n, k, m, w, sr, code, unit, signs, rot, part, counters
+        ])
     }
 
     pub(crate) fn g4_moe(
         &self, st: &CudaStream<'_>, t: crate::gemma4_gpu_exec::MoeSoaOffsets,
         q: u64, sx: u64, sum: u64, y: u64, n: u32, k: u32, ids: u64,
-        work: Option<(u64, u64, u64, usize)>, slots: usize, per_route: bool,
+        work: Option<(u64, u64, u64, usize)>, slots: usize, group: u64, per_route: bool,
     ) -> Result<(), String> {
-        let (wl, count, sorted, jobs) = work.unwrap_or((0, 0, 0, slots));
         let (weights, rows, codes, units) = (t.streams, t.s_row, t.tier, t.unit);
         let shift = if per_route { 0u32 } else { 3 };
+        if let Some((wl, count, sorted, jobs)) = work {
+            if n % 128 != 0 {
+                return Err("FITQ2 전문가 출력은 128열 배수여야 합니다".into());
+            }
+            let cfg = Fitq2LaunchConfig {
+                grid: [n / 128, jobs as u32, 1], block: [256, 1, 1], shared_mem_bytes: 0,
+            };
+            return self.launch("fitq2_g4_grouped_kernel", cfg, st, &mut crate::gemma4_kernels::kargs![
+                q, sx, sum, y, n, k, weights, rows, codes, units, wl, count, sorted, shift
+            ]);
+        }
+        let chunks = if group == 0 { 1 } else { slots.div_ceil(64) as u32 };
         let cfg = Fitq2LaunchConfig {
-            grid: [n / 64, if work.is_some() { 8 } else { 1 }, jobs as u32],
-            block: [128, 1, 1], shared_mem_bytes: 0,
+            grid: [n / 32, slots as u32, chunks], block: [128, 1, 1], shared_mem_bytes: 0,
         };
-        self.launch("fitq2_g4_moe_kernel", cfg, st, &mut crate::gemma4_kernels::kargs![
-            q, sx, sum, y, n, k, weights, rows, codes, units, ids, wl, count, sorted, shift
+        self.launch("fitq2_g4_moe_split_kernel", cfg, st, &mut crate::gemma4_kernels::kargs![
+            q, sx, sum, y, n, k, weights, rows, codes, units, ids, group, shift
         ])
     }
 

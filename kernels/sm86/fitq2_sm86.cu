@@ -769,6 +769,38 @@ FQ2_INLINE void mma_raw(int4& d, uint4 w, int a0, int a1) {
 }
 } // namespace fq2
 
+// 행 16개와 입력 최대 8개를 지정한 K 블록 순서로 누산한다.
+template<int C, int BLOCK>
+FQ2_INLINE float4 q4_dot(const void* streams, const int8_t* a, const float* scales, const int* sums,
+                         u32 N, u32 K, u32 M, u32 r, u32 m, u32 xrow, u32 y0, u32 y1,
+                         bool routed, u32 shift, u32 first, u32 end, u32 stride) {
+    using namespace fq2;
+    u32 t = threadIdx.x & 3;
+    u32 B = K/BLOCK;
+    constexpr float centre = fq2_centre_s8(C);
+    float4 v = make_float4(0,0,0,0);
+    for (u32 b = first; b < end; b += stride) {
+        int4 d = make_int4(0,0,0,0);
+FQ2_UNROLL
+        for (u32 j = 0; j < BLOCK/32; ++j) {
+            u32 k = b*BLOCK + 32*j;
+            uint4 w = load_row_t<C>(streams,N,K,r + 8*(t & 1),k/16 + (t >> 1));
+            mma(d,w,load_a(a,K,xrow,routed ? ~0u : M,k+4*t),load_a(a,K,xrow,routed ? ~0u : M,k+4*t+16));
+        }
+        size_t i = size_t(y0 >> shift)*B + b;
+        size_t j = size_t(y1 >> shift)*B + b;
+        if (m < M) {
+            v.x = accumulate(v.x,d.x,scales[i],centre,sums[i]);
+            v.z = accumulate(v.z,d.z,scales[i],centre,sums[i]);
+        }
+        if (m+1 < M) {
+            v.y = accumulate(v.y,d.y,scales[j],centre,sums[j]);
+            v.w = accumulate(v.w,d.w,scales[j],centre,sums[j]);
+        }
+    }
+    return v;
+}
+
 // W[16,32] × A[8,32]^T. grid(N/(rot_out==1 ? 16 : 128),ceil(M/8)), block(256).
 // 회전이 없으면 8워프가 K 블록을 분담하고, 회전 시 8개 인접 N 타일을 한 CTA에 모은다.
 // KG(rot_out=1 전용): KO-Gate rank-1 에필로그 융합 y = fma(kg_vh[m], kg_u[r], 로짓) — FITQ1 융합 헤드와 같은 식.
@@ -788,28 +820,8 @@ FQ2_INLINE void q4_mma_body(
     u32 xrow = slots ? (g < M ? slots[g] >> shift : 0) : m0+g;
     u32 y0 = slots ? (m < M ? slots[m] : 0) : m;
     u32 y1 = slots ? (m+1 < M ? slots[m+1] : 0) : m+1;
-    u32 B = K/BLOCK;
-    constexpr float centre = fq2_centre_s8(C);
-    float4 v = make_float4(0,0,0,0);
-    for (u32 b = rotate ? 0 : warp; b < B; b += rotate ? 1 : 8) {
-        int4 d = make_int4(0,0,0,0);
-FQ2_UNROLL
-        for (u32 j = 0; j < BLOCK/32; ++j) {
-            u32 k = b*BLOCK + 32*j;
-            uint4 w = load_row_t<C>(streams,N,K,r + 8*(t & 1),k/16 + (t >> 1));
-            mma(d,w,load_a(a,K,xrow,slots ? ~0u : M,k+4*t),load_a(a,K,xrow,slots ? ~0u : M,k+4*t+16));
-        }
-        size_t i = size_t(y0 >> shift)*B + b;
-        size_t j = size_t(y1 >> shift)*B + b;
-        if (m < M) {
-            v.x = accumulate(v.x,d.x,scales[i],centre,sums[i]);
-            v.z = accumulate(v.z,d.z,scales[i],centre,sums[i]);
-        }
-        if (m+1 < M) {
-            v.y = accumulate(v.y,d.y,scales[j],centre,sums[j]);
-            v.w = accumulate(v.w,d.w,scales[j],centre,sums[j]);
-        }
-    }
+    float4 v = q4_dot<C,BLOCK>(streams,a,scales,sums,N,K,M,r,m,xrow,y0,y1,slots != nullptr,
+                                shift,rotate ? 0 : warp,K/BLOCK,rotate ? 1 : 8);
     if (rot_out == 0) {
         size_t i = size_t(y0)*N+r, j = size_t(y1)*N+r;
         float s0 = rows[r]*unit, s1 = rows[r+8]*unit;
@@ -844,50 +856,93 @@ FQ2_UNROLL
         }
     }
 }
-// 4워프 × 16열. 밀집·슬롯·정렬된 작업 모두 같은 블록 순서로 누산한다.
+// 밀집은 CTA 간, 전문가는 CTA 안에서 K를 분할한다. M과 무관한 경계와 합산 순서다.
 template<int C>
-FQ2_INLINE void g4_raw(const void* w, const float* sr, const int8_t* a, const float* sx,
-                       const int* sum, float* y, u32 N, u32 K, u32 M, float unit,
-                       const u32* slots, u32 shift) {
+FQ2_INLINE float4 g4_slice(const void* w, const int8_t* a, const float* sx, const int* sum,
+                           u32 N, u32 K, u32 M, u32 r, u32 m, u32 x, u32 y0, u32 y1,
+                           bool routed, u32 shift, u32 s, u32 S) {
+    u32 B = K % 128 ? K/64 : K/128;
+    u32 lo = s*B/S, hi = (s+1)*B/S;
     if (K % 128)
-        q4_mma_body<C,false,64,64>(w,sr,nullptr,a,sx,sum,y,N,K,M,unit,0,slots,shift,nullptr);
-    else
-        q4_mma_body<C,false,128,64>(w,sr,nullptr,a,sx,sum,y,N,K,M,unit,0,slots,shift,nullptr);
+        return q4_dot<C,64>(w,a,sx,sum,N,K,M,r,m,x,y0,y1,routed,shift,lo,hi,1);
+    return q4_dot<C,128>(w,a,sx,sum,N,K,M,r,m,x,y0,y1,routed,shift,lo,hi,1);
 }
 
-extern "C" __global__ void __launch_bounds__(128) fitq2_g4_raw_kernel(
+extern "C" __global__ void __launch_bounds__(256) fitq2_g4_split_kernel(
     const int8_t* a, const float* sx, const int* sum, float* y, u32 N, u32 K, u32 M,
-    const void* w, const float* sr, u32 code, float unit) {
-    FQ2_DISPATCH(code,g4_raw,w,sr,a,sx,sum,y,N,K,M,unit,nullptr,0);
+    const void* w, const float* sr, u32 code, float unit, const u32* signs, u32 rot,
+    float* part, u32* counters) {
+    using namespace fq2;
+    u32 tid = threadIdx.x, warp = tid/32, lane = tid%32;
+    u32 width = blockDim.x/2, start = blockIdx.x*width;
+    u32 m0 = blockIdx.y*8, m = m0 + 2*(lane%4), r = warp*16 + lane/4;
+    u32 s = blockIdx.z, S = gridDim.z;
+    float4 v = {};
+    FQ2_DISPATCH(code,v = g4_slice,w,a,sx,sum,N,K,M,start+r,m,m0+lane/4,m,m+1,false,0,s,S);
+    float* ws = part + blockIdx.x*S*M*width;
+    float* p = ws + (s*M+m)*width+r;
+    if (m < M) { p[0] = v.x; p[8] = v.z; }
+    if (m+1 < M) { p[width] = v.y; p[width+8] = v.w; }
+    __shared__ u32 last;
+    __syncthreads();
+    if (!tid) {
+        u32 old;
+        asm volatile("atom.acq_rel.gpu.global.inc.u32 %0, [%1], %2;"
+            : "=r"(old) : "l"(counters+blockIdx.y*gridDim.x+blockIdx.x), "r"(S-1) : "memory");
+        last = old == S-1;
+    }
+    __syncthreads();
+    if (!last) return;
+    // H64는 반 워프씩 두 행을 처리한다. 마지막 홀수 행도 전체 워프가 셔플에 참여한다.
+    u32 col = (lane*4)%width;
+    for (u32 i=m0+warp*(128/width); i<min(M,m0+8); i+=8) {
+        u32 row = i + lane*4/width;
+        float4 z = {};
+        for (u32 h=0; h<S; ++h) {
+            float4 u = __ldcg(reinterpret_cast<const float4*>(ws+(h*M+min(row,M-1))*width+col));
+            z.x += u.x; z.y += u.y; z.z += u.z; z.w += u.w;
+        }
+        float4 f = read4(sr+start+col);
+        z.x *= f.x*unit; z.y *= f.y*unit; z.z *= f.z*unit; z.w *= f.w*unit;
+        if (rot > 1) {
+            z = signs4(rot == 64 ? fht128<16>(z) : fht128(z),signs,start+col);
+            float norm = rot == 64 ? .125f : norm128;
+            z = make_float4(z.x*norm,z.y*norm,z.z*norm,z.w*norm);
+        }
+        if (row < M) *reinterpret_cast<float4*>(y+size_t(row)*N+start+col) = z;
+    }
 }
 
-// z는 디코드에서는 슬롯, 프리필에서는 최대 64슬롯인 작업 번호다.
-extern "C" __global__ void __launch_bounds__(128) fitq2_g4_moe_kernel(
+// gemma4_moe_group의 고유 전문가별 슬롯 목록을 8행씩 처리한다. AR도 같은 두 조각으로 누산한다.
+extern "C" __global__ void __launch_bounds__(128) fitq2_g4_moe_split_kernel(
     const int8_t* a, const float* sx, const int* sum, float* y, u32 N, u32 K,
     const uint64_t* streams, const uint64_t* rows, const u32* codes, const float* units,
-    const u32* ids, const int4* wl, const u32* count, const u32* sorted, u32 shift) {
-    u32 z = blockIdx.z, e, m = 1;
-    const u32* slots = nullptr;
-    if (wl) {
-        if (z >= *count) return;
-        int4 job = wl[z];
-        u32 first = blockIdx.y * 8;
-        if (first >= u32(job.z)) return;
-        e = job.x;
-        m = min(8u,u32(job.z)-first);
-        slots = sorted + job.y + first;
-    } else {
-        e = ids[z];
-        u32 row = z >> shift;
-        a += size_t(row)*K;
-        u32 off = row*(K % 128 ? K/64 : K/128);
-        sx += off;
-        sum += off;
-        y += size_t(z)*N;
-    }
+    const u32* ids, const u32* group, u32 shift) {
+    using namespace fq2;
+    u32 z = blockIdx.y, first = blockIdx.z*8;
+    if (group && z >= group[256+128*16]) return;
+    u32 cnt = group ? group[128+z] : 1;
+    if (first >= cnt) return;
+    u32 M = min(cnt-first,8u), e = group ? group[z] : ids[z];
+    const u32* slots = group ? group+256+z*16+first : nullptr;
+    u32 tid = threadIdx.x, g = (tid%32)/4, m = 2*(tid%4);
+    u32 r = blockIdx.x*32+(tid/32%2)*16+g;
+    u32 x = (slots ? slots[min(g,M-1)] : z) >> shift;
+    u32 y0 = slots ? slots[min(m,M-1)] : z, y1 = slots ? slots[min(m+1,M-1)] : z;
     auto w = reinterpret_cast<const void*>(streams[e]);
     auto sr = reinterpret_cast<const float*>(rows[e]);
-    FQ2_DISPATCH(codes[e],g4_raw,w,sr,a,sx,sum,y,N,K,m,units[e],slots,shift);
+    float4 v = {};
+    FQ2_DISPATCH(codes[e],v = g4_slice,w,a,sx,sum,N,K,M,r,m,x,y0,y1,true,shift,tid/64,2);
+    __shared__ float4 red[64];
+    if (tid >= 64) red[tid-64] = v;
+    __syncthreads();
+    if (tid >= 64 || m >= M) return;
+    float4 b = red[tid];
+    float f = sr[r]*units[e], h = sr[r+8]*units[e];
+    y[y0*N+r] = (v.x+b.x)*f; y[y0*N+r+8] = (v.z+b.z)*h;
+    if (m+1 < M) {
+        y[y1*N+r] = (v.y+b.y)*f; y[y1*N+r+8] = (v.w+b.w)*h;
+    }
 }
 
 template<int C>
@@ -1628,7 +1683,7 @@ FQ2_INLINE uint4 matrix4(const uint4* p, u32 row, u32 col) {
 
 // 128 출력 × 64 토큰. 전문가 가중치는 64경로에서 한 번만 풀고,
 // 일반 선형은 앞서 한 번 풀어 둔 행 우선 INT8을 사용한다.
-template<bool Grouped>
+template<bool Grouped, int BLOCK = 128>
 FQ2_INLINE void prefill(const void* weights, const float* rows, const u32* signs,
                          const int8_t* a, const float* scales, const int* sums,
                          float* y, u32 N, u32 K, u32 M, u32 code, float unit,
@@ -1638,7 +1693,8 @@ FQ2_INLINE void prefill(const void* weights, const float* rows, const u32* signs
     u32 tid = threadIdx.x, lane = tid&31, warp = tid/32;
     u32 n0 = blockIdx.x*128, m0 = Grouped ? 0 : blockIdx.y*64;
     u32 nr = (warp%4)*32, mr = (warp/4)*32;
-    u32 B = K/128;
+    constexpr u32 P = BLOCK/16;
+    u32 B = K/BLOCK;
     u32 token = tid/8, kb = tid%8;
     u32 x0 = Grouped ? (token<M ? slots[token]>>shift : 0) : min(m0+token,M-1);
     u32 x1 = Grouped ? (token+32<M ? slots[token+32]>>shift : 0) : min(m0+token+32,M-1);
@@ -1650,14 +1706,16 @@ FQ2_INLINE void prefill(const void* weights, const float* rows, const u32* signs
             scale[tid] = scales[xs*B+b];
             offset[tid] = centre*float(sums[xs*B+b]);
         }
-        const uint4* ax = reinterpret_cast<const uint4*>(a)+8*b+kb;
-        buf[1024+panel(token,kb)] = ax[x0*8*B];
-        buf[1024+panel(token+32,kb)] = ax[x1*8*B];
+        const uint4* ax = reinterpret_cast<const uint4*>(a)+P*b+(kb%P);
+        if (kb < P) {
+            buf[1024+panel(token,kb)] = ax[x0*P*B];
+            buf[1024+panel(token+32,kb)] = ax[x1*P*B];
+        }
 #pragma unroll 1
-        for (u32 l=0; l<4; ++l) {
+        for (u32 l=0; l<P/2; ++l) {
             if (Grouped) {
                 u32 r = tid%128, k = tid/128+2*l;
-                buf[panel(r,k)] = load_row(weights,N,K,n0+r,b*8+k,code);
+                buf[panel(r,k)] = load_row(weights,N,K,n0+r,b*P+k,code);
             } else {
                 u32 r = token+32*l;
                 buf[panel(r,kb)] = static_cast<const uint4*>(weights)[((n0+r)*B+b)*8+kb];
@@ -1666,7 +1724,7 @@ FQ2_INLINE void prefill(const void* weights, const float* rows, const u32* signs
         __syncthreads();
         int4 d[2][4] = {};
 #pragma unroll
-        for (int k=0; k<8; k+=2) {
+        for (int k=0; k<P; k+=2) {
             uint4 w[2] = {matrix4(buf,nr,k),matrix4(buf,nr+16,k)};
 #pragma unroll
             for (int j=0; j<4; j+=2) {
@@ -1752,6 +1810,22 @@ extern "C" __global__ void __launch_bounds__(256, 1) fitq2_q4_grouped_kernel(
     fq2::prefill<true>(reinterpret_cast<const void*>(table[e]),reinterpret_cast<const float*>(table[256+e]),
                 reinterpret_cast<const u32*>(table[512+e]),a,scales,sums,y,N,K,work.z,
                 codes[e],units[e],route ? 0 : 128,sorted+work.y,route ? 0 : 3);
+}
+
+// Gemma 4의 전문가 테이블은 열별 포인터를 사용한다. 역회전은 기존 슬롯 후처리에서 수행한다.
+extern "C" __global__ void __launch_bounds__(256,1) fitq2_g4_grouped_kernel(
+    const int8_t* a, const float* sx, const int* sum, float* y, u32 N, u32 K,
+    const uint64_t* streams, const uint64_t* rows, const u32* codes, const float* units,
+    const int4* wl, const u32* count, const u32* sorted, u32 shift) {
+    if (blockIdx.y >= *count) return;
+    int4 job = wl[blockIdx.y];
+    u32 e = job.x;
+    auto w = reinterpret_cast<const void*>(streams[e]);
+    auto sr = reinterpret_cast<const float*>(rows[e]);
+    if (K % 128)
+        fq2::prefill<true,64>(w,sr,nullptr,a,sx,sum,y,N,K,job.z,codes[e],units[e],0,sorted+job.y,shift);
+    else
+        fq2::prefill<true>(w,sr,nullptr,a,sx,sum,y,N,K,job.z,codes[e],units[e],0,sorted+job.y,shift);
 }
 
 // Qwen4: gate/up은 이미 역회전됨. down 부호는 토큰별 전문가 ID로 조회한다.

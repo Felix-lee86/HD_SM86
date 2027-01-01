@@ -1495,6 +1495,7 @@ impl<'d> Gemma4GpuExec<'d> {
         let work = &self.batch.work;
         let st = &self.stream;
         let mut pre = pre_sign;
+        let mut previous = None;
         let mut i = 0;
         while i < items.len() {
             let (d, y) = items[i];
@@ -1515,18 +1516,15 @@ impl<'d> Gemma4GpuExec<'d> {
             let sum = sx + (m * (p.k / p.a8_block_size) * 4) as u64;
             if pre == Some(p.sign_in) {
                 pre = None;
-            } else {
+            } else if !previous.is_some_and(|a| shares_rotated_input(a, d)) {
                 kernels.quant_g4(st, x, p.sign_in, q, sx, sum, m, p.k, p.rot_in)?;
             }
+            previous = Some(d);
             let plain = ds_core::fitq2_pack::FQ2_CODE_PLAIN8;
             if p.a8_block_size == 64 || p.n % 128 != 0 || p.rot_out == 64
                 || (p.code_id == plain && p.rot_out > 1)
             {
-                let raw = if p.rot_out == 1 { y } else { self.aux_ptr(self.aux.lin_rot_out) };
-                kernels.g4_raw(st, &p, q, sx, sum, raw, m)?;
-                if p.rot_out > 1 {
-                    self.kernels.rht_out(st, raw, d.out_signs, y, m as usize, d.n, d.rot_out)?;
-                }
+                kernels.g4_split(st, &p, q, sx, sum, y, m, work.as_raw(), work.len(), counters, TARGET_CTAS)?;
                 continue;
             }
             if p.code_id == plain {

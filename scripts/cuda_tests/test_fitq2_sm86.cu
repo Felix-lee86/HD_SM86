@@ -533,23 +533,28 @@ static void g4_input(Inputs& x, int m, int k, int rot, CUmodule pf=nullptr) {
 
 static void g4_dense(int code,int n,int k,int ri,int ro,CUmodule dec,CUmodule pf,cublasHandle_t cb) {
     Weights w(code,n,k);
-    Kernel raw("fitq2_g4_raw_kernel"), rht("gemma4_rht_out_f32",dec);
+    Kernel split("fitq2_g4_split_kernel"), rht("gemma4_rht_out_f32",dec);
     Kernel epi("fitq2_i32_epilogue_f32_kernel");
     Buffer<float> tmp(64*n),y(64*n);
     vector<float> ar;
-    for (int m:{8,64}) {
+    for (int m:{16,64}) {
         Inputs x(m,k,m==64 ? k : ri);
         g4_input(x,m,k,ri,m==64 ? pf : nullptr);
         auto inverse=[&](int rows) {
             rht(dim3(n/ro,rows),ro/2,ro*4,tmp.p,w.signs.p,y.p,n,ro,1.f/sqrtf(float(ro)));
         };
-        if (m==8) {
-            for (int rows:{1,8}) {
-                raw(dim3(n/64,1),128,0,x.da.p,x.ds.p,x.dsum.p,tmp.p,n,k,rows,w.streams.p,w.rows.p,code,w.unit);
-                inverse(rows);
-                auto first=y.get(n);
-                if (rows==1) ar=first;
-                else CHECK(!memcmp(ar.data(),first.data(),n*4));
+        if (m==16) {
+            int tiles=n/ro, splits=(126+tiles-1)/tiles;
+            Buffer<float> part(m*n*splits);
+            Buffer<u32> counters(vector<u32>(256,0));
+            for (int rows:{1,8,16}) {
+                CUDA(cudaMemset(y.p,0xff,rows*n*4));
+                split(dim3(tiles,(rows+7)/8,splits),ro*2,0,x.da.p,x.ds.p,x.dsum.p,y.p,n,k,rows,
+                      w.streams.p,w.rows.p,code,w.unit,w.signs.p,ro,part.p,counters.p);
+                auto got=y.get(rows*n);
+                if (!ar.empty()) CHECK(!memcmp(ar.data(),got.data(),ar.size()*4));
+                ar=got;
+                CHECK(counters.get(256)==vector<u32>(256,0));
             }
         } else {
             Buffer<int8_t> weights(n*k);
@@ -573,7 +578,7 @@ static void g4_dense(int code,int n,int k,int ri,int ro,CUmodule dec,CUmodule pf
     }
 }
 
-static void g4_experts(bool down) {
+static void g4_experts(bool down,CUmodule verify) {
     const int n=down ? 2816 : 1408,k=down ? 704 : 2816;
     const int slots=64*8;
     vector<std::unique_ptr<Weights>> ws;
@@ -581,7 +586,7 @@ static void g4_experts(bool down) {
     vector<u32> codes,ids(slots),sorted;
     vector<int4> jobs;
     vector<float> units;
-    for (int i=0;i<slots;++i) ids[i]=(i*7+i/8*2)%16;
+    for (int i=0;i<slots;++i) ids[i]=(i*7+(i/8<12 ? 0 : i/8*2))%16;
     for (int e=0;e<16;++e) {
         ws.emplace_back(new Weights(e,n,k));
         auto& w=*ws.back();
@@ -600,15 +605,22 @@ static void g4_experts(bool down) {
     int input_rows=down ? slots : 64;
     Inputs x(input_rows,k,down ? 64 : 128);
     g4_input(x,input_rows,k,down ? 1 : 128);
-    Kernel moe("fitq2_g4_moe_kernel");
+    Kernel moe("fitq2_g4_moe_split_kernel"), pf("fitq2_g4_grouped_kernel");
+    Kernel group("gemma4_moe_group",verify);
+    Buffer<u32> grp(256+128*16+1);
     vector<float> prev;
-    for (int m:{1,8,64}) {
-        bool grouped=m==64;
+    for (int m:{1,8,16,64}) {
         CUDA(cudaMemset(y.p,0xff,m*8*n*4));
-        moe(dim3(n/64,grouped ? 8 : 1,grouped ? 17 : m*8),128,0,x.da.p,x.ds.p,x.dsum.p,y.p,n,k,
-            a.p,r.p,c.p,u.p,id.p,grouped ? wl.p : nullptr,count.p,order.p,down ? 0 : 3);
+        if (m==64) {
+            pf(dim3(n/128,17),256,0,x.da.p,x.ds.p,x.dsum.p,y.p,n,k,
+               a.p,r.p,c.p,u.p,wl.p,count.p,order.p,down ? 0 : 3);
+        } else {
+            if (m>1) group(1,128,0,id.p,m,8,grp.p,grp.p+128,grp.p+256,grp.p+256+128*16);
+            moe(dim3(n/32,m*8,(m+7)/8),128,0,x.da.p,x.ds.p,x.dsum.p,y.p,n,k,
+                a.p,r.p,c.p,u.p,id.p,m>1 ? grp.p : nullptr,down ? 0 : 3);
+        }
         auto got=y.get(m*8*n);
-        if (!prev.empty()) CHECK(!memcmp(prev.data(),got.data(),prev.size()*4));
+        if (m<=16 && !prev.empty()) CHECK(!memcmp(prev.data(),got.data(),prev.size()*4));
         prev=got;
         vector<double> ref(m*8*n);
         for (int i=0;i<m*8;++i) reference(*ws[ids[i]],x,down ? i : i/8,1,ref.data()+i*n);
@@ -624,21 +636,24 @@ int main(int argc,char** argv) {
     CUDA(cudaFree(nullptr));
     CHECK(cuModuleLoad(&module,"fitq2_sm86.cubin")==CUDA_SUCCESS);
     if (argc==2 && !strcmp(argv[1],"--g4")) {
-        CUmodule dec,pf;
+        CUmodule dec,pf,verify;
+        CHECK(cuModuleLoad(&verify,"gemma4_verify_sm86.cubin")==CUDA_SUCCESS);
         cublasHandle_t cb;
         CHECK(cuModuleLoad(&dec,"gemma4_decode_sm86.cubin")==CUDA_SUCCESS);
         CHECK(cuModuleLoad(&pf,"gemma4_prefill_sm86.cubin")==CUDA_SUCCESS);
         CHECK(cublasCreate(&cb)==CUBLAS_STATUS_SUCCESS);
-        for (int code:{14,15}) {
+        for (int code:{13,14,15}) {
             g4_dense(code,2112,2816,128,64,dec,pf,cb);
             g4_dense(code,2816,2112,64,128,dec,pf,cb);
         }
-        g4_experts(false);
-        g4_experts(true);
+        g4_dense(15,2048,2816,128,128,dec,pf,cb);
+        g4_experts(false,verify);
+        g4_experts(true,verify);
+        CHECK(cuModuleUnload(verify)==CUDA_SUCCESS);
         CHECK(cublasDestroy(cb)==CUBLAS_STATUS_SUCCESS);
         CHECK(cuModuleUnload(pf)==CUDA_SUCCESS);
         CHECK(cuModuleUnload(dec)==CUDA_SUCCESS);
-        puts("M=1/8 비트 동일, 프리필 M=64 CPU 대조 통과");
+        puts("M=1/8/16 비트 동일, 프리필 M=64 CPU 대조 통과");
     } else if (argc==2 && !strcmp(argv[1],"--bench")) {
         puts("N K 코드 GEMV(µs GB/s) MMA(µs GB/s) 언팩(µs GB/s), 회전 없음, 가중치 바이트 기준(언팩은 출력 포함)");
         for (int k:{2048,512,6656}) for (int id:{4,6,8,10,14}) bench(k==6656 ? 6656 : 2048,k,id);
