@@ -1845,14 +1845,38 @@ extern "C" __global__ void __launch_bounds__(256, 2) fitq2_plain8_lmhead_m16_ker
 // 16바이트 단위 XOR 배치로 ldmatrix가 읽는 여덟 행의 뱅크를 분산한다.
 namespace fq2 {
 // 코덱별 분기는 CTA 전체에서 동일하므로 작업 공간을 하나만 할당한다.
+template<bool Group>
 struct PrefillTile {
-    uint4 buf[2048];
-    float scale[64], offset[64];
+    uint4 buf[Group ? 2944 : 2048];
+    float scale[Group ? 128 : 64], offset[Group ? 128 : 64];
 };
 
-FQ2_INLINE PrefillTile& prefill_tile() {
-    __shared__ PrefillTile shared;
+template<bool Group>
+FQ2_INLINE PrefillTile<Group>& prefill_tile() {
+    __shared__ PrefillTile<Group> shared;
     return shared;
+}
+
+// CTA의 8개 워프가 K 패널의 한 줄씩 연속 복사한다. 압축 W는 풀고 나면
+// 즉시 덮어쓸 수 있고, 입력 A는 현재 MMA에서 읽으므로 두 단을 둔다.
+template<int C, int P>
+FQ2_INLINE void grouped_issue(const void* w, const int8_t* a, uint4* packed, uint4* x,
+                             u32 N, u32 K, u32 n0, u32 b, u32 x0, u32 x1) {
+    constexpr u32 Q = fq2_words(C)*2;
+    u32 tid = threadIdx.x, warp = tid/32, lane = tid%32;
+    if (warp<P) {
+        const uint4* src = static_cast<const uint4*>(w) + ((b*P+warp)*(N/128)+n0/128)*Q;
+#pragma unroll
+        for (u32 i=lane; i<Q; i+=32)
+            cp16_cg(packed+warp*Q+i,src+i);
+    }
+    u32 t = tid/8, k = tid%8;
+    if (k<P) {
+        const uint4* ax = reinterpret_cast<const uint4*>(a)+P*b+k;
+        cp16_cg(x+panel(t,k),ax+x0*(K/16));
+        cp16_cg(x+panel(t+32,k),ax+x1*(K/16));
+    }
+    cp_commit();
 }
 
 // 128 출력 × 64 토큰. 전문가 가중치는 64경로에서 한 번만 풀고,
@@ -1862,9 +1886,10 @@ FQ2_INLINE void prefill(const void* weights, const float* rows, const u32* signs
                          const int8_t* a, const float* scales, const int* sums,
                          float* y, u32 N, u32 K, u32 M, u32 code, float unit,
                          u32 rot, const u32* slots, u32 shift) {
-    PrefillTile& tile_buf = prefill_tile();
+    constexpr u32 WIDTH = 128, TOKENS = 64, BASE = 1024;
+    auto& tile_buf = prefill_tile<Grouped && (C>=0)>();
     uint4* buf = tile_buf.buf;
-    float *scale = tile_buf.scale, *offset = tile_buf.offset;
+
     u32 tid = threadIdx.x, lane = tid&31, warp = tid/32;
     u32 n0 = blockIdx.x*128, m0 = Grouped ? 0 : blockIdx.y*64;
     u32 nr = (warp%4)*32, mr = (warp/4)*32;
@@ -1874,15 +1899,32 @@ FQ2_INLINE void prefill(const void* weights, const float* rows, const u32* signs
     u32 x0 = Grouped ? (token<M ? slots[token]>>shift : 0) : min(m0+token,M-1);
     u32 x1 = Grouped ? (token+32<M ? slots[token+32]>>shift : 0) : min(m0+token+32,M-1);
     u32 xs = Grouped ? (tid<M ? slots[tid]>>shift : 0) : min(m0+tid,M-1);
+    uint4* packed = buf+BASE+2*TOKENS*8;
     float4 v[2][4] = {};
     float centre = fq2_centre_s8(C < 0 ? code : u32(C));
+    constexpr bool PIPE = Grouped && C >= 0 && C < int(FQ2_CODE_PLAIN8);
+    if constexpr (PIPE)
+        grouped_issue<C,P>(weights,a,packed,buf+BASE,N,K,n0,0,x0,x1);
     for (u32 b=0; b<B; ++b) {
-        if (tid<64) {
+        const u32 meta = PIPE ? (b&1)*TOKENS : 0;
+        float *scale = tile_buf.scale+meta, *offset = tile_buf.offset+meta;
+        if (tid<TOKENS) {
             scale[tid] = scales[xs*B+b];
             offset[tid] = centre*float(sums[xs*B+b]);
         }
         const uint4* ax = reinterpret_cast<const uint4*>(a)+P*b+(kb%P);
-        if constexpr (C >= 0) {
+        uint4* active = buf+BASE+(PIPE ? (b&1)*(TOKENS*8) : 0);
+        if constexpr (PIPE) {
+            cp_wait<0>();
+            __syncthreads();
+            constexpr u32 W = fq2_words(C);
+#pragma unroll
+            for (u32 l=0; l<P*WIDTH/256; ++l) {
+                u32 r = tid%WIDTH, k = tid/WIDTH+256/WIDTH*l;
+                const u32* pw = reinterpret_cast<const u32*>(packed)+(k*(WIDTH/16)+r/16)*W;
+                buf[panel(r,k)] = tile_row<C>(pw,r%16);
+            }
+        } else if constexpr (C >= 0) {
             if (kb < P) {
                 cp16_cg(buf+1024+panel(token,kb),ax+x0*P*B);
                 cp16_cg(buf+1024+panel(token+32,kb),ax+x1*P*B);
@@ -1910,13 +1952,16 @@ FQ2_INLINE void prefill(const void* weights, const float* rows, const u32* signs
             }
         }
         __syncthreads();
+        if constexpr (PIPE) {
+            if (b+1<B) grouped_issue<C,P>(weights,a,packed,buf+BASE+((b+1)&1)*(TOKENS*8),N,K,n0,b+1,x0,x1);
+        }
         int4 d[2][4] = {};
 #pragma unroll
         for (int k=0; k<P; k+=2) {
             uint4 w[2] = {matrix4(buf,nr,k),matrix4(buf,nr+16,k)};
 #pragma unroll
             for (int j=0; j<4; j+=2) {
-                uint4 x = matrix4(buf+1024,mr+8*j,k);
+                uint4 x = matrix4(active,mr+8*j,k);
 #pragma unroll
                 for (int i=0; i<2; ++i) {
                     uint4 p = w[i];
@@ -1948,8 +1993,9 @@ FQ2_INLINE void prefill(const void* weights, const float* rows, const u32* signs
                 z.w = fmaf(scale[h+1],float(p.w)-offset[h+1],z.w);
             }
         }
-        __syncthreads();
+        if constexpr (!PIPE) __syncthreads();
     }
+    if constexpr (PIPE) __syncthreads();
     float* tile = reinterpret_cast<float*>(buf);
 #pragma unroll
     for (int i=0; i<2; ++i) {
@@ -1958,23 +2004,23 @@ FQ2_INLINE void prefill(const void* weights, const float* rows, const u32* signs
 #pragma unroll
         for (int j=0; j<4; ++j) {
             u32 m = mr+8*j+(lane%4)*2;
-            u32 off = panel(m,n/16)*16 + (n&15);
-            u32 next = panel(m+1,n/16)*16 + (n&15);
+            u32 off = (m*(WIDTH/16)+((n/16)^(m%(WIDTH/16))))*16 + (n&15);
+            u32 next = ((m+1)*(WIDTH/16)+((n/16)^((m+1)%(WIDTH/16))))*16 + (n&15);
             float4 z = v[i][j];
             tile[off] = z.x*s0; tile[next] = z.y*s0;
             tile[off+8] = z.z*s1; tile[next+8] = z.w*s1;
         }
     }
     __syncthreads();
-    for (u32 i=warp; i<64 && m0+i<M; i+=8) {
+    for (u32 i=warp; i<TOKENS && m0+i<M; i+=8) {
         u32 out = Grouped ? slots[i] : m0+i;
-        u32 col = lane*4;
-        float4 z = read4(tile+panel(i,col/16)*16+(col&15));
+        u32 col = (lane*4)%WIDTH;
+        float4 z = read4(tile+(i*(WIDTH/16)+((col/16)^(i%(WIDTH/16))))*16+(col&15));
         if (rot==128) {
             z = signs4(fht128(z),signs,n0+col);
             z = make_float4(z.x*norm128,z.y*norm128,z.z*norm128,z.w*norm128);
         }
-        *reinterpret_cast<float4*>(y+size_t(out)*N+n0+col) = z;
+        if (lane*4<WIDTH) *reinterpret_cast<float4*>(y+size_t(out)*N+n0+col) = z;
     }
 }
 } // namespace fq2
