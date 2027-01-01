@@ -134,7 +134,7 @@ impl Gemma4StreamParser {
             match self.state {
                 State::Content => {
                     let mut hit: Option<(usize, &'static str)> = None;
-                    for tag in [CHANNEL_OPEN, TOOL_CALL_OPEN].into_iter().chain(DROP_TAGS) {
+                    for tag in [CHANNEL_OPEN, CHANNEL_CLOSE, TOOL_CALL_OPEN].into_iter().chain(DROP_TAGS) {
                         if let Some(i) = self.buf.find(tag) {
                             if hit.map_or(true, |(j, _)| i < j) {
                                 hit = Some((i, tag));
@@ -156,7 +156,7 @@ impl Gemma4StreamParser {
                     let hold = if at_end {
                         0
                     } else {
-                        let mut tags = vec![CHANNEL_OPEN, TOOL_CALL_OPEN];
+                        let mut tags = vec![CHANNEL_OPEN, CHANNEL_CLOSE, TOOL_CALL_OPEN];
                         tags.extend(DROP_TAGS);
                         partial_tag_suffix(&self.buf, &tags)
                     };
@@ -505,6 +505,54 @@ mod tests {
         // 닫힘 태그 없이 끝났어도 문법이 완결이면 호출로 인정한다.
         let (_, _, t) = run(&["<|tool_call>call:ping{}"]);
         assert_eq!(t.len(), 1);
+    }
+
+    #[test]
+    fn drops_bare_channel_close_tag_in_content() {
+        let (r, c, t) = run(&["<channel|>배포 담당자는 김하늘입니다."]);
+        assert_eq!(r, "");
+        assert_eq!(c, "배포 담당자는 김하늘입니다.");
+        assert!(t.is_empty());
+        // `<|channel>`도 Content 본문에 노출되지 않는다.
+        let (_, c, _) = run(&["<|channel>thought\n생각<channel|>답변"]);
+        assert_eq!(c, "답변");
+    }
+
+    #[test]
+    fn strips_channel_close_around_tool_call() {
+        let (r, c, t) = run(&[
+            "<channel|>",
+            "<|tool_call>call:get_weather{city:<|\"|>Seoul<|\"|>}<tool_call|>",
+            "<channel|>",
+        ]);
+        assert_eq!(r, "");
+        assert_eq!(c, "");
+        assert_eq!(t.len(), 1);
+        let v: serde_json::Value = serde_json::from_str(&t[0]).unwrap();
+        assert_eq!(v["function"]["name"], "get_weather");
+        assert_eq!(v["function"]["arguments"], r#"{"city":"Seoul"}"#);
+    }
+
+    #[test]
+    fn streaming_one_token_at_a_time_never_leaks_channel_tags() {
+        for text in [
+            "<channel|>배포 담당자는 김하늘입니다.",
+            "<channel|><|tool_call>call:ping{}<tool_call|><channel|>완료",
+            "<|channel>thought\n생각<channel|>답변<channel|>추가",
+        ] {
+            let pieces: Vec<String> = text.chars().map(|ch| ch.to_string()).collect();
+            let refs: Vec<&str> = pieces.iter().map(|s| s.as_str()).collect();
+            let (_, c, _) = run(&refs);
+            assert!(!c.contains("<channel|>"), "누출: {c:?} <- {text}");
+            assert!(!c.contains("<|channel>"), "누출: {c:?} <- {text}");
+        }
+        let pieces: Vec<String> = "<channel|>배포 담당자는 김하늘입니다."
+            .chars()
+            .map(|ch| ch.to_string())
+            .collect();
+        let refs: Vec<&str> = pieces.iter().map(|s| s.as_str()).collect();
+        let (_, c, _) = run(&refs);
+        assert_eq!(c, "배포 담당자는 김하늘입니다.");
     }
 
     #[test]
