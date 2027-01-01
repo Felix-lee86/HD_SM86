@@ -17,8 +17,11 @@ static uint32_t rnd() { rs ^= rs << 13; rs ^= rs >> 17; rs ^= rs << 5; return rs
 int main(int argc, char** argv) {
     struct S { int m, n, k; };
     std::vector<S> shapes = {{4096, 3840, 3840}, {4096, 15360, 3840}, {4096, 3840, 15360}, {3133, 4096, 8192},
-                             {128, 8192, 3840}, {4096, 4096, 8192}, {3133, 15360, 15360}, {4096, 8192, 3840}};
+                             {128, 8192, 3840}, {4096, 4096, 8192}, {3133, 15360, 15360}, {4096, 8192, 3840},
+                             {200, 3840, 3840}, {4096, 5376, 21504}};
     cublasHandle_t h; CK(cublasCreate(&h));
+    CK(cudaFuncSetAttribute(gemma4_gemm_s8_epi_f32_256x128, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                            g4gemm::SMEM_BIG));
     int bad = 0;
     for (auto s : shapes) {
         int M = s.m, N = s.n, K = s.k;
@@ -49,16 +52,23 @@ int main(int argc, char** argv) {
                 fitq2_i32_epilogue_f32_kernel<<<dim3(N / 128, (M + 15) / 16), 128>>>(c32, damax, dsum, drows, dsg, y0,
                                                                                     M, N, code, unit, rot);
             };
+            // 형상 디스패치: M≥256 → 256×128, 128≤M<256 → 128×128(BIG_MIN_M로 임계 변경 가능, 비교용)
+            const bool big = M >= (getenv("BIG_MIN_M") ? atoi(getenv("BIG_MIN_M")) : 256);
             auto cus = [&]() {
-                gemma4_gemm_s8_epi_f32<<<dim3((N / 128) * ((M + 127) / 128)), 256>>>(da, db, y1, damax, dsum, drows, dsg,
-                                                                               M, N, K, code, unit, rot);
+                if (big)
+                    gemma4_gemm_s8_epi_f32_256x128<<<dim3((N / 128) * ((M + 255) / 256)), 256, g4gemm::SMEM_BIG>>>(
+                        da, db, y1, damax, dsum, drows, dsg, M, N, K, code, unit, rot);
+                else
+                    gemma4_gemm_s8_epi_f32<<<dim3((N / 128) * ((M + 127) / 128)), 256>>>(da, db, y1, damax, dsum, drows,
+                                                                                   dsg, M, N, K, code, unit, rot);
             };
             // cuBLAS는 Mp(4배수)행을 읽으므로 A 꼬리 패딩이 필요 없도록 M%4==0 형상만 cuBLAS Mp 그대로(3133은 읽기 초과 회피용 별도 할당 불필요: da 크기 M*K < Mp*K → 재할당)
             if (Mp != size_t(M)) {
                 int8_t* dpad; CK(cudaMalloc(&dpad, Mp * K)); CK(cudaMemset(dpad, 0, Mp * K));
                 CK(cudaMemcpy(dpad, da, size_t(M) * K, cudaMemcpyDeviceToDevice)); CK(cudaFree(da)); da = dpad;
             }
-            ref(); cus(); CK(cudaDeviceSynchronize());
+            CK(cudaMemset(y1, 0xff, size_t(M) * N * 4));
+            ref(); cus(); CK(cudaGetLastError()); CK(cudaDeviceSynchronize());
             std::vector<float> r0(size_t(M) * N), r1(size_t(M) * N);
             CK(cudaMemcpy(r0.data(), y0, r0.size() * 4, cudaMemcpyDeviceToHost));
             CK(cudaMemcpy(r1.data(), y1, r1.size() * 4, cudaMemcpyDeviceToHost));
@@ -75,8 +85,8 @@ int main(int argc, char** argv) {
             cudaEventElapsedTime(&t1, e0, e1);
             t0 /= IT; t1 /= IT;
             double ops = 2.0 * M * N * K;
-            printf("M=%5d N=%5d K=%5d rot=%3u | cuBLAS+epi %.3f ms (%.0f TOPS) | fused %.3f ms (%.0f TOPS) | x%.3f | bitdiff %zu maxabs %.3g\n",
-                   M, N, K, rot, t0, ops / t0 / 1e9, t1, ops / t1 / 1e9, t0 / t1, diff, mad);
+            printf("%s M=%5d N=%5d K=%5d rot=%3u | cuBLAS+epi %.3f ms (%.0f TOPS) | fused %.3f ms (%.0f TOPS) | x%.3f | bitdiff %zu maxabs %.3g\n",
+                   big ? "256x128" : "128x128", M, N, K, rot, t0, ops / t0 / 1e9, t1, ops / t1 / 1e9, t0 / t1, diff, mad);
             if (diff) ++bad;
         }
         cudaFree(da); cudaFree(db); cudaFree(damax); cudaFree(drows); cudaFree(dsum); cudaFree(dsg);
