@@ -116,6 +116,48 @@ fn plain_blocks(d: &FitqMatDesc) -> usize {
     }
 }
 
+/// 전역 희소 프리필 버퍼 크기(실제 타일 수 기준). `sparse_global`과 `sparse_global_work_bytes`의 단일 진실 원천.
+fn sparse_global_sizes(
+    cfg: &Gemma4GpuConfig,
+    pfa: &PfAttnCfg,
+    m: usize,
+    n_cand: usize,
+    nloc: usize,
+) -> [usize; 9] {
+    let nk = cfg.n_kv_global;
+    let npre = pfa.sink_tiles + pfa.topk_tiles;
+    let g = cfg.n_heads / nk;
+    let s_rows = pfa.sample.min(m);
+    let mq = (s_rows * g).next_multiple_of(4);
+    let t_pad = n_cand.next_multiple_of(32);
+    let tile = pack_tile_bytes(512);
+    let al = |x: usize| x.next_multiple_of(256);
+    [
+        al((npre + nloc) * nk * tile),
+        al(nk * t_pad * 1024),
+        al(nk * t_pad * 4),
+        al(nk * mq * 1024),
+        al(nk * mq * 4),
+        al(nk * mq * t_pad * 4),
+        al(nk * mq * 4),
+        al(nk * t_pad * 4),
+        al(nk * npre * 4),
+    ]
+}
+
+/// `cfg.max_ctx` 문맥의 `rows`행 청크에서 전역 희소 프리필이 요구하는 최대 버퍼 합.
+pub(super) fn sparse_global_work_bytes(cfg: &Gemma4GpuConfig, rows: usize, pfa: &PfAttnCfg) -> usize {
+    let m = rows.max(1);
+    let start = cfg.max_ctx.saturating_sub(m);
+    let lw = pfa.local.max(1);
+    let l0 = |p0: usize| (p0 + 1).saturating_sub(lw) / 32;
+    let n_cand = l0(start + ((m - 1) & !15)).saturating_sub(pfa.sink_tiles).max(1);
+    let first_l = l0(start) * 32;
+    let last_key = start + m - 1;
+    let nloc = if last_key >= first_l { (last_key - first_l) / 32 + 1 } else { 1 };
+    sparse_global_sizes(cfg, pfa, m, n_cand, nloc).iter().sum()
+}
+
 impl<'d> Batch<'d> {
     pub(super) fn new(
         drv: &'d CudaDriver,
@@ -163,7 +205,25 @@ impl<'d> Batch<'d> {
 }
 
 /// 공용 작업 공간 크기: 검증 로짓, 청크면 가중치 언팩·어텐션 팩·MoE 계획 영역 중 최대.
+/// gate_up이 전역 희소 프리필 요구량보다 작은 모델(26B)만 work를 그만큼 키운다.
 pub(super) fn work_bytes(
+    w: &Gemma4GpuWeights<'_>,
+    cfg: &Gemma4GpuConfig,
+    rows: usize,
+    chunk: bool,
+) -> Result<usize, String> {
+    let bytes = work_bytes_base(w, cfg, rows, chunk)?;
+    if !chunk {
+        return Ok(bytes);
+    }
+    let pfa = PfAttnCfg::from_env(cfg.is_moe);
+    let sparse_need = sparse_global_work_bytes(cfg, rows, &pfa);
+    let gate_up_bytes = rows * 2 * cfg.dense_inter * 4;
+    Ok(if gate_up_bytes < sparse_need { bytes.max(sparse_need) } else { bytes })
+}
+
+/// 기존 작업 공간 계산(희소 프리필 버퍼 확장 제외).
+fn work_bytes_base(
     w: &Gemma4GpuWeights<'_>,
     cfg: &Gemma4GpuConfig,
     rows: usize,
@@ -868,18 +928,7 @@ impl<'d> Gemma4GpuExec<'d> {
         let mq = (s_rows * g).next_multiple_of(4);
         let t_pad = n_cand.next_multiple_of(32);
         let tile = pack_tile_bytes(512);
-        let al = |x: usize| x.next_multiple_of(256);
-        let sizes = [
-            al((npre + nloc) * nk * tile),
-            al(nk * t_pad * 1024),
-            al(nk * t_pad * 4),
-            al(nk * mq * 1024),
-            al(nk * mq * 4),
-            al(nk * mq * t_pad * 4),
-            al(nk * mq * 4),
-            al(nk * t_pad * 4),
-            al(nk * npre * 4),
-        ];
+        let sizes = sparse_global_sizes(&self.cfg, &c, m, n_cand, nloc);
         let (base, total) = self.attention_pack();
         if sizes.iter().sum::<usize>() > total {
             return Ok(false);
@@ -1541,6 +1590,57 @@ mod tests {
                 }
             }
             h *= 2;
+        }
+    }
+
+    #[test]
+    fn work_bytes_extends_sparse_only_when_gate_up_is_too_small() {
+        let cfg = |dense_inter: usize, is_moe: bool, n_heads: usize, n_kv_global: usize, moe_inter: usize| {
+            Gemma4GpuConfig {
+                hidden_size: 2816,
+                num_layers: 30,
+                layer_is_global: vec![true; 30],
+                head_dim_swa: 256,
+                head_dim_global: 512,
+                n_heads,
+                n_kv_swa: n_kv_global,
+                n_kv_global,
+                attention_k_eq_v: true,
+                sliding_window: 1024,
+                num_kv_shared_layers: 0,
+                is_moe,
+                num_experts: if is_moe { 128 } else { 0 },
+                top_k: if is_moe { 8 } else { 0 },
+                moe_inter,
+                dense_inter,
+                vocab_size: 262_144,
+                max_ctx: 262_144,
+                kv_is_int8: true,
+            }
+        };
+        let w = crate::gemma4_weights::test_empty_weights();
+        let rows = 4096;
+        let c26 = cfg(2112, true, 16, 2, 704);
+        let c12 = cfg(15_360, false, 16, 1, 0);
+        let c31 = cfg(21_504, false, 32, 4, 0);
+        let pfa26 = PfAttnCfg::from_env(true);
+        let need26 = sparse_global_work_bytes(&c26, rows, &pfa26);
+        let got26 = work_bytes(&w, &c26, rows, true).unwrap();
+        let base26 = work_bytes_base(&w, &c26, rows, true).unwrap();
+        assert!(got26 >= need26, "26B work {} < sparse need {}", got26, need26);
+        assert_eq!(got26, base26.max(need26));
+        assert!(rows * 2 * c26.dense_inter * 4 < need26);
+        // 12B·31B는 gate_up이 희소 요구량 이상이라 작업 공간이 1 B도 늘지 않는다.
+        for (name, c, moe) in [("12B", &c12, false), ("31B", &c31, false)] {
+            let pfa = PfAttnCfg::from_env(moe);
+            let need = sparse_global_work_bytes(c, rows, &pfa);
+            let gate_up = rows * 2 * c.dense_inter * 4;
+            assert!(gate_up >= need, "{name}: gate_up {gate_up} < sparse need {need}");
+            assert_eq!(
+                work_bytes(&w, c, rows, true).unwrap(),
+                work_bytes_base(&w, c, rows, true).unwrap(),
+                "{name}: work_bytes 확장됨"
+            );
         }
     }
 

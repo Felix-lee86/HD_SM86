@@ -409,6 +409,46 @@ pub struct Gemma4GpuWeights<'d> {
     pub stats: Gemma4LoadStats,
 }
 
+/// 단위 테스트용 빈 가중치 묶음(층 없음 — 작업 공간 계산 검증 전용).
+#[cfg(test)]
+pub(crate) fn test_empty_weights() -> Gemma4GpuWeights<'static> {
+    Gemma4GpuWeights {
+        fitq_path: PathBuf::new(),
+        _slabs: Vec::new(),
+        _arena: None,
+        mapped_embed: None,
+        embed_tokens: Gemma4EmbedTable {
+            name: String::new(),
+            rows: 0,
+            cols: 0,
+            scale_abs: 0,
+            u8_abs: 0,
+        },
+        lm_head: FitqMatDesc {
+            name: String::new(),
+            kind: Gemma4LinearKind::Plain8,
+            n: 0,
+            k: 0,
+            data: 0,
+            s_row: 0,
+            out_signs: 0,
+            sign_in: 0,
+            unit: 0.0,
+            rot_in: 1,
+            rot_out: 1,
+        },
+        final_norm: Gemma4ExactDesc {
+            name: String::new(),
+            dtype: Gemma4ExactDtype::F32,
+            shape: Vec::new(),
+            ptr: 0,
+        },
+        layers: Vec::new(),
+        signs: BTreeMap::new(),
+        stats: Gemma4LoadStats::default(),
+    }
+}
+
 // ───────────────────────────── 헤더 파싱 ─────────────────────────────
 
 fn invalid(msg: impl Into<String>) -> String {
