@@ -33,11 +33,12 @@ FQ2_INLINE float step(float x, int d) {
     return (threadIdx.x & d) ? y - x : x + y;
 }
 
+template<int LANES = 32>
 FQ2_INLINE float4 fht128(float4 x) {
     butterfly(x.x,x.y); butterfly(x.z,x.w);
     butterfly(x.x,x.z); butterfly(x.y,x.w);
 #pragma unroll
-    for (int d = 1; d < 32; d *= 2) {
+    for (int d = 1; d < LANES; d *= 2) {
         x.x = step(x.x,d); x.y = step(x.y,d);
         x.z = step(x.z,d); x.w = step(x.w,d);
     }
@@ -169,6 +170,44 @@ extern "C" __global__ void fitq2_rht_quant_a8_b128_f32_kernel(
     const float* x, const u32* sign_in, int8_t* a, float* scales, int* sums, u32 K, u32 rot_in) {
     fq2::rht(x,sign_in,a,scales,sums,K,rot_in);
 }
+// 64열마다 한 워프. 전문가 down은 이미 H64를 거쳤으므로 부호 없이 양자화만 한다.
+extern "C" __global__ void fitq2_quant_g4_kernel(
+    const float* x, const u32* signs, int8_t* a, float* scales, int* sums, u32 K, u32 block) {
+    using namespace fq2;
+    const u32 i = blockIdx.x * block + threadIdx.x * (block / 32);
+    const size_t p = size_t(blockIdx.y)*K + i;
+    if (block == 128) {
+        quant128(fht128<16>(signs4(read4(x+p),signs,i)),.125f,a,scales,sums,p);
+        return;
+    }
+    float2 v = *reinterpret_cast<const float2*>(x+p);
+    if (signs) {
+        u32 mask = signs[i >> 5] >> (i & 31);
+        if (mask & 1) v.x = -v.x;
+        if (mask & 2) v.y = -v.y;
+        butterfly(v.x,v.y);
+#pragma unroll
+        for (int d=1; d<32; d*=2) {
+            v.x = step(v.x,d);
+            v.y = step(v.y,d);
+        }
+        v.x *= .125f;
+        v.y *= .125f;
+    }
+    float peak = fmaxf(fabsf(v.x),fabsf(v.y));
+#pragma unroll
+    for (int d=16; d; d>>=1) peak = fmaxf(peak,__shfl_xor_sync(full,peak,d));
+    peak = fmaxf(peak,1e-8f);
+    float inv = __fdiv_rn(127.f,peak);
+    int lo = quant(v.x,inv), hi = quant(v.y,inv);
+    *reinterpret_cast<char2*>(a+p) = make_char2(lo,hi);
+    int sum = __reduce_add_sync(full,lo+hi);
+    if (threadIdx.x == 0) {
+        scales[p/64] = __fdiv_rn(peak,127.f);
+        sums[p/64] = sum;
+    }
+}
+
 extern "C" __global__ void fitq2_rht_quant_a8_b128_bf16_kernel(
     const __nv_bfloat16* x, const u32* sign_in, int8_t* a, float* scales, int* sums, u32 K, u32 rot_in) {
     fq2::rht(x,sign_in,a,scales,sums,K,rot_in);
@@ -241,6 +280,7 @@ extern "C" __global__ void __launch_bounds__(128) fitq2_i32_epilogue_f32_kernel(
     using namespace fq2;
     u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     u32 col = blockIdx.x * 128 + lane * 4;
+    if (col >= N) return; // 64열 꼬리는 역회전 없이 기록한다.
     float4 sr = *reinterpret_cast<const float4*>(rows + col);
     sr.x *= unit; sr.y *= unit; sr.z *= unit; sr.w *= unit;
     float centre = fq2_centre_s8(code_id);
@@ -732,7 +772,7 @@ FQ2_INLINE void mma_raw(int4& d, uint4 w, int a0, int a1) {
 // W[16,32] × A[8,32]^T. grid(N/(rot_out==1 ? 16 : 128),ceil(M/8)), block(256).
 // 회전이 없으면 8워프가 K 블록을 분담하고, 회전 시 8개 인접 N 타일을 한 CTA에 모은다.
 // KG(rot_out=1 전용): KO-Gate rank-1 에필로그 융합 y = fma(kg_vh[m], kg_u[r], 로짓) — FITQ1 융합 헤드와 같은 식.
-template<int C, bool KG = false>
+template<int C, bool KG = false, int BLOCK = 128, int WIDTH = 128>
 FQ2_INLINE void q4_mma_body(
     const void* streams, const float* rows, const u32* out_signs, const int8_t* a,
     const float* scales, const int* sums, float* y, u32 N, u32 K, u32 M,
@@ -741,21 +781,21 @@ FQ2_INLINE void q4_mma_body(
     using namespace fq2;
     u32 warp = threadIdx.x >> 5, g = (threadIdx.x & 31) >> 2, t = threadIdx.x & 3;
     bool rotate = rot_out != 1;
-    u32 start = blockIdx.x*(rotate ? 128 : 16);
+    u32 start = blockIdx.x*(rotate ? WIDTH : 16);
     u32 r = start + (rotate ? warp*16 : 0) + g;
     u32 m0 = slots ? 0 : blockIdx.y*8, m = m0 + t*2;
     // 프리필은 전문가별로 정렬한 경로에서 읽고 원래 (토큰, 슬롯)에 기록한다.
     u32 xrow = slots ? (g < M ? slots[g] >> shift : 0) : m0+g;
     u32 y0 = slots ? (m < M ? slots[m] : 0) : m;
     u32 y1 = slots ? (m+1 < M ? slots[m+1] : 0) : m+1;
-    u32 B = K/128;
+    u32 B = K/BLOCK;
     constexpr float centre = fq2_centre_s8(C);
     float4 v = make_float4(0,0,0,0);
     for (u32 b = rotate ? 0 : warp; b < B; b += rotate ? 1 : 8) {
         int4 d = make_int4(0,0,0,0);
 FQ2_UNROLL
-        for (u32 j = 0; j < 4; ++j) {
-            u32 k = b*128 + 32*j;
+        for (u32 j = 0; j < BLOCK/32; ++j) {
+            u32 k = b*BLOCK + 32*j;
             uint4 w = load_row_t<C>(streams,N,K,r + 8*(t & 1),k/16 + (t >> 1));
             mma(d,w,load_a(a,K,xrow,slots ? ~0u : M,k+4*t),load_a(a,K,xrow,slots ? ~0u : M,k+4*t+16));
         }
@@ -804,6 +844,52 @@ FQ2_UNROLL
         }
     }
 }
+// 4워프 × 16열. 밀집·슬롯·정렬된 작업 모두 같은 블록 순서로 누산한다.
+template<int C>
+FQ2_INLINE void g4_raw(const void* w, const float* sr, const int8_t* a, const float* sx,
+                       const int* sum, float* y, u32 N, u32 K, u32 M, float unit,
+                       const u32* slots, u32 shift) {
+    if (K % 128)
+        q4_mma_body<C,false,64,64>(w,sr,nullptr,a,sx,sum,y,N,K,M,unit,0,slots,shift,nullptr);
+    else
+        q4_mma_body<C,false,128,64>(w,sr,nullptr,a,sx,sum,y,N,K,M,unit,0,slots,shift,nullptr);
+}
+
+extern "C" __global__ void __launch_bounds__(128) fitq2_g4_raw_kernel(
+    const int8_t* a, const float* sx, const int* sum, float* y, u32 N, u32 K, u32 M,
+    const void* w, const float* sr, u32 code, float unit) {
+    FQ2_DISPATCH(code,g4_raw,w,sr,a,sx,sum,y,N,K,M,unit,nullptr,0);
+}
+
+// z는 디코드에서는 슬롯, 프리필에서는 최대 64슬롯인 작업 번호다.
+extern "C" __global__ void __launch_bounds__(128) fitq2_g4_moe_kernel(
+    const int8_t* a, const float* sx, const int* sum, float* y, u32 N, u32 K,
+    const uint64_t* streams, const uint64_t* rows, const u32* codes, const float* units,
+    const u32* ids, const int4* wl, const u32* count, const u32* sorted, u32 shift) {
+    u32 z = blockIdx.z, e, m = 1;
+    const u32* slots = nullptr;
+    if (wl) {
+        if (z >= *count) return;
+        int4 job = wl[z];
+        u32 first = blockIdx.y * 8;
+        if (first >= u32(job.z)) return;
+        e = job.x;
+        m = min(8u,u32(job.z)-first);
+        slots = sorted + job.y + first;
+    } else {
+        e = ids[z];
+        u32 row = z >> shift;
+        a += size_t(row)*K;
+        u32 off = row*(K % 128 ? K/64 : K/128);
+        sx += off;
+        sum += off;
+        y += size_t(z)*N;
+    }
+    auto w = reinterpret_cast<const void*>(streams[e]);
+    auto sr = reinterpret_cast<const float*>(rows[e]);
+    FQ2_DISPATCH(codes[e],g4_raw,w,sr,a,sx,sum,y,N,K,m,units[e],slots,shift);
+}
+
 template<int C>
 FQ2_INLINE void q4_mma_kg(
     const void* streams, const float* rows, const u32* out_signs, const int8_t* a,

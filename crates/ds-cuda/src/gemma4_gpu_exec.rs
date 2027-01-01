@@ -589,7 +589,8 @@ fn push_soa(bytes: &mut Vec<u8>, descs: &[FitqMatDesc], with_sign_in: bool) -> R
     for d in descs {
         match d.kind {
             Gemma4LinearKind::Packed(t) => tiers.push(tier_id(t)),
-            other => return Err(format!("{}: MoE 전문가는 packed여야 한다({other:?})", d.name)),
+            Gemma4LinearKind::Fitq2(c) if c <= ds_core::fitq2_pack::FQ2_CODE_PLAIN8 => tiers.push(c),
+            other => return Err(format!("{}: 미지원 MoE 형식 {other:?}", d.name)),
         }
     }
     let u64s = |f: &dyn Fn(&FitqMatDesc) -> u64| -> Vec<u8> {
@@ -610,7 +611,7 @@ fn push_soa(bytes: &mut Vec<u8>, descs: &[FitqMatDesc], with_sign_in: bool) -> R
 
 /// 전 층 MoE 전문가 포인터 테이블과 디스패치 계획을 만든다(순수 계산, GPU 불필요).
 ///
-/// 계약(26B-A4B 실측 형식): 전문가는 전부 packed(t2..t6 혼합 허용), gate_up `[2I, H]`는 층 내 동일
+/// 계약(26B-A4B 실측 형식): 전문가는 FITQ1 packed 또는 FITQ2(plain8 포함), gate_up `[2I, H]`는 층 내 동일
 /// `rot_in`/`sign_in`(공유 입력 1회 회전)·동일 `rot_out`, down `[H, I]`는 동일 `rot_in`(전문가별 부호)·
 /// `rot_out=128`. 위반 시 기동 단계에서 거부한다(토큰 실행 중 실패 0).
 pub fn build_moe_tables(
@@ -639,7 +640,15 @@ pub fn build_moe_tables(
         }
         let (h, inter) = (cfg.hidden_size, cfg.moe_inter);
         let (g0, d0) = (&gus[0], &dns[0]);
+        let v2 = matches!(layer.mlp.gate_proj.kind, Gemma4LinearKind::Fitq2(_));
+        if v2 && (cfg.top_k != 8 || h % 128 != 0 || inter % 128 != 64
+            || (g0.rot_in, g0.rot_out, d0.rot_in) != (128, 64, 64)) {
+            return Err(format!("layer {li}: FITQ2 전문가 블록 또는 회전 오류"));
+        }
         for (g, d) in gus.iter().zip(dns.iter()) {
+            if [g, d].iter().any(|p| matches!(p.kind, Gemma4LinearKind::Fitq2(_)) != v2) {
+                return Err(format!("layer {li}: 전문가와 본체의 FITQ 버전 불일치"));
+            }
             if g.n != 2 * inter || g.k != h || d.n != h || d.k != inter {
                 return Err(format!(
                     "layer {li}: 전문가 형상 gate_up {}x{} / down {}x{} != [2I,H]/[H,I] ({}x{h}/{h}x{inter})",
@@ -1503,13 +1512,24 @@ impl<'d> Gemma4GpuExec<'d> {
                 continue;
             }
             let p = d.binding().ok_or("FITQ2 선형 바인딩 누락")?;
-            let sum = sx + (m * (p.k / 128) * 4) as u64;
+            let sum = sx + (m * (p.k / p.a8_block_size) * 4) as u64;
             if pre == Some(p.sign_in) {
                 pre = None;
             } else {
-                kernels.quant_a8_b128_f32(st, x, p.sign_in, q, sx, sum, m, p.k, p.rot_in)?;
+                kernels.quant_g4(st, x, p.sign_in, q, sx, sum, m, p.k, p.rot_in)?;
             }
-            if p.code_id == ds_core::fitq2_pack::FQ2_CODE_PLAIN8 {
+            let plain = ds_core::fitq2_pack::FQ2_CODE_PLAIN8;
+            if p.a8_block_size == 64 || p.n % 128 != 0 || p.rot_out == 64
+                || (p.code_id == plain && p.rot_out > 1)
+            {
+                let raw = if p.rot_out == 1 { y } else { self.aux_ptr(self.aux.lin_rot_out) };
+                kernels.g4_raw(st, &p, q, sx, sum, raw, m)?;
+                if p.rot_out > 1 {
+                    self.kernels.rht_out(st, raw, d.out_signs, y, m as usize, d.n, d.rot_out)?;
+                }
+                continue;
+            }
+            if p.code_id == plain {
                 kernels.plain8_lmhead_m16(st, &p, q, sx, y, m, 1., 0.)?;
                 continue;
             }
@@ -1517,6 +1537,9 @@ impl<'d> Gemma4GpuExec<'d> {
             let mut len = 1;
             while len < 4 && i < items.len() && shares_rotated_input(d, items[i].0) {
                 let (next, out) = items[i];
+                if next.n % 128 != 0 || next.rot_out == 64 || next.kind == Gemma4LinearKind::Fitq2(plain) {
+                    break;
+                }
                 group[len] = (next.binding().ok_or("FITQ2 그룹 바인딩 누락")?, out);
                 i += 1;
                 len += 1;
@@ -2441,6 +2464,8 @@ impl<'d> Gemma4GpuExec<'d> {
                     let (a8_q, a8_s) = self.a8_ptrs();
                     if m > VERIFY && top_k == 8 && d.gu_k % 128 == 0 && d.gu_n % 64 == 0 && d.dn_n % 64 == 0 {
                         self.grouped_moe(d, m, moe_tmp_ptr, topk_idx_ptr, y_gu, xdn, y_dn)?;
+                    } else if self.fitq2.is_some() {
+                        self.fitq2_moe(d, m, moe_tmp_ptr, topk_idx_ptr, y_gu, xdn, y_dn, None)?;
                     } else {
                         if m > 1 && !(gu_a8 && dn_a8) { return Err("MoE 배치에는 A8이 필요합니다".into()); }
                         // HD-P3-B3 / HD-M16: 검증 M>1은 고유 전문가 그룹 GEMV(AR과 같은 NW → (토큰, 슬롯)별 비트 동일).
@@ -3957,6 +3982,65 @@ mod tests {
             std::process::id(),
             SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
         ))
+    }
+
+    #[test]
+    fn fitq2_26b_moe_tables() {
+        let path = temp_fitq_path("v2");
+        let base = synthetic_cfg(true);
+        write_synthetic_fitq(&path, &base, 0x5eed);
+        let mut plan = crate::gemma4_weights::Gemma4WeightPlan::from_fitq_file(&path, &base).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let cfg = config_26b();
+        let layer = &mut plan.layers[0];
+        layer.mlp.gate_proj.kind = Gemma4LinearKind::Fitq2(12);
+        let moe = layer.moe.as_mut().unwrap();
+        for (v, n, k, ri, ro) in [
+            (&mut moe.experts_gate_up, 1408, 2816, 128, 64),
+            (&mut moe.experts_down, 2816, 704, 64, 128),
+        ] {
+            v.resize(cfg.num_experts, v[0].clone());
+            for (e, d) in v.iter_mut().enumerate() {
+                (d.n, d.k, d.rot_in, d.rot_out) = (n, k, ri, ro);
+                d.kind = Gemma4LinearKind::Fitq2(e as u32 % 16);
+            }
+        }
+        let host = build_moe_tables(&cfg, &plan.layers[..1]).unwrap();
+        let d = host.layers[0].unwrap();
+        for off in [d.gu.tier, d.dn.tier] {
+            for e in 0..128 {
+                let i = off as usize + 4 * e;
+                assert_eq!(host.bytes[i..i + 4], (e as u32 % 16).to_le_bytes());
+            }
+        }
+        let aux = Gemma4AuxLayout::new_trimmed(&cfg, CHUNK, Some(AuxChunkTrim {
+            lin_in_k: 4096, lin_out_n: 8192, ffn_act: true,
+        })).unwrap();
+        let scratch = Gemma4ScratchLayout::new(&cfg, CHUNK).unwrap();
+        let (q, meta) = a8_buf_bytes(&cfg, aux.max_lin_k).unwrap();
+        assert!(q >= 8192 && meta >= 8 * 11 * 8);
+        assert!(aux.lin_rot_out.bytes >= (CHUNK * 8192 * 4) as u64);
+        assert!(scratch.gate_up.bytes >= (CHUNK * 2 * 2112 * 4) as u64);
+        assert!(scratch.moe_topk_idx.bytes >= (CHUNK * 8 * 4) as u64);
+    }
+
+    #[test]
+    #[ignore = "실물 26B FITQ2 경로 필요"]
+    fn fitq2_26b_model_plan() {
+        let cfg = config_26b();
+        let path = std::env::var_os("GEMMA4_26B_FITQ2").expect("GEMMA4_26B_FITQ2");
+        let plan = crate::gemma4_weights::Gemma4WeightPlan::from_fitq_file(path, &cfg).unwrap();
+        assert_eq!(plan.layers.len(), 30);
+        let host = build_moe_tables(&cfg, &plan.layers).unwrap();
+        for (l, dispatch) in plan.layers.iter().zip(host.layers) {
+            let d = dispatch.unwrap();
+            let moe = l.moe.as_ref().unwrap();
+            assert_eq!(moe.router.proj.kind, Gemma4LinearKind::ExactBf16);
+            assert_eq!((d.gu_n, d.gu_k, d.dn_n, d.dn_k), (1408, 2816, 2816, 704));
+            assert_eq!(l.mlp.down_proj.binding().unwrap().a8_block_size, 64);
+            assert!(moe.experts_down.iter().all(|p| p.binding().unwrap().a8_block_size == 64));
+            assert!(moe.experts_gate_up.iter().all(|p| p.binding().unwrap().a8_block_size == 128));
+        }
     }
 
     #[test]

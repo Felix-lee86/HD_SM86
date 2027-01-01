@@ -1,4 +1,4 @@
-//! Dense FITQ2를 공용 인덱스에서 Gemma 4의 층별 실행 서술자로 연결한다.
+//! FITQ2를 공용 인덱스에서 Gemma 4의 층별 실행 서술자로 연결한다.
 use super::*;
 use crate::fitq2_weights::{plan_gpu_slabs, Fitq2ArenaIndex, Fitq2GpuArena, Fitq2ProjBinding};
 use ds_core::fitq2_pack::{Fitq2Storage, Fitq2TensorMeta, FqCode, FQ2_CODE_PLAIN8};
@@ -27,17 +27,17 @@ impl FitqMatDesc {
             centre_s8: FqCode::from_code_id(code_id).map_or(0., |c| c.centre_s8()),
             rot_in: self.rot_in as u32,
             rot_out: self.rot_out as u32,
-            a8_block_size: 128,
+            a8_block_size: 128.min(1 << self.k.trailing_zeros()),
         })
     }
 }
 
 fn packed(name: &str, p: Fitq2ProjBinding) -> Result<FitqMatDesc, String> {
-    if p.k % 128 != 0
-        || p.n % 128 != 0
-        || !matches!(p.rot_in, 1 | 128)
-        || !matches!(p.rot_out, 1 | 128)
-        || (p.code_id == FQ2_CODE_PLAIN8 && p.rot_out != 1)
+    if p.k == 0 || p.n == 0 || p.k % 64 != 0 || p.n % 64 != 0
+        || !matches!(p.rot_in, 1 | 64 | 128)
+        || !matches!(p.rot_out, 1 | 64 | 128)
+        || p.k % p.rot_in != 0 || p.n % p.rot_out != 0
+        || p.code_id > FQ2_CODE_PLAIN8
         || !p.unit.is_finite()
     {
         return Err(format!("{name}: 지원하지 않는 FITQ2 형상 또는 회전"));
@@ -82,9 +82,6 @@ fn exact_linear(t: Gemma4ExactDesc) -> Result<FitqMatDesc, String> {
 }
 
 pub(super) fn plan(pack: &Fitq2Pack, cfg: &Gemma4GpuConfig) -> Result<Gemma4WeightPlan, String> {
-    if cfg.is_moe {
-        return Err("Gemma 4 FITQ2는 현재 Dense 모델만 지원한다".into());
-    }
     let plans = plan_gpu_slabs(pack, resident)?;
     // 공용 아레나의 그룹 순서대로 논리 주소를 부여하고 업로드 후 실제 슬랩 주소로 치환한다.
     let mut cursor = GEMMA4_VIRTUAL_BASE;
@@ -219,7 +216,29 @@ pub(super) fn plan(pack: &Fitq2Pack, cfg: &Gemma4GpuConfig) -> Result<Gemma4Weig
                 up_proj: proj("mlp.up_proj.weight", i, h)?,
                 down_proj: proj("mlp.down_proj.weight", h, i)?,
             },
-            moe: None,
+            moe: if cfg.is_moe {
+                let (e, j) = (cfg.num_experts, cfg.moe_inter);
+                let mut experts_gate_up = Vec::with_capacity(e);
+                let mut experts_down = Vec::with_capacity(e);
+                for id in 0..e {
+                    experts_gate_up.push(proj(&format!("experts.{id}.gate_up"), 2 * j, h)?);
+                    experts_down.push(proj(&format!("experts.{id}.down"), h, j)?);
+                }
+                Some(Gemma4MoeGpu {
+                    pre_feedforward_layernorm_2: norm("pre_feedforward_layernorm_2.weight", h)?,
+                    post_feedforward_layernorm_1: norm("post_feedforward_layernorm_1.weight", h)?,
+                    post_feedforward_layernorm_2: norm("post_feedforward_layernorm_2.weight", h)?,
+                    router: Gemma4RouterGpu {
+                        proj: exact_linear(exact(&name("router.proj.weight"), &[e, h])?)?,
+                        scale: norm("router.scale", h)?,
+                        per_expert_scale: norm("router.per_expert_scale", e)?,
+                    },
+                    experts_gate_up,
+                    experts_down,
+                })
+            } else {
+                None
+            },
         });
     }
     let result = Gemma4WeightPlan {
@@ -296,6 +315,24 @@ mod tests {
             assert!(packed("test", Fitq2ProjBinding { sign_in: 0, ..p }).is_err());
             if code.is_some() {
                 assert!(packed("test", Fitq2ProjBinding { out_signs: 0, ..p }).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn fitq2_26b_blocks_and_signs() {
+        for (n, k, rot_in, rot_out) in [(2112, 2816, 128, 64), (2816, 2112, 64, 128),
+            (1408, 2816, 128, 64), (2816, 704, 64, 128)] {
+            for code_id in 0..=FQ2_CODE_PLAIN8 {
+                let p = Fitq2ProjBinding {
+                    streams: 256, s_row: 512, sign_in: 768, out_signs: 1024,
+                    n, k, code_id, unit: 1., rot_in, rot_out, a8_block_size: rot_in,
+                    centre_s8: FqCode::from_code_id(code_id).map_or(0., |c| c.centre_s8()),
+                };
+                let d = packed("26B", p).unwrap();
+                assert_eq!(d.binding(), Some(p));
+                assert!(plan_linear_dispatch(&d).unwrap().rotate_out);
+                assert!(packed("26B", Fitq2ProjBinding { out_signs: 0, ..p }).is_err());
             }
         }
     }

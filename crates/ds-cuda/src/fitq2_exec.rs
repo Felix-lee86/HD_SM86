@@ -603,6 +603,53 @@ impl<'d> Fitq2Kernels<'d> {
         .map_err(|e| format!("fitq2_sm86 커널 실행 실패({symbol}): {e}"))
     }
 
+    /// 64열 회전 또는 이미 회전된 64열 블록을 처리한다.
+    pub(crate) fn quant_g4(
+        &self, st: &CudaStream<'_>, x: u64, sign: u64, q: u64, sx: u64, sum: u64,
+        m: u32, k: u32, rot: u32,
+    ) -> Result<(), String> {
+        let block = 128u32.min(1 << k.trailing_zeros());
+        if block == 128 && rot != 64 {
+            return self.quant_a8_b128_f32(st, x, sign, q, sx, sum, m, k, rot);
+        }
+        if block < 64 || !matches!((rot, sign), (1, 0) | (64, 1..)) {
+            return Err("FITQ2 64열 입력 회전 오류".into());
+        }
+        let cfg = Fitq2LaunchConfig {
+            grid: [k / block, m, 1], block: [32, 1, 1], shared_mem_bytes: 0,
+        };
+        self.launch("fitq2_quant_g4_kernel", cfg, st,
+            &mut crate::gemma4_kernels::kargs![x, sign, q, sx, sum, k, block])
+    }
+
+    pub(crate) fn g4_raw(
+        &self, st: &CudaStream<'_>, p: &Fitq2ProjBinding, q: u64, sx: u64, sum: u64, y: u64, m: u32,
+    ) -> Result<(), String> {
+        let (n, k, w, sr, code, unit) = (p.n, p.k, p.streams, p.s_row, p.code_id, p.unit);
+        let cfg = Fitq2LaunchConfig {
+            grid: [n / 64, m.div_ceil(8), 1], block: [128, 1, 1], shared_mem_bytes: 0,
+        };
+        self.launch("fitq2_g4_raw_kernel", cfg, st,
+            &mut crate::gemma4_kernels::kargs![q, sx, sum, y, n, k, m, w, sr, code, unit])
+    }
+
+    pub(crate) fn g4_moe(
+        &self, st: &CudaStream<'_>, t: crate::gemma4_gpu_exec::MoeSoaOffsets,
+        q: u64, sx: u64, sum: u64, y: u64, n: u32, k: u32, ids: u64,
+        work: Option<(u64, u64, u64, usize)>, slots: usize, per_route: bool,
+    ) -> Result<(), String> {
+        let (wl, count, sorted, jobs) = work.unwrap_or((0, 0, 0, slots));
+        let (weights, rows, codes, units) = (t.streams, t.s_row, t.tier, t.unit);
+        let shift = if per_route { 0u32 } else { 3 };
+        let cfg = Fitq2LaunchConfig {
+            grid: [n / 64, if work.is_some() { 8 } else { 1 }, jobs as u32],
+            block: [128, 1, 1], shared_mem_bytes: 0,
+        };
+        self.launch("fitq2_g4_moe_kernel", cfg, st, &mut crate::gemma4_kernels::kargs![
+            q, sx, sum, y, n, k, weights, rows, codes, units, ids, wl, count, sorted, shift
+        ])
+    }
+
     /// 1) FP32 입력 `[M, K]` → RHT(`sign_in`, `rot_in`) + block-128 동적 A8 양자화.
     #[allow(clippy::too_many_arguments)]
     pub fn quant_a8_b128_f32(
@@ -726,11 +773,11 @@ impl<'d> Fitq2Kernels<'d> {
         }
         check_code_id(proj.code_id)?;
         check_rot_out_and_n(proj.n, proj.rot_out)?;
-        if proj.n % 128 != 0 || m == 0 {
+        if m == 0 {
             return Err(format!("FITQ2 i32_epilogue_f32 차원 오류: M={m}, N={}", proj.n));
         }
         let cfg = Fitq2LaunchConfig {
-            grid: [proj.n / 128, m.div_ceil(16), 1],
+            grid: [proj.n.div_ceil(128), m.div_ceil(16), 1],
             block: [128, 1, 1],
             shared_mem_bytes: 0,
         };

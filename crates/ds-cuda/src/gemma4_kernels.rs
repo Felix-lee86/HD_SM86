@@ -124,6 +124,8 @@ macro_rules! kargs {
     ($($a:ident),* $(,)?) => { [$( &$a as *const _ as *mut c_void ),*] };
 }
 
+pub(crate) use kargs;
+
 /// 커널 1건의 런치 형상(순수 계산 결과).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Gemma4LaunchPlan {

@@ -424,7 +424,7 @@ impl<'d> Gemma4GpuExec<'d> {
         }
         let ni = n as i32;
         if let Some(p) = d.binding() {
-            if let Some((name, bm, smem)) = custom_linear_kernel(m, n, k) {
+            if let Some((name, bm, smem)) = custom_linear_kernel(m, n, k).filter(|_| p.rot_out != 64) {
                 // SM86 IMMA GEMM + 에필로그 융합(i32 중간 버퍼 없음, 출력 비트 동일). `HD_CUSTOM_GEMM=0`이면 cuBLAS 경로.
                 let (signs, mi, nu, ku) = (p.out_signs, m as u32, n as u32, k as u32);
                 let (code, unit_p, rot) = (p.code_id, p.unit, p.rot_out);
@@ -444,6 +444,12 @@ impl<'d> Gemma4GpuExec<'d> {
             let acc = if m % 4 == 0 { y } else { dst };
             unsafe { cb.gemm_i8_nt(m.next_multiple_of(4), n, k, xq, w, acc, st.handle())?; }
             let (kernels, _) = self.fitq2.as_ref().ok_or("FITQ2 커널 누락")?;
+            if p.rot_out == 64 {
+                let mut raw = p;
+                raw.rot_out = 1;
+                kernels.i32_epilogue_f32(st, acc, sx, sq, &raw, dst, m as u32)?;
+                return self.kernels.rht_out(st, dst, d.out_signs, y, m, n, 64);
+            }
             return kernels.i32_epilogue_f32(st, acc, sx, sq, &p, y, m as u32);
         }
         if blocks == 1 && d.rot_out == 128 && m % 4 == 0 {
@@ -1026,6 +1032,9 @@ impl<'d> Gemma4GpuExec<'d> {
                 &mut kargs![ids, off, cur, sorted, ns],
             )?;
         }
+        if self.fitq2.is_some() {
+            return self.fitq2_moe(d, m, x, ids, gu, xdn, dn, Some((wl, nwl, sorted, jobs)));
+        }
         let (q, sx, sq) = self.row_a8(x, d.gu_sign_in, d.gu_rot_in, d.gu_k, m)?;
         let (ts, tr, tt, tu) = (d.gu.streams, d.gu.s_row, d.gu.tier, d.gu.unit);
         let (n, k, gm) = (d.gu_n as i32, d.gu_k as i32, 1i32);
@@ -1055,6 +1064,26 @@ impl<'d> Gemma4GpuExec<'d> {
         let mut launch = plan(d.dn_n / 64, jobs, 128);
         launch.grid[2] = 2;
         unsafe { self.kernels.launch("gemma4_group_down", launch, st, &mut a) }
+    }
+
+    /// 디코드와 프리필은 슬롯을 나열하는 방식만 다르다.
+    pub(super) fn fitq2_moe(
+        &self, d: MoeLayerDispatch, m: usize, x: u64, ids: u64, gu: u64, xdn: u64, dn: u64,
+        work: Option<(u64, u64, u64, usize)>,
+    ) -> Result<(), String> {
+        let (fq, _) = self.fitq2.as_ref().ok_or("FITQ2 커널 누락")?;
+        let st = &self.stream;
+        let (q, sx) = self.a8_ptrs();
+        let slots = m * 8;
+        let sum = sx + (m * (d.gu_k / 128) * 4) as u64;
+        fq.quant_a8_b128_f32(st, x, d.gu_sign_in, q, sx, sum, m as u32, d.gu_k as u32, 128)?;
+        fq.g4_moe(st, d.gu, q, sx, sum, gu, d.gu_n as u32, d.gu_k as u32, ids, work, slots, false)?;
+        self.kernels.moe_gu_post(st, gu, ids, d.gu.out_signs, d.dn.sign_in, xdn, 0, 0,
+            8, d.dn_k, d.gu_rot_out, d.dn_rot_in, m)?;
+        // xdn에는 전문가별 부호와 H64가 이미 적용됐다.
+        let sum = sx + (slots * (d.dn_k / 64) * 4) as u64;
+        fq.quant_g4(st, xdn, 0, q, sx, sum, slots as u32, d.dn_k as u32, 1)?;
+        fq.g4_moe(st, d.dn, q, sx, sum, dn, d.dn_n as u32, d.dn_k as u32, ids, work, slots, true)
     }
 
     fn run_rows(

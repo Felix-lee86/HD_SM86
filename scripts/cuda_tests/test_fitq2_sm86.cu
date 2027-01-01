@@ -1,8 +1,9 @@
 // 실행은 GPU0 잠금 안에서만 수행. 감사한 cubin 자체를 드라이버로 로드한다.
 // nvcc -O3 -arch=sm_86 -cubin -Xptxas=-v kernels/sm86/fitq2_sm86.cu -o fitq2_sm86.cubin
-// nvcc -O3 -arch=sm_86 scripts/cuda_tests/test_fitq2_sm86.cu -lcuda -o test_fitq2
-// flock /tmp/gpu3090.lock env CUDA_VISIBLE_DEVICES=0 ./test_fitq2 [--bench]
+// nvcc -O3 -arch=sm_86 scripts/cuda_tests/test_fitq2_sm86.cu -lcuda -lcublas -o test_fitq2
+// flock /tmp/gpu3090.lock env CUDA_VISIBLE_DEVICES=0 ./test_fitq2 [--bench|--g4]
 #include <cuda.h>
+#include <cublas_v2.h>
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <algorithm>
@@ -174,18 +175,18 @@ static void decode_ring_v2(const fq2_code *c, const uint32_t *w, int ring_vals, 
   }
 }
 
-static void quantize_a8_block128(const float *x, int n, int8_t *a_out, float *scale_out) {
+static void quantize_a8(const float *x, int n, int8_t *a_out, float *scale_out, int block=128) {
   fesetround(FE_TONEAREST);
-  for (int b0 = 0; b0 < n; b0 += 128) {
+  for (int b0 = 0; b0 < n; b0 += block) {
     float amax = 0.0f;
-    for (int i = 0; i < 128; i++) {
+    for (int i = 0; i < block; i++) {
       float v = fabsf(x[b0 + i]);
       if (v > amax) amax = v;
     }
     if (amax < 1e-8f) amax = 1e-8f;
     float s_inv = 127.0f / amax;
-    scale_out[b0 / 128] = amax / 127.0f;
-    for (int i = 0; i < 128; i++) {
+    scale_out[b0 / block] = amax / 127.0f;
+    for (int i = 0; i < block; i++) {
       float r = nearbyintf(x[b0 + i] * s_inv);
       if (r < -127.0f) r = -127.0f;
       if (r > 127.0f) r = 127.0f;
@@ -220,20 +221,21 @@ template<class T> struct Buffer {
 
 struct Kernel {
     CUfunction fn;
-    explicit Kernel(const char* name) { CHECK(cuModuleGetFunction(&fn,module,name)==CUDA_SUCCESS); }
+    explicit Kernel(const char* name, CUmodule mod=module) { CHECK(cuModuleGetFunction(&fn,mod,name)==CUDA_SUCCESS); }
     template<class... T> void operator()(dim3 grid, u32 block, u32 smem, T... args) const {
         void* params[] = {static_cast<void*>(&args)...};
         CHECK(cuLaunchKernel(fn,grid.x,grid.y,grid.z,block,1,1,smem,nullptr,params,nullptr)==CUDA_SUCCESS);
     }
 };
 
-template<class T> void hadamard(T* x, int n) {
+template<class T> void hadamard(T* x, int n, bool normalize=true) {
     for (int d=1; d<n; d*=2)
         for (int i=0; i<n; i+=2*d)
             for (int j=i; j<i+d; ++j) {
                 T a=x[j], b=x[j+d];
                 x[j]=a+b; x[j+d]=a-b;
             }
+    if (!normalize) return;
     T norm=T(1.0/sqrt(double(n)));
     for (int i=0; i<n; ++i) x[i]*=norm;
 }
@@ -265,7 +267,7 @@ static void test_quant(int rot, bool bf16, bool with_signs) {
     if (rot>1) for (int i=0; i<M*K; i+=rot) hadamard(x.data()+i,rot);
     vector<int8_t> ref(M*K);
     vector<float> s(M*K/128);
-    quantize_a8_block128(x.data(),M*K,ref.data(),s.data());
+    quantize_a8(x.data(),M*K,ref.data(),s.data());
     auto qa=a.get(M*K);
     auto qs=scale.get(s.size());
     auto qsum=sum.get(s.size());
@@ -317,11 +319,12 @@ struct Inputs {
     Buffer<int8_t> da;
     Buffer<float> ds;
     Buffer<int> dsum;
-    Inputs(int m, int k) : a(m*k),scale(m*k/128),sum(scale.size()),da(a.size()),ds(scale.size()),dsum(sum.size()) {
+    int block;
+    Inputs(int m, int k, int b=128) : a(m*k),scale(m*k/b),sum(scale.size()),da(a.size()),ds(scale.size()),dsum(sum.size()),block(b) {
         vector<float> x(m*k);
         for (int i=0; i<m*k; ++i) x[i]=float(int(rng()%2001)-900)*(1+(i/128)%5)*0.0002f;
-        quantize_a8_block128(x.data(),m*k,a.data(),scale.data());
-        for (int i=0; i<m*k; ++i) sum[i/128]+=a[i];
+        quantize_a8(x.data(),m*k,a.data(),scale.data(),block);
+        for (int i=0; i<m*k; ++i) sum[i/block]+=a[i];
         CUDA(cudaMemcpy(da.p,a.data(),a.size(),cudaMemcpyHostToDevice));
         CUDA(cudaMemcpy(ds.p,scale.data(),4*scale.size(),cudaMemcpyHostToDevice));
         CUDA(cudaMemcpy(dsum.p,sum.data(),4*sum.size(),cudaMemcpyHostToDevice));
@@ -335,16 +338,16 @@ static void reference(const Weights& w, const Inputs& x, int m, int rot, double*
     double centre=w.id==15 ? 128. : FQ2_CODES[w.id].centre;
     for (int r=0; r<N; ++r) {
         double z=0;
-        for (int b=0; b<K/128; ++b) {
+        for (int b=0; b<K/x.block; ++b) {
             int dot=0;
             double corrected=0;
-            for (int k=b*128; k<(b+1)*128; ++k) {
+            for (int k=b*x.block; k<(b+1)*x.block; ++k) {
                 int a=x.a[m*K+k], q=w.q[r*K+k];
                 dot+=a*q;
                 corrected+=a*(double(q)+(w.id>=12 ? 128 : 0)-centre);
             }
             if (partial) partial[(b*M+m)*N+r]=dot;
-            z+=double(x.scale[m*(K/128)+b])*corrected;
+            z+=double(x.scale[m*(K/x.block)+b])*corrected;
         }
         y[r]=z*w.row[r]*w.unit;
     }
@@ -494,12 +497,149 @@ static void bench(int N,int K,int id) {
            N,K,c.name,g,kb/g,h,kb/h,u,(kb+double(N)*K/1000.)/u);
 }
 
+// 실물 형상과 동일한 회전·블록 폭. CPU 부호, FWHT, 정수 양자화 및 합과 직접 비교한다.
+static void g4_input(Inputs& x, int m, int k, int rot, CUmodule pf=nullptr) {
+    vector<float> in(m*k);
+    vector<u32> bits(k/32);
+    for (auto& v:in) v=float(int(rng()%20001)-10000)/65536.f;
+    for (auto& v:bits) v=rng();
+    Buffer<float> src(in);
+    Buffer<u32> sign(bits);
+    const int b=x.block;
+    if (pf) {
+        Kernel row("gemma4_row_a8",pf);
+        row(m,256,k*4,src.p,sign.p,x.da.p,x.ds.p,x.dsum.p,k,rot,1.f/sqrtf(float(rot)),1);
+    } else if (b==64) {
+        Kernel quant("fitq2_quant_g4_kernel");
+        quant(dim3(k/b,m),32,0,src.p,rot==1 ? nullptr : sign.p,x.da.p,x.ds.p,x.dsum.p,k,b);
+    } else {
+        Kernel quant("fitq2_rht_quant_a8_b128_f32_kernel");
+        quant(dim3(k/b,m),32,0,src.p,sign.p,x.da.p,x.ds.p,x.dsum.p,k,rot);
+    }
+    if (rot>1) {
+        for (int i=0; i<m*k; ++i) if ((bits[(i%k)/32]>>(i%32))&1) in[i]=-in[i];
+        for (int i=0; i<m*k; i+=rot) hadamard(in.data()+i,rot,!pf);
+    }
+    quantize_a8(in.data(),m*k,x.a.data(),x.scale.data(),b);
+    CHECK(x.da.get(x.a.size())==x.a);
+    auto sum=x.dsum.get(x.sum.size());
+    auto sc=x.ds.get(x.scale.size());
+    for (int i=0; i<m*k/b; ++i) {
+        CHECK(sum[i]==std::accumulate(x.a.begin()+i*b,x.a.begin()+(i+1)*b,0));
+        if (pf) x.scale[i]*=1.f/sqrtf(float(rot));
+        CHECK(fabsf((pf ? sc[i]/127.f : sc[i])-x.scale[i])<1e-8f);
+    }
+}
+
+static void g4_dense(int code,int n,int k,int ri,int ro,CUmodule dec,CUmodule pf,cublasHandle_t cb) {
+    Weights w(code,n,k);
+    Kernel raw("fitq2_g4_raw_kernel"), rht("gemma4_rht_out_f32",dec);
+    Kernel epi("fitq2_i32_epilogue_f32_kernel");
+    Buffer<float> tmp(64*n),y(64*n);
+    vector<float> ar;
+    for (int m:{8,64}) {
+        Inputs x(m,k,m==64 ? k : ri);
+        g4_input(x,m,k,ri,m==64 ? pf : nullptr);
+        auto inverse=[&](int rows) {
+            rht(dim3(n/ro,rows),ro/2,ro*4,tmp.p,w.signs.p,y.p,n,ro,1.f/sqrtf(float(ro)));
+        };
+        if (m==8) {
+            for (int rows:{1,8}) {
+                raw(dim3(n/64,1),128,0,x.da.p,x.ds.p,x.dsum.p,tmp.p,n,k,rows,w.streams.p,w.rows.p,code,w.unit);
+                inverse(rows);
+                auto first=y.get(n);
+                if (rows==1) ar=first;
+                else CHECK(!memcmp(ar.data(),first.data(),n*4));
+            }
+        } else {
+            Buffer<int8_t> weights(n*k);
+            Buffer<int> acc(m*n);
+            bool fast=k%128==0;
+            Kernel unpack(fast ? "fitq2_unpack_s8_fast_kernel" : "fitq2_unpack_s8_kernel");
+            unpack(fast ? dim3(k/128,n/16) : dim3(n/64,k/32),128,0,w.streams.p,weights.p,n,k,code);
+            CHECK(weights.get(n*k)==w.q);
+            int one=1,zero=0;
+            CHECK(cublasGemmEx(cb,CUBLAS_OP_T,CUBLAS_OP_N,n,m,k,&one,weights.p,CUDA_R_8I,k,
+                x.da.p,CUDA_R_8I,k,&zero,acc.p,CUDA_R_32I,n,CUBLAS_COMPUTE_32I,CUBLAS_GEMM_DEFAULT)==CUBLAS_STATUS_SUCCESS);
+            epi(dim3((n+127)/128,m/16),128,0,acc.p,x.ds.p,x.dsum.p,w.rows.p,w.signs.p,
+                ro==64 ? tmp.p : y.p,m,n,code,w.unit,ro==64 ? 1 : ro);
+            if (ro==64) inverse(m);
+        }
+        vector<double> ref(m*n);
+        for (int i=0;i<m;++i) reference(w,x,i,ro,ref.data()+i*n);
+        Error err;
+        err.check(y.get(m*n),ref);
+        printf("밀집 %s %dx%d H%d/H%d M=%d 최대 절대 오차 %.8g\n",w.name(),n,k,ri,ro,m,err.abs_max);
+    }
+}
+
+static void g4_experts(bool down) {
+    const int n=down ? 2816 : 1408,k=down ? 704 : 2816;
+    const int slots=64*8;
+    vector<std::unique_ptr<Weights>> ws;
+    vector<uint64_t> addr,rows;
+    vector<u32> codes,ids(slots),sorted;
+    vector<int4> jobs;
+    vector<float> units;
+    for (int i=0;i<slots;++i) ids[i]=(i*7+i/8*2)%16;
+    for (int e=0;e<16;++e) {
+        ws.emplace_back(new Weights(e,n,k));
+        auto& w=*ws.back();
+        addr.push_back(uint64_t(w.streams.p));
+        rows.push_back(uint64_t(w.rows.p));
+        units.push_back(w.unit);
+        codes.push_back(e);
+        int start=sorted.size();
+        for (int i=slots-1;i>=0;--i) if (ids[i]==u32(e)) sorted.push_back(i);
+        jobs.push_back(make_int4(e,start,int(sorted.size())-start,0));
+    }
+    Buffer<uint64_t> a(addr),r(rows);
+    Buffer<float> u(units),y(slots*n);
+    Buffer<u32> c(codes),id(ids),order(sorted),count(vector<u32>{16});
+    Buffer<int4> wl(jobs);
+    int input_rows=down ? slots : 64;
+    Inputs x(input_rows,k,down ? 64 : 128);
+    g4_input(x,input_rows,k,down ? 1 : 128);
+    Kernel moe("fitq2_g4_moe_kernel");
+    vector<float> prev;
+    for (int m:{1,8,64}) {
+        bool grouped=m==64;
+        CUDA(cudaMemset(y.p,0xff,m*8*n*4));
+        moe(dim3(n/64,grouped ? 8 : 1,grouped ? 17 : m*8),128,0,x.da.p,x.ds.p,x.dsum.p,y.p,n,k,
+            a.p,r.p,c.p,u.p,id.p,grouped ? wl.p : nullptr,count.p,order.p,down ? 0 : 3);
+        auto got=y.get(m*8*n);
+        if (!prev.empty()) CHECK(!memcmp(prev.data(),got.data(),prev.size()*4));
+        prev=got;
+        vector<double> ref(m*8*n);
+        for (int i=0;i<m*8;++i) reference(*ws[ids[i]],x,down ? i : i/8,1,ref.data()+i*n);
+        Error err;
+        err.check(got,ref);
+        printf("전문가 16코드 %dx%d M=%d 최대 절대 오차 %.8g\n",n,k,m,err.abs_max);
+    }
+}
+
 int main(int argc,char** argv) {
     CHECK(getenv("CUDA_VISIBLE_DEVICES") && !strcmp(getenv("CUDA_VISIBLE_DEVICES"),"0"));
     CUDA(cudaSetDevice(0));
     CUDA(cudaFree(nullptr));
     CHECK(cuModuleLoad(&module,"fitq2_sm86.cubin")==CUDA_SUCCESS);
-    if (argc==2 && !strcmp(argv[1],"--bench")) {
+    if (argc==2 && !strcmp(argv[1],"--g4")) {
+        CUmodule dec,pf;
+        cublasHandle_t cb;
+        CHECK(cuModuleLoad(&dec,"gemma4_decode_sm86.cubin")==CUDA_SUCCESS);
+        CHECK(cuModuleLoad(&pf,"gemma4_prefill_sm86.cubin")==CUDA_SUCCESS);
+        CHECK(cublasCreate(&cb)==CUBLAS_STATUS_SUCCESS);
+        for (int code:{14,15}) {
+            g4_dense(code,2112,2816,128,64,dec,pf,cb);
+            g4_dense(code,2816,2112,64,128,dec,pf,cb);
+        }
+        g4_experts(false);
+        g4_experts(true);
+        CHECK(cublasDestroy(cb)==CUBLAS_STATUS_SUCCESS);
+        CHECK(cuModuleUnload(pf)==CUDA_SUCCESS);
+        CHECK(cuModuleUnload(dec)==CUDA_SUCCESS);
+        puts("M=1/8 비트 동일, 프리필 M=64 CPU 대조 통과");
+    } else if (argc==2 && !strcmp(argv[1],"--bench")) {
         puts("N K 코드 GEMV(µs GB/s) MMA(µs GB/s) 언팩(µs GB/s), 회전 없음, 가중치 바이트 기준(언팩은 출력 포함)");
         for (int k:{2048,512,6656}) for (int id:{4,6,8,10,14}) bench(k==6656 ? 6656 : 2048,k,id);
     } else {
