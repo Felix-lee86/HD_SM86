@@ -2722,7 +2722,7 @@ mod tests {
         let wide = Gemma4AuxLayout::new_trimmed(&cfg, 3072, Some(AuxChunkTrim { lin_out_n: 1, ..trim })).unwrap();
         assert_eq!(wide.lin_rot_out.bytes, (VERIFY * full.max_lin_n * 4) as u64);
         // 희소 기본값(A안): 싱크 4타일 + 선택 128타일 + 국소 1024 → 시작 5248부터, 표본 512·꼬리 4096.
-        let pf = batch::PfAttnCfg::from_env();
+        let pf = batch::PfAttnCfg::from_env(false);
         if std::env::vars().all(|(k, _)| !k.starts_with("HD_SPARSE") && k != "HD_EXACT_PREFILL" && k != "HD_PF_1PASS") {
             assert!(pf.one && pf.sparse && !pf.exact);
             assert_eq!((pf.sink_tiles, pf.topk_tiles, pf.local, pf.from, pf.tail), (4, 128, 1024, 5248, 4096));

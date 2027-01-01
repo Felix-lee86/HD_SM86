@@ -22,6 +22,7 @@ pub(super) struct Batch<'d> {
 /// HD-PF-2000 청크 프리필 어텐션 설정(실행기 생성 시 환경 변수를 1회 읽는다).
 /// - `HD_EXACT_PREFILL=1`: 66fcfb17 경로(SWA·전역 hi/lo 2-pass, 전역 완전 정독 스트리밍).
 /// - `HD_PF_1PASS=0`이면 2-pass, `HD_SPARSE=0`이면 전역 완전 정독.
+/// - `HD_SPARSE` 미지정 시 Dense는 희소(A안) 기본, MoE(26B-A4B)는 전역 완전 정독 기본(정확도 우선).
 /// - 전역 희소: 청크 시작 ≥ `HD_SPARSE_FROM`이면 싱크 `HD_SPARSE_SINK`키 + 선택 `HD_SPARSE_TOPK`키(32키 타일)
 ///   + 국소 `HD_SPARSE_LOCAL`키 + 청크 자신만 본다. 선택은 표본 `HD_SPARSE_SAMPLE`행 × 그룹 질의의 거친 질량
 ///   (q·중앙 + `HD_SPARSE_ALPHA`·|q|·반경), 프롬프트 마지막 청크의 끝 `HD_SPARSE_TAIL`행은 전체 키를 정독한다.
@@ -42,7 +43,7 @@ pub struct PfAttnCfg {
 }
 
 impl PfAttnCfg {
-    pub fn from_env() -> Self {
+    pub fn from_env(is_moe: bool) -> Self {
         let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_ascii_lowercase());
         let num = |k: &str, d: usize| var(k).and_then(|v| v.parse::<usize>().ok()).unwrap_or(d);
         let off = |k: &str| matches!(var(k).as_deref(), Some("0" | "off" | "false"));
@@ -54,7 +55,7 @@ impl PfAttnCfg {
         Self {
             exact,
             one: !exact && !off("HD_PF_1PASS"),
-            sparse: !exact && !off("HD_SPARSE"),
+            sparse: sparse_default(is_moe, exact, var("HD_SPARSE").as_deref()),
             // 기본: 청크 시작이 행당 키 예산(싱크 + 선택 + 국소 = 3,200)을 넘어 희소가 정독보다 싸지는 지점.
             from: num("HD_SPARSE_FROM", (sink_tiles + topk_tiles) * 32 + local),
             sink_tiles,
@@ -64,6 +65,18 @@ impl PfAttnCfg {
             tail: num("HD_SPARSE_TAIL", 4096),
             alpha,
         }
+    }
+}
+
+/// 전역 프리필 희소 여부: 미지정이면 Dense=true·MoE=false, 명시 시 `0/off/false`만 끈다.
+fn sparse_default(is_moe: bool, exact: bool, raw: Option<&str>) -> bool {
+    if exact {
+        return false;
+    }
+    match raw {
+        Some("0" | "off" | "false") => false,
+        Some(_) => true,
+        None => !is_moe,
     }
 }
 
@@ -138,7 +151,7 @@ impl<'d> Batch<'d> {
             global_pack_tiles: usize::MAX,
             #[cfg(test)]
             sparse_force: false,
-            pfa: PfAttnCfg::from_env(),
+            pfa: PfAttnCfg::from_env(cfg.is_moe),
             pf,
         })
     }
@@ -1529,6 +1542,15 @@ mod tests {
             }
             h *= 2;
         }
+    }
+
+    #[test]
+    fn sparse_default_dense_true_moe_false_with_env_override() {
+        assert!(sparse_default(false, false, None));
+        assert!(!sparse_default(true, false, None));
+        assert!(sparse_default(true, false, Some("1")));
+        assert!(!sparse_default(false, false, Some("0")));
+        assert!(!sparse_default(false, true, None));
     }
 
     /// 청크 임베딩 GPU 역양자화가 CPU `lookup_embed_scaled` 식과 비트 동일한가.
