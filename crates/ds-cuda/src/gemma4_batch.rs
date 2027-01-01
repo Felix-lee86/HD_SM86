@@ -42,6 +42,10 @@ pub struct PfAttnCfg {
     pub alpha: f32,
     /// 행 블록 크기(0이면 `HD_SPARSE_V1=1` 기존 청크 전역 경로).
     pub qblk: usize,
+    /// 전역 층 순서(0..)별 희소 적용 비트마스크(기본 전 층). 진단용 `HD_SPARSE_GL`.
+    pub gl_mask: u64,
+    /// 전역 층 순서(0..)별 마지막 청크 정독 꼬리 적용 비트마스크(기본 전 층). `HD_TAIL_GL`.
+    pub tail_gl_mask: u64,
 }
 
 impl PfAttnCfg {
@@ -56,7 +60,11 @@ impl PfAttnCfg {
         let v1 = matches!(var("HD_SPARSE_V1").as_deref(), Some("1" | "on" | "true"));
         let qblk_raw = num("HD_SPARSE_QBLK", 0);
         let topk_tiles = num("HD_SPARSE_TOPK", if qblk_raw == 0 { 4096 } else { 2048 }).div_ceil(32).max(1);
-        let qblk = if v1 || qblk_raw == 0 { 0 } else { qblk_raw.div_ceil(32) * 32 };
+        let qblk = if v1 || qblk_raw == 0 { 0 } else { qblk_raw.div_ceil(16) * 16 };
+        let parse_mask = |k: &str| var(k)
+            .and_then(|v| v.parse::<u64>().ok().or_else(|| u64::from_str_radix(&v, 16).ok()))
+            .unwrap_or(u64::MAX);
+        let (gl_mask, tail_gl_mask) = (parse_mask("HD_SPARSE_GL"), parse_mask("HD_TAIL_GL"));
         Self {
             exact,
             one: !exact && !off("HD_PF_1PASS"),
@@ -66,10 +74,12 @@ impl PfAttnCfg {
             sink_tiles,
             local,
             topk_tiles,
-            sample: num("HD_SPARSE_SAMPLE", if qblk == 0 { 512 } else { 256 }).clamp(1, 512),
+            sample: num("HD_SPARSE_SAMPLE", if qblk == 0 { 512 } else { 256 }).clamp(1, 8192),
             tail: num("HD_SPARSE_TAIL", if qblk == 0 { 4096 } else { 256 }),
             alpha,
             qblk,
+            gl_mask,
+            tail_gl_mask,
         }
     }
 }
@@ -124,12 +134,12 @@ fn plain_blocks(d: &FitqMatDesc) -> usize {
 
 /// 블록별 스크리닝 표본 수: B=ceil(m/qblk), 블록당 spb = ceil(sample/B)(1..64).
 fn sparse_block_shape(pfa: &PfAttnCfg, m: usize) -> (usize, usize) {
-    let qblk = pfa.qblk.max(32);
+    let qblk = pfa.qblk.max(16);
     let b = m.div_ceil(qblk).max(1);
     // 블록당 표본 수는 최대 청크(4096행) 블록 수 기준으로 고정해 짧은 청크 꼬리 블록의
     // 표본 과다·중복 가중을 막는다.
     let full_b = 4096usize.div_ceil(qblk).max(1);
-    let spb = pfa.sample.div_ceil(full_b).clamp(1, 64);
+    let spb = pfa.sample.div_ceil(full_b).clamp(1, 512);
     (b, spb)
 }
 
@@ -821,6 +831,7 @@ impl<'d> Gemma4GpuExec<'d> {
         slot: &Gemma4KvSlotLayout,
         ring: Option<u64>,
         last_chunk: bool,
+        gl: usize,
     ) -> Result<(), String> {
         let (mi, nq, nki, win, cap) = (
             m as i32,
@@ -865,7 +876,8 @@ impl<'d> Gemma4GpuExec<'d> {
                         &mut kargs![q, xq, sc],
                     )?;
                 }
-                if hd == 512 && one && split && self.sparse_global(xq, sc, kv, kn, cs, sn, out, q, m, nk, slot, last_chunk)? {
+                if hd == 512 && one && split && ((self.batch.pfa.gl_mask >> gl) & 1) != 0
+                    && self.sparse_global(xq, sc, kv, kn, cs, sn, out, q, m, nk, slot, last_chunk, gl)? {
                     return Ok(());
                 }
                 // SWA 링 분할: 위치 start 이상(청크 새 키)은 링 밖 선형 임시 셀에서 읽는다.
@@ -943,6 +955,7 @@ impl<'d> Gemma4GpuExec<'d> {
         nk: usize,
         slot: &Gemma4KvSlotLayout,
         last_chunk: bool,
+        gl: usize,
     ) -> Result<bool, String> {
         let c = self.batch.pfa;
         let start = self.kv_pos;
@@ -950,7 +963,7 @@ impl<'d> Gemma4GpuExec<'d> {
             return Ok(false);
         }
         if c.qblk > 0 {
-            return self.sparse_global_blocks(xq, sc, kv, kn, cs, sn, out, qf, m, nk, slot, last_chunk);
+            return self.sparse_global_blocks(xq, sc, kv, kn, cs, sn, out, qf, m, nk, slot, last_chunk, gl);
         }
         let (s_t, k_t, lw) = (c.sink_tiles, c.topk_tiles, c.local.max(1));
         // 16행 묶음 첫 위치 p0의 국소 시작 타일 L0 = (p0 - lw + 1)/32(커널과 같은 식). 후보는 마지막 묶음의 L0 앞까지.
@@ -1034,7 +1047,7 @@ impl<'d> Gemma4GpuExec<'d> {
         let (win, np) = (self.cfg.sliding_window as i32, npre as i32);
         self.kernels.launch("gemma4_imma1_512s_sparse", plan(nq, m.div_ceil(32), 128), st,
             &mut kargs![xq, sc, pack, out, si0, fl, mi, nqi, nki, win, np, tab, lwi])?;
-        if last_chunk && c.tail > 0 {
+        if last_chunk && c.tail > 0 && ((c.tail_gl_mask >> gl) & 1) != 0 {
             self.exact_tail(xq, sc, kv, kn, cs, sn, out, qf, m, c.tail.min(m), nk, slot)?;
         }
         Ok(true)
@@ -1057,6 +1070,7 @@ impl<'d> Gemma4GpuExec<'d> {
         nk: usize,
         slot: &Gemma4KvSlotLayout,
         last_chunk: bool,
+        gl: usize,
     ) -> Result<bool, String> {
         let c = self.batch.pfa;
         let start = self.kv_pos;
@@ -1093,16 +1107,43 @@ impl<'d> Gemma4GpuExec<'d> {
             *p = cur;
             cur += s as u64;
         }
-        let [pack, sum, ssc, qsm, qsc, lg, mxq, score, tab, topsc, topidx] = ptr;
+        let [pack, sum_ws, ssc_ws, qsm, qsc, lg, mxq, score, tab, topsc, topidx] = ptr;
         let st = &self.stream;
         let (cell, meta, eps, alpha) = (slot.cell.cell_bytes as i32, slot.cell.meta_offset as i32, self.eps, c.alpha);
         let (t0, ldt) = (s_t as i32, t_pad as i32);
-        self.kernels.launch(
-            "gemma4_tile_sum_512",
-            Gemma4LaunchPlan { grid: [n_cand as u32, nk as u32, 1], block: 128, smem: 0 },
-            st,
-            &mut kargs![kv, kn, cs, sn, sum, ssc, t0, ldt, cell, meta, eps, alpha],
-        )?;
+        // 전역 층 요약 캐시: KV 불변 타일은 1회만 요약하고 신규 타일 [hi, n_abs_end)만 계산한다.
+        let tiles_cap = self.cfg.max_ctx.div_ceil(32) + 1;
+        let (sum_base, ssc_base, lds_i) = if let Some(buf) = &self.pf_sum_buf {
+            let sb = (nk * tiles_cap * 1024).next_multiple_of(256);
+            let cb = (nk * tiles_cap * 4).next_multiple_of(256);
+            let base = buf.as_raw() + (gl * (sb + cb)) as u64;
+            (base, base + sb as u64, tiles_cap as i32)
+        } else {
+            (sum_ws, ssc_ws, t_pad as i32)
+        };
+        let hi_needed = s_t + n_cand;
+        if self.pf_sum_buf.is_some() {
+            let hi_prev = self.pf_sum_hi.get(gl).map_or(0, |h| h.get());
+            if hi_needed > hi_prev {
+                let cnt = hi_needed - hi_prev;
+                let (sp, cp) = (sum_base + (hi_prev * 1024) as u64, ssc_base + (hi_prev * 4) as u64);
+                let hpi = hi_prev as i32;
+                self.kernels.launch(
+                    "gemma4_tile_sum_512",
+                    Gemma4LaunchPlan { grid: [cnt as u32, nk as u32, 1], block: 128, smem: 0 },
+                    st,
+                    &mut kargs![kv, kn, cs, sn, sp, cp, hpi, lds_i, cell, meta, eps, alpha],
+                )?;
+                if let Some(h) = self.pf_sum_hi.get(gl) { h.set(hi_needed); }
+            }
+        } else {
+            self.kernels.launch(
+                "gemma4_tile_sum_512",
+                Gemma4LaunchPlan { grid: [n_cand as u32, nk as u32, 1], block: 128, smem: 0 },
+                st,
+                &mut kargs![kv, kn, cs, sn, sum_ws, ssc_ws, t0, ldt, cell, meta, eps, alpha],
+            )?;
+        }
         let (mi, nqi, nki, si, spbi, bi, qblki, ldq) =
             (m as i32, nq as i32, nk as i32, s_total as i32, spb as i32, b_cnt as i32, c.qblk as i32, mq as i32);
         self.kernels.launch(
@@ -1118,18 +1159,19 @@ impl<'d> Gemma4GpuExec<'d> {
                 t_pad,
                 1024,
                 qsm + (h * mq * 1024) as u64,
-                sum + (h * t_pad * 1024) as u64,
+                sum_base + ((h * lds_i as usize + s_t) * 1024) as u64,
                 lg + (h * mq * t_pad * 4) as u64,
                 st.handle(),
             )?;
         }
         let (n, ldl) = (n_cand as i32, t_pad as i32);
         let (gi, si0, lwi, sti) = (g as i32, start as i32, lw as i32, s_t as i32);
+        let ssc_ptr = ssc_base + (s_t * 4) as u64;
         self.kernels.launch(
             "gemma4_sc_rowmax_v2",
             plan(s_total * g, nk, 256),
             st,
-            &mut kargs![lg, qsc, ssc, mxq, n, ldl, ldq, ldt, gi, mi, si0, lwi, sti, spbi, bi, qblki],
+            &mut kargs![lg, qsc, ssc_ptr, mxq, n, ldl, ldq, ldt, lds_i, gi, mi, si0, lwi, sti, spbi, bi, qblki],
         )?;
         let mut gmass = plan(n_cand.div_ceil(256), nk, 256);
         gmass.grid[2] = (b_cnt * g) as u32;
@@ -1137,12 +1179,12 @@ impl<'d> Gemma4GpuExec<'d> {
             "gemma4_sc_block_mass_v2",
             gmass,
             st,
-            &mut kargs![lg, qsc, ssc, mxq, score, n, si, spbi, bi, gi, ldl, ldq, ldt, mi, si0, lwi, sti, qblki],
+            &mut kargs![lg, qsc, ssc_ptr, mxq, score, n, si, spbi, bi, gi, ldl, ldq, ldt, lds_i, mi, si0, lwi, sti, qblki],
         )?;
         let (ki, ntabi) = (k_t as i32, npre as i32);
         self.kernels.launch(
             "gemma4_sc_topk_blocks",
-            Gemma4LaunchPlan { grid: [nk as u32, b_cnt as u32, 1], block: 256, smem: 0 },
+            Gemma4LaunchPlan { grid: [nk as u32, b_cnt as u32, 1], block: 512, smem: 0 },
             st,
             &mut kargs![score, tab, n, ki, sti, ldt, ntabi, bi, gi, nki],
         )?;
@@ -1171,7 +1213,7 @@ impl<'d> Gemma4GpuExec<'d> {
             st,
             &mut kargs![xq, sc, pack, out, si0, fl, mi, nqi, nki, win, np, tab, lwi, bi, qblki],
         )?;
-        if last_chunk && c.tail > 0 {
+        if last_chunk && c.tail > 0 && ((c.tail_gl_mask >> gl) & 1) != 0 {
             self.exact_tail(xq, sc, kv, kn, cs, sn, out, qf, m, c.tail.min(m), nk, slot)?;
         }
         Ok(true)
@@ -1861,7 +1903,7 @@ mod tests {
         for &(m, qblk, sample) in &[(4096usize, 256usize, 256usize), (1000, 256, 256), (96, 256, 64), (4096, 128, 256)] {
             let pfa = PfAttnCfg {
                 exact: false, one: true, sparse: true, from: 0, sink_tiles: 4, local: 1024,
-                topk_tiles: 64, sample, tail: 256, alpha: 0.25, qblk,
+                topk_tiles: 64, sample, tail: 256, alpha: 0.25, qblk, gl_mask: u64::MAX, tail_gl_mask: u64::MAX,
             };
             let (b, spb) = sparse_block_shape(&pfa, m);
             assert_eq!(b, m.div_ceil(qblk));

@@ -885,6 +885,9 @@ pub struct Gemma4GpuExec<'d> {
     sdec_lay: Option<sparse_dec::SdecLayout>,
     sdec_buf: Option<DeviceBuf<'d>>,
     sum_hi: usize,
+    /// HD-SPARSE-PF: 전역 층별 프리필 타일 요약 영속 캐시(KV 불변 → 신규 타일만 계산).
+    pf_sum_buf: Option<DeviceBuf<'d>>,
+    pf_sum_hi: Vec<std::cell::Cell<usize>>,
 }
 
 #[path = "gemma4_batch.rs"]
@@ -1216,6 +1219,17 @@ impl<'d> Gemma4GpuExec<'d> {
             Some(l) => Some(alloc(l.total, "희소 디코드 버퍼")?),
             None => None,
         };
+        let ngl = cfg.layer_is_global.iter().filter(|b| **b).count();
+        let pf_sum_buf = if chunk && batch.pfa.sparse && batch.pfa.qblk > 0 {
+            let tiles = cfg.max_ctx.div_ceil(32) + 1;
+            let nk = cfg.n_kv_global;
+            let sb = (nk * tiles * 1024).next_multiple_of(256);
+            let cb = (nk * tiles * 4).next_multiple_of(256);
+            Some(alloc((ngl * (sb + cb)) as u64, "프리필 희소 요약 캐시")?)
+        } else {
+            None
+        };
+        let pf_sum_hi = (0..ngl).map(|_| std::cell::Cell::new(0usize)).collect();
         let embed_host = vec![0.0f32; VERIFY * cfg.hidden_size];
         Ok(Self {
             drv: driver,
@@ -1261,6 +1275,7 @@ impl<'d> Gemma4GpuExec<'d> {
                 Some("0") | Some("off") | Some("false")
             ),
             sdec, sdec_lay, sdec_buf, sum_hi: 0,
+            pf_sum_buf, pf_sum_hi,
         })
     }
 
@@ -1270,6 +1285,7 @@ impl<'d> Gemma4GpuExec<'d> {
         self.rewind_floor = 0;
         self.tap_rows = 0;
         self.sum_hi = 0;
+        for h in self.pf_sum_hi.iter() { h.set(0); }
     }
 
     /// 마지막으로 기록한 시퀀스 위치의 다음 값.
@@ -2018,7 +2034,7 @@ impl<'d> Gemma4GpuExec<'d> {
                 }
                 if m > VERIFY {
                     self.tile_attention(q_ready, q_ptr, slot_base, layer.attention.k_norm.ptr, cos_ptr, sin_ptr,
-                        positions_ptr, attn_ptr, m, hd, n_kv, slot, None, logits_rows > 0)?;
+                        positions_ptr, attn_ptr, m, hd, n_kv, slot, None, logits_rows > 0, gl)?;
                 } else if sparse.on() {
                     self.sdec_global(gl, q_ptr, slot_base, layer.attention.k_norm.ptr, cos_ptr, sin_ptr,
                         attn_partial, attn_ptr, positions_ptr, m, slot, sparse == SdecMode::Mixed, true, false)?;
@@ -2105,7 +2121,7 @@ impl<'d> Gemma4GpuExec<'d> {
                 }
                 if m > VERIFY {
                     self.tile_attention(q_ready, q_ptr, slot_base, layer.attention.k_norm.ptr, cos_ptr, sin_ptr,
-                        positions_ptr, attn_ptr, m, hd, n_kv, slot, ring, logits_rows > 0)?;
+                        positions_ptr, attn_ptr, m, hd, n_kv, slot, ring, logits_rows > 0, gl)?;
                     if let Some(t) = ring {
                         // 임시 셀의 마지막 min(m, 용량)행을 링(행 = 위치 % 용량)에 1~2구간 D2D 복사한다(같은 바이트).
                         let n = m.min(slot.capacity);
@@ -4260,7 +4276,7 @@ mod tests {
             let mut ex = Gemma4GpuExec::new(&drv, cfg2, &weights, 1e-6, 30.).unwrap();
             let long: Vec<_> = tokens.into_iter().cycle().take(192).collect();
             let sp = batch::PfAttnCfg { exact: false, one: true, sparse: true, from: 64, sink_tiles: 1, local: 32, topk_tiles: 8,
-                sample: 64, tail: 16, alpha: 0.25, qblk: 256 };
+                sample: 64, tail: 16, alpha: 0.25, qblk: 256, gl_mask: u64::MAX, tail_gl_mask: u64::MAX };
             let run = |ex: &mut Gemma4GpuExec<'_>, pfa: batch::PfAttnCfg, force: bool| {
                 ex.batch.pfa = pfa;
                 ex.batch.sparse_force = force;

@@ -664,7 +664,7 @@ gemma4_q_sample_512_v2(const int8_t* xq, const float* qs, int8_t* out, float* os
 
 extern "C" __global__ void __launch_bounds__(256)
 gemma4_sc_rowmax_v2(const int* L, const float* sq, const float* st, float* mxq, int n, int ldl, int ldq,
-                    int ldt, int G, int m, int start, int lw, int sink, int spb, int B, int qblk) {
+                    int ldt, int lds, int G, int m, int start, int lw, int sink, int spb, int B, int qblk) {
   __shared__ float sm[8];
   const int q = blockIdx.x, kh = blockIdx.y;
   const int s = q / G;
@@ -673,7 +673,7 @@ gemma4_sc_rowmax_v2(const int* L, const float* sq, const float* st, float* mxq, 
   nv = nv < 0 ? 0 : min(n, nv);
   const int* lrow = L + ((size_t)kh * ldq + q) * ldl;
   const float a = sq[kh * ldq + q];
-  const float* sr = st + (size_t)kh * ldt;
+  const float* sr = st + (size_t)kh * lds;
   float mx = G4_NEG_BIG;
   for (int t = threadIdx.x; t < nv; t += 256) mx = fmaxf(mx, (float)lrow[t] * a * sr[t]);
   mx = g4_block_max256(mx, sm);
@@ -683,12 +683,12 @@ gemma4_sc_rowmax_v2(const int* L, const float* sq, const float* st, float* mxq, 
 // 블록 b·KV헤드 kh·Q헤드 gi별 점수: 블록 표본 spb개의 exp 합(각 Q헤드 독립).
 extern "C" __global__ void __launch_bounds__(256)
 gemma4_sc_block_mass_v2(const int* L, const float* sq, const float* st, const float* mxq, float* score,
-                        int n, int S, int spb, int B, int g, int ldl, int ldq, int ldt, int m, int start,
+                        int n, int S, int spb, int B, int g, int ldl, int ldq, int ldt, int lds, int m, int start,
                         int lw, int sink, int qblk) {
   const int t = blockIdx.x * 256 + threadIdx.x, kh = blockIdx.y;
   if (t >= n) return;
   const int z = blockIdx.z, b = z / g, gi = z - b * g;
-  const float bsc = st[(size_t)kh * ldt + t];
+  const float bsc = st[(size_t)kh * lds + t];
   float acc = 0.f;
   for (int j = 0; j < spb; ++j) {
     const int s = b * spb + j;
@@ -699,7 +699,7 @@ gemma4_sc_block_mass_v2(const int* L, const float* sq, const float* st, const fl
       const int q = s * g + gi;
       const float mx = mxq[(size_t)kh * ldq + q];
       const int lv = L[((size_t)kh * ldq + q) * ldl + t];
-      acc += __expf((float)lv * sq[(size_t)kh * ldq + q] * bsc - mx);
+      acc = fmaxf(acc, __expf((float)lv * sq[(size_t)kh * ldq + q] * bsc - mx));
     }
   }
   score[(((size_t)kh * B + b) * g + gi) * ldt + t] = acc;
@@ -707,7 +707,7 @@ gemma4_sc_block_mass_v2(const int* L, const float* sq, const float* st, const fl
 
 // 블록별 선택: 예산 절반 전체 점수순 + 나머지 Q헤드별 순위 라운드로빈 + 헤드 1위 인접 ±1 보강.
 // 출력 tab[(b*nk+kh)*ntab + i] = 전역 타일 번호(싱크 0..sink-1, 선택은 오름차순).
-extern "C" __global__ void __launch_bounds__(256)
+extern "C" __global__ void __launch_bounds__(512)
 gemma4_sc_topk_blocks(const float* score, int* tab, int n, int k, int sink, int ldt, int ntab,
                       int B, int g, int nk) {
   constexpr int KPH = 16;
@@ -715,62 +715,74 @@ gemma4_sc_topk_blocks(const float* score, int* tab, int n, int k, int sink, int 
   __shared__ float top_sc[MAXG][KPH];
   __shared__ int top_idx[MAXG][KPH];
   __shared__ unsigned seen[1024];
-  __shared__ float rsc[8];
-  __shared__ int ridx[8];
-  __shared__ float bsc;
-  __shared__ int bidx;
   const int kh = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
   int* out = tab + ((size_t)b * nk + kh) * ntab;
   if (n <= k) {
-    for (int i = tid; i < ntab; i += 256)
+    for (int i = tid; i < ntab; i += 512)
       out[i] = (i < sink) ? i : (sink + min(i - sink, n));
     return;
   }
   const float* sc0 = score + ((size_t)kh * B + b) * g * ldt;
   const int nw = (n + 31) >> 5;
-  for (int gi = 0; gi < g; ++gi) {
+  const int warp = tid >> 5, lane = tid & 31;
+  // 워프가 Q헤드를 맡아 후보를 1회만 읽고 레지스터 삽입으로 레인 top-16을 만든 뒤 워프 병합한다.
+  for (int gi = warp; gi < g; gi += 16) {
     const float* sc = sc0 + (size_t)gi * ldt;
-    for (int i = tid; i < nw; i += 256) seen[i] = 0u;
-    __syncthreads();
-    for (int pass = 0; pass < KPH; ++pass) {
-      float best = -INFINITY;
-      int besti = 0x7fffffff;
-      for (int t = tid; t < n; t += 256) {
-        if (seen[t >> 5] & (1u << (t & 31))) continue;
-        const float v = sc[t];
-        if (v > best || (v == best && t < besti)) { best = v; besti = t; }
+    const int per = (n + 31) >> 5;
+    float lv[KPH];
+    int li[KPH];
+#pragma unroll
+    for (int r = 0; r < KPH; ++r) { lv[r] = -INFINITY; li[r] = 0x7fffffff; }
+    for (int i = 0; i < per; ++i) {
+      const int t = lane + (i << 5);
+      if (t >= n) break;
+      float v = sc[t];
+      int tv = t;
+#pragma unroll
+      for (int r = 0; r < KPH; ++r) {
+        if (v > lv[r] || (v == lv[r] && tv < li[r])) {
+          const float sv = lv[r];
+          const int st = li[r];
+          lv[r] = v;
+          li[r] = tv;
+          v = sv;
+          tv = st;
+        }
       }
-      const int lane = tid & 31, warp = tid >> 5;
+    }
+#pragma unroll 1
+    for (int pass = 0; pass < KPH; ++pass) {
+      float best = lv[0];
+      int bi = li[0];
 #pragma unroll
       for (int o = 16; o > 0; o >>= 1) {
         const float ov = __shfl_down_sync(0xffffffffu, best, o);
-        const int oi = __shfl_down_sync(0xffffffffu, besti, o);
-        if (ov > best || (ov == best && oi < besti)) { best = ov; besti = oi; }
+        const int oi = __shfl_down_sync(0xffffffffu, bi, o);
+        if (ov > best || (ov == best && oi < bi)) { best = ov; bi = oi; }
       }
-      if (lane == 0) { rsc[warp] = best; ridx[warp] = besti; }
-      __syncthreads();
-      if (tid == 0) {
-        float mv = rsc[0];
-        int mi = ridx[0];
-        for (int w = 1; w < 8; ++w)
-          if (rsc[w] > mv || (rsc[w] == mv && ridx[w] < mi)) { mv = rsc[w]; mi = ridx[w]; }
-        bsc = mv; bidx = mi;
-        top_sc[gi][pass] = mv;
-        top_idx[gi][pass] = (mi == 0x7fffffff) ? 0xFFFF : mi;
-        if (mi != 0x7fffffff) seen[mi >> 5] |= 1u << (mi & 31);
+      best = __shfl_sync(0xffffffffu, best, 0);
+      bi = __shfl_sync(0xffffffffu, bi, 0);
+      if (lane == 0) {
+        top_sc[gi][pass] = best;
+        top_idx[gi][pass] = (bi == 0x7fffffff) ? 0xFFFF : bi;
+        if (bi == 0x7fffffff)
+          for (int q = pass + 1; q < KPH; ++q) { top_sc[gi][q] = -INFINITY; top_idx[gi][q] = 0xFFFF; }
       }
-      __syncthreads();
-      if (bidx == 0x7fffffff) {
-        for (int q = pass + 1; q < KPH; ++q) {
-          if (tid == 0) { top_sc[gi][q] = -INFINITY; top_idx[gi][q] = 0xFFFF; }
-        }
-        __syncthreads();
-        break;
+      if (bi == 0x7fffffff) break;
+      if (li[0] == bi) {
+#pragma unroll
+        for (int r = 0; r < KPH - 1; ++r) { lv[r] = lv[r + 1]; li[r] = li[r + 1]; }
+        lv[KPH - 1] = -INFINITY;
+        li[KPH - 1] = 0x7fffffff;
       }
     }
   }
-  for (int i = tid; i < nw; i += 256) seen[i] = 0u;
   __syncthreads();
+  for (int i = tid; i < nw; i += 512) seen[i] = 0u;
+  __syncthreads();
+  __shared__ int s_picked;
+  __shared__ float s_rv[16];
+  __shared__ int s_ri[16];
   if (tid == 0) {
     int picked = 0;
     const int nbr_budget = min(8, k >> 3);
@@ -822,20 +834,38 @@ gemma4_sc_topk_blocks(const float* score, int* tab, int n, int k, int sink, int 
         }
       }
     }
-    // 후보 소진 시 전체 스캔 폴백(중복 없이 k 고정)
-    while (picked < k) {
-      float bv = -INFINITY;
-      int bt = -1;
-      for (int t = 0; t < n; ++t) {
-        if ((seen[t >> 5] >> (t & 31)) & 1u) continue;
-        float mv = -INFINITY;
-        for (int h = 0; h < g; ++h) mv = fmaxf(mv, sc0[(size_t)h * ldt + t]);
-        if (mv > bv) { bv = mv; bt = t; }
-      }
-      if (bt < 0) break;
-      seen[bt >> 5] |= 1u << (bt & 31);
-      ++picked;
+    s_picked = picked;
+  }
+  __syncthreads();
+  // 후보 소진 시 폴백: 전체 타일의 헤드별 최댓값을 블록 병렬로 뽑는다(동점은 앞 인덱스).
+  while (s_picked < k) {
+    float best = -INFINITY;
+    int bi = 0x7fffffff;
+    for (int t = tid; t < n; t += 512) {
+      if ((seen[t >> 5] >> (t & 31)) & 1u) continue;
+      float mv = -INFINITY;
+      for (int h = 0; h < g; ++h) mv = fmaxf(mv, sc0[(size_t)h * ldt + t]);
+      if (mv > best || (mv == best && t < bi)) { best = mv; bi = t; }
     }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float ov = __shfl_down_sync(0xffffffffu, best, o);
+      const int oi = __shfl_down_sync(0xffffffffu, bi, o);
+      if (ov > best || (ov == best && oi < bi)) { best = ov; bi = oi; }
+    }
+    if (lane == 0) { s_rv[warp] = best; s_ri[warp] = bi; }
+    __syncthreads();
+    if (tid == 0) {
+      float bv = s_rv[0];
+      int bt = s_ri[0];
+      for (int w = 1; w < 16; ++w)
+        if (s_rv[w] > bv || (s_rv[w] == bv && s_ri[w] < bt)) { bv = s_rv[w]; bt = s_ri[w]; }
+      if (bt < n) seen[bt >> 5] |= 1u << (bt & 31);
+      s_picked = bt < n ? s_picked + 1 : k;
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
     for (int i = 0; i < sink; ++i) out[i] = i;
     int pos = 0;
     for (int w = 0; w < nw && pos < k; ++w) {

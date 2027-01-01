@@ -661,13 +661,14 @@ gemma4_imma1_512s_sparse_v2(const unsigned* q, const float* qs, const G4Pack<512
 extern "C" __global__ void __launch_bounds__(128)
 gemma4_tile_sum_512(const uint8_t* kv, const __nv_bfloat16* kn, const float* cs, const float* sn, int8_t* sum,
                     float* sscale, int t0, int ldt, int cell, int meta, float eps, float alpha) {
-  __shared__ float pmn[4][16][32], pmx[4][16][32];
+  __shared__ float pmn[4][16][32], pmx[4][16][32], psum[4][16][32];
   const int w = threadIdx.x >> 5, l = threadIdx.x & 31, h = blockIdx.y, tile = t0 + blockIdx.x;
-  float mn[16], mx[16];
+  float mn[16], mx[16], sm[16];
 #pragma unroll
   for (int j = 0; j < 16; j++) {
     mn[j] = 3.402823466e+38F;
     mx[j] = G4_NEG_BIG;
+    sm[j] = 0.f;
   }
   for (int r = w; r < 32; r += 4) {
     const int t = tile * 32 + r;
@@ -695,12 +696,15 @@ gemma4_tile_sum_512(const uint8_t* kv, const __nv_bfloat16* kn, const float* cs,
       mx[j] = fmaxf(mx[j], ka);
       mn[j + 8] = fminf(mn[j + 8], kb);
       mx[j + 8] = fmaxf(mx[j + 8], kb);
+      sm[j] += ka;
+      sm[j + 8] += kb;
     }
   }
 #pragma unroll
   for (int j = 0; j < 16; j++) {
     pmn[w][j][l] = mn[j];
     pmx[w][j][l] = mx[j];
+    psum[w][j][l] = sm[j];
   }
   __syncthreads();
   if (w) return;

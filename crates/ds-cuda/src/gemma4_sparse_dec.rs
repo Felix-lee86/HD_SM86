@@ -359,6 +359,9 @@ impl<'d> Gemma4GpuExec<'d> {
     /// KV를 위치 `w`부터 다시 쓴다: 그 타일부터 요약 무효.
     pub(super) fn sdec_invalidate(&mut self, w: usize) {
         self.sum_hi = self.sum_hi.min(w / TILE);
+        for h in self.pf_sum_hi.iter() {
+            h.set(h.get().min(w / TILE));
+        }
     }
 
     /// 행 위치 `[first, last]`(연속 오름차순) 스텝의 경로를 정하고, 희소면 모자란 확정 타일 요약
