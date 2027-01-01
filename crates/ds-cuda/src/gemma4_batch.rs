@@ -40,6 +40,8 @@ pub struct PfAttnCfg {
     pub sample: usize,
     pub tail: usize,
     pub alpha: f32,
+    /// 행 블록 크기(0이면 `HD_SPARSE_V1=1` 기존 청크 전역 경로).
+    pub qblk: usize,
 }
 
 impl PfAttnCfg {
@@ -51,7 +53,10 @@ impl PfAttnCfg {
         let alpha = var("HD_SPARSE_ALPHA").and_then(|v| v.parse::<f32>().ok())
             .filter(|a| a.is_finite() && (0.0..=4.0).contains(a)).unwrap_or(0.25);
         let (sink_tiles, local) = (num("HD_SPARSE_SINK", 128).div_ceil(32), num("HD_SPARSE_LOCAL", 1024));
-        let topk_tiles = num("HD_SPARSE_TOPK", 4096).div_ceil(32).max(1);
+        let v1 = matches!(var("HD_SPARSE_V1").as_deref(), Some("1" | "on" | "true"));
+        let qblk_raw = num("HD_SPARSE_QBLK", 0);
+        let topk_tiles = num("HD_SPARSE_TOPK", if qblk_raw == 0 { 4096 } else { 2048 }).div_ceil(32).max(1);
+        let qblk = if v1 || qblk_raw == 0 { 0 } else { qblk_raw.div_ceil(32) * 32 };
         Self {
             exact,
             one: !exact && !off("HD_PF_1PASS"),
@@ -61,9 +66,10 @@ impl PfAttnCfg {
             sink_tiles,
             local,
             topk_tiles,
-            sample: num("HD_SPARSE_SAMPLE", 512).clamp(1, 512),
-            tail: num("HD_SPARSE_TAIL", 4096),
+            sample: num("HD_SPARSE_SAMPLE", if qblk == 0 { 512 } else { 256 }).clamp(1, 512),
+            tail: num("HD_SPARSE_TAIL", if qblk == 0 { 4096 } else { 256 }),
             alpha,
+            qblk,
         }
     }
 }
@@ -116,33 +122,72 @@ fn plain_blocks(d: &FitqMatDesc) -> usize {
     }
 }
 
-/// 전역 희소 프리필 버퍼 크기(실제 타일 수 기준). `sparse_global`과 `sparse_global_work_bytes`의 단일 진실 원천.
-fn sparse_global_sizes(
+/// 블록별 스크리닝 표본 수: B=ceil(m/qblk), 블록당 spb = ceil(sample/B)(1..64).
+fn sparse_block_shape(pfa: &PfAttnCfg, m: usize) -> (usize, usize) {
+    let qblk = pfa.qblk.max(32);
+    let b = m.div_ceil(qblk).max(1);
+    // 블록당 표본 수는 최대 청크(4096행) 블록 수 기준으로 고정해 짧은 청크 꼬리 블록의
+    // 표본 과다·중복 가중을 막는다.
+    let full_b = 4096usize.div_ceil(qblk).max(1);
+    let spb = pfa.sample.div_ceil(full_b).clamp(1, 64);
+    (b, spb)
+}
+
+/// 커널이 헤드별로 유지하는 후보 상위 개수.
+const SPARSE_KPH: usize = 16;
+
+/// 희소 프리필 버퍼 크기(실제 타일 수 기준). `sparse_global`(V1·블록별)과
+/// `sparse_global_work_bytes`가 공유하는 단일 진실 원천.
+/// 반환: [pack, sum, ssc, qsm, qsc, lg, mxq, score, tab, topsc, topidx].
+fn sparse_layout_sizes(
     cfg: &Gemma4GpuConfig,
     pfa: &PfAttnCfg,
     m: usize,
     n_cand: usize,
     nloc: usize,
-) -> [usize; 9] {
+    v2: bool,
+) -> [usize; 11] {
     let nk = cfg.n_kv_global;
     let npre = pfa.sink_tiles + pfa.topk_tiles;
     let g = cfg.n_heads / nk;
-    let s_rows = pfa.sample.min(m);
-    let mq = (s_rows * g).next_multiple_of(4);
-    let t_pad = n_cand.next_multiple_of(32);
     let tile = pack_tile_bytes(512);
+    let t_pad = n_cand.next_multiple_of(32);
     let al = |x: usize| x.next_multiple_of(256);
+    let (b, spb, mq) = if v2 {
+        let (b, spb) = sparse_block_shape(pfa, m);
+        (b, spb, (b * spb * g).next_multiple_of(4))
+    } else {
+        (1, 0, (pfa.sample.min(m) * g).next_multiple_of(4))
+    };
+    let pack_tiles = if v2 { b * npre + nloc } else { npre + nloc };
+    let tab_entries = nk * b * npre;
+    let score_entries = if v2 { nk * b * g * t_pad } else { nk * t_pad };
+    let top_entries = if v2 { nk * b * g * SPARSE_KPH } else { 0 };
+    let _ = spb;
     [
-        al((npre + nloc) * nk * tile),
+        al(pack_tiles * nk * tile),
         al(nk * t_pad * 1024),
         al(nk * t_pad * 4),
         al(nk * mq * 1024),
         al(nk * mq * 4),
         al(nk * mq * t_pad * 4),
         al(nk * mq * 4),
-        al(nk * t_pad * 4),
-        al(nk * npre * 4),
+        al(score_entries * 4),
+        al(tab_entries * 4),
+        al(top_entries * 4),
+        al(top_entries * 4),
     ]
+}
+
+/// `sparse_global` 버퍼 크기(현재 설정 경로).
+fn sparse_global_sizes(
+    cfg: &Gemma4GpuConfig,
+    pfa: &PfAttnCfg,
+    m: usize,
+    n_cand: usize,
+    nloc: usize,
+) -> [usize; 11] {
+    sparse_layout_sizes(cfg, pfa, m, n_cand, nloc, pfa.qblk > 0)
 }
 
 /// `cfg.max_ctx` 문맥의 `rows`행 청크에서 전역 희소 프리필이 요구하는 최대 버퍼 합.
@@ -904,6 +949,9 @@ impl<'d> Gemma4GpuExec<'d> {
         if !c.sparse || m < 64 || start < c.from {
             return Ok(false);
         }
+        if c.qblk > 0 {
+            return self.sparse_global_blocks(xq, sc, kv, kn, cs, sn, out, qf, m, nk, slot, last_chunk);
+        }
         let (s_t, k_t, lw) = (c.sink_tiles, c.topk_tiles, c.local.max(1));
         // 16행 묶음 첫 위치 p0의 국소 시작 타일 L0 = (p0 - lw + 1)/32(커널과 같은 식). 후보는 마지막 묶음의 L0 앞까지.
         let l0 = |p0: usize| (p0 + 1).saturating_sub(lw) / 32;
@@ -933,13 +981,13 @@ impl<'d> Gemma4GpuExec<'d> {
         if sizes.iter().sum::<usize>() > total {
             return Ok(false);
         }
-        let mut ptr = [0u64; 9];
+        let mut ptr = [0u64; 11];
         let mut cur = base;
         for (p, s) in ptr.iter_mut().zip(sizes) {
             *p = cur;
             cur += s as u64;
         }
-        let [pack, sum, ssc, qsm, qsc, lg, mxq, mass, tab] = ptr;
+        let [pack, sum, ssc, qsm, qsc, lg, mxq, mass, tab, _topsc, _topidx] = ptr;
         let st = &self.stream;
         let (cell, meta, eps, alpha) = (slot.cell.cell_bytes as i32, slot.cell.meta_offset as i32, self.eps, c.alpha);
         let (t0, ldt) = (s_t as i32, t_pad as i32);
@@ -986,6 +1034,143 @@ impl<'d> Gemma4GpuExec<'d> {
         let (win, np) = (self.cfg.sliding_window as i32, npre as i32);
         self.kernels.launch("gemma4_imma1_512s_sparse", plan(nq, m.div_ceil(32), 128), st,
             &mut kargs![xq, sc, pack, out, si0, fl, mi, nqi, nki, win, np, tab, lwi])?;
+        if last_chunk && c.tail > 0 {
+            self.exact_tail(xq, sc, kv, kn, cs, sn, out, qf, m, c.tail.min(m), nk, slot)?;
+        }
+        Ok(true)
+    }
+
+    /// HD-SPARSE-PF-FA2PORT: 행 블록별 독립 스크리닝(예산 절반 전체 점수순 + 절반 Q헤드 라운드로빈
+    /// + 헤드 1위 인접 ±1 보강, 마지막 블록 끝 정렬 표본) + 블록별 pack[b]/tab[b] 팩.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sparse_global_blocks(
+        &self,
+        xq: u64,
+        sc: u64,
+        kv: u64,
+        kn: u64,
+        cs: u64,
+        sn: u64,
+        out: u64,
+        qf: u64,
+        m: usize,
+        nk: usize,
+        slot: &Gemma4KvSlotLayout,
+        last_chunk: bool,
+    ) -> Result<bool, String> {
+        let c = self.batch.pfa;
+        let start = self.kv_pos;
+        let (s_t, k_t, lw) = (c.sink_tiles, c.topk_tiles, c.local.max(1));
+        let l0 = |p0: usize| (p0 + 1).saturating_sub(lw) / 32;
+        let (lo_t, cand_end) = (l0(start), l0(start + ((m - 1) & !15)));
+        #[cfg(test)]
+        let force = self.batch.sparse_force && cand_end > s_t;
+        #[cfg(not(test))]
+        let force = false;
+        if cand_end <= s_t + k_t && !force {
+            return Ok(false);
+        }
+        let n_cand = cand_end - s_t;
+        let npre = s_t + k_t;
+        let first_l = lo_t * 32;
+        let last_key = start + m - 1;
+        let nloc = (last_key - first_l) / 32 + 1;
+        let nq = self.cfg.n_heads;
+        let g = nq / nk;
+        let (b_cnt, spb) = sparse_block_shape(&c, m);
+        let s_total = b_cnt * spb;
+        let mq = (s_total * g).next_multiple_of(4);
+        let t_pad = n_cand.next_multiple_of(32);
+        let tile = pack_tile_bytes(512);
+        let sizes = sparse_layout_sizes(&self.cfg, &c, m, n_cand, nloc, true);
+        let (base, total) = self.attention_pack();
+        if sizes.iter().sum::<usize>() > total {
+            return Ok(false);
+        }
+        let mut ptr = [0u64; 11];
+        let mut cur = base;
+        for (p, s) in ptr.iter_mut().zip(sizes) {
+            *p = cur;
+            cur += s as u64;
+        }
+        let [pack, sum, ssc, qsm, qsc, lg, mxq, score, tab, topsc, topidx] = ptr;
+        let st = &self.stream;
+        let (cell, meta, eps, alpha) = (slot.cell.cell_bytes as i32, slot.cell.meta_offset as i32, self.eps, c.alpha);
+        let (t0, ldt) = (s_t as i32, t_pad as i32);
+        self.kernels.launch(
+            "gemma4_tile_sum_512",
+            Gemma4LaunchPlan { grid: [n_cand as u32, nk as u32, 1], block: 128, smem: 0 },
+            st,
+            &mut kargs![kv, kn, cs, sn, sum, ssc, t0, ldt, cell, meta, eps, alpha],
+        )?;
+        let (mi, nqi, nki, si, spbi, bi, qblki, ldq) =
+            (m as i32, nq as i32, nk as i32, s_total as i32, spb as i32, b_cnt as i32, c.qblk as i32, mq as i32);
+        self.kernels.launch(
+            "gemma4_q_sample_512_v2",
+            plan((s_total * nq).div_ceil(4), 1, 128),
+            st,
+            &mut kargs![xq, sc, qsm, qsc, mi, nqi, nki, si, spbi, bi, qblki, ldq],
+        )?;
+        let cb = &self.batch.pf.as_ref().ok_or("청크 비활성")?.1;
+        for h in 0..nk {
+            cb.gemm_i8_nt(
+                mq,
+                t_pad,
+                1024,
+                qsm + (h * mq * 1024) as u64,
+                sum + (h * t_pad * 1024) as u64,
+                lg + (h * mq * t_pad * 4) as u64,
+                st.handle(),
+            )?;
+        }
+        let (n, ldl) = (n_cand as i32, t_pad as i32);
+        let (gi, si0, lwi, sti) = (g as i32, start as i32, lw as i32, s_t as i32);
+        self.kernels.launch(
+            "gemma4_sc_rowmax_v2",
+            plan(s_total * g, nk, 256),
+            st,
+            &mut kargs![lg, qsc, ssc, mxq, n, ldl, ldq, ldt, gi, mi, si0, lwi, sti, spbi, bi, qblki],
+        )?;
+        let mut gmass = plan(n_cand.div_ceil(256), nk, 256);
+        gmass.grid[2] = (b_cnt * g) as u32;
+        self.kernels.launch(
+            "gemma4_sc_block_mass_v2",
+            gmass,
+            st,
+            &mut kargs![lg, qsc, ssc, mxq, score, n, si, spbi, bi, gi, ldl, ldq, ldt, mi, si0, lwi, sti, qblki],
+        )?;
+        let (ki, ntabi) = (k_t as i32, npre as i32);
+        self.kernels.launch(
+            "gemma4_sc_topk_blocks",
+            Gemma4LaunchPlan { grid: [nk as u32, b_cnt as u32, 1], block: 256, smem: 0 },
+            st,
+            &mut kargs![score, tab, n, ki, sti, ldt, ntabi, bi, gi, nki],
+        )?;
+        let _ = (topsc, topidx);
+        let lk = last_key as i32;
+        let mut pt = plan(npre * 8, nk, 128);
+        pt.grid[2] = b_cnt as u32;
+        self.kernels.launch(
+            "gemma4_prepare2t_512_v2",
+            pt,
+            st,
+            &mut kargs![kv, kn, cs, sn, pack, lk, nki, cell, meta, eps, tab, ntabi, ntabi],
+        )?;
+        let (fl, capi, vo, sp) = (first_l as i32, slot.capacity as i32, slot.cell.v_offset.unwrap_or(0) as i32, i32::MAX);
+        let lpack = pack + (b_cnt * npre * nk * tile) as u64;
+        self.kernels.launch(
+            "gemma4_prepare2_512",
+            plan(nloc * 8, nk, 128),
+            st,
+            &mut kargs![kv, kn, cs, sn, lpack, fl, lk, nki, capi, cell, vo, meta, eps, kv, sp],
+        )?;
+        let (win, np) = (self.cfg.sliding_window as i32, npre as i32);
+        self.kernels.launch(
+            "gemma4_imma1_512s_sparse_v2",
+            plan(nq, m.div_ceil(32), 128),
+            st,
+            &mut kargs![xq, sc, pack, out, si0, fl, mi, nqi, nki, win, np, tab, lwi, bi, qblki],
+        )?;
         if last_chunk && c.tail > 0 {
             self.exact_tail(xq, sc, kv, kn, cs, sn, out, qf, m, c.tail.min(m), nk, slot)?;
         }
@@ -1651,6 +1836,129 @@ mod tests {
         assert!(sparse_default(true, false, Some("1")));
         assert!(!sparse_default(false, false, Some("0")));
         assert!(!sparse_default(false, true, None));
+        assert!(!sparse_default(false, false, Some("off")));
+    }
+
+    fn ref_sp_row(s: usize, spb: usize, b: usize, m: usize, qblk: usize) -> usize {
+        let blk = s / spb;
+        let j = s % spb;
+        let (r0, r1) = (blk * qblk, (blk + 1) * qblk);
+        let r1 = r1.min(m);
+        let len = (r1 - r0).max(1);
+        debug_assert!(blk < b);
+        if len >= spb && blk + 1 == b {
+            r0 + ((j + 1) * len) / spb - 1
+        } else if len >= spb {
+            r0 + (j * len) / spb
+        } else {
+            r0 + (j * len) / spb
+        }
+    }
+
+    /// 블록별 표본이 각 블록 범위 안에 있고, 마지막 블록은 끝(마지막 행)에 정렬되는지 검증.
+    #[test]
+    fn sparse_block_sampling_tail_aligned_and_in_range() {
+        for &(m, qblk, sample) in &[(4096usize, 256usize, 256usize), (1000, 256, 256), (96, 256, 64), (4096, 128, 256)] {
+            let pfa = PfAttnCfg {
+                exact: false, one: true, sparse: true, from: 0, sink_tiles: 4, local: 1024,
+                topk_tiles: 64, sample, tail: 256, alpha: 0.25, qblk,
+            };
+            let (b, spb) = sparse_block_shape(&pfa, m);
+            assert_eq!(b, m.div_ceil(qblk));
+            let last_blk = b - 1;
+            let mut last_rows = Vec::new();
+            for s in 0..b * spb {
+                let r = ref_sp_row(s, spb, b, m, qblk);
+                let blk = s / spb;
+                assert!(r >= blk * qblk && r < m, "m={m} blk={blk} r={r}");
+                if blk == last_blk { last_rows.push(r); }
+            }
+            assert_eq!(*last_rows.last().unwrap(), m - 1, "마지막 표본은 마지막 행");
+            assert!(last_rows.windows(2).all(|w| w[0] <= w[1]), "끝 정렬 표본 단조");
+        }
+    }
+
+    /// 커널과 같은 규칙의 참조 선택기: 예산 절반 전체 점수순 + 절반 Q헤드 라운드로빈 + 1위 인접 ±1.
+    fn ref_mix_select(scores: &[Vec<f32>], k: usize) -> Vec<usize> {
+        let g = scores.len();
+        let n = scores[0].len();
+        let kph = 16usize;
+        let mut top: Vec<Vec<(f32, usize)>> = Vec::new();
+        for h in 0..g {
+            let mut ord: Vec<usize> = (0..n).collect();
+            ord.sort_by(|&a, &b| scores[h][b].partial_cmp(&scores[h][a]).unwrap().then(a.cmp(&b)));
+            ord.truncate(kph);
+            top.push(ord.into_iter().map(|i| (scores[h][i], i)).collect());
+        }
+        let mut seen = vec![false; n];
+        let mut picked = 0usize;
+        let nbr_budget = 8.min(k >> 3);
+        let rr_cap = k - nbr_budget;
+        let g_cap = rr_cap >> 1;
+        while picked < g_cap {
+            let mut best = (-f32::INFINITY, usize::MAX, 0usize);
+            for h in 0..g {
+                for (r, &(sc, idx)) in top[h].iter().enumerate() {
+                    if seen[idx] { continue; }
+                    if sc > best.0 || (sc == best.0 && idx < best.1) { best = (sc, idx, h); let _ = r; }
+                }
+            }
+            if best.1 == usize::MAX { break; }
+            seen[best.1] = true;
+            let _ = best.2;
+            picked += 1;
+        }
+        for r in 0..kph {
+            if picked >= rr_cap { break; }
+            for (_, idx) in top.iter().map(|t| t[r]) {
+                if picked >= rr_cap { break; }
+                if !seen[idx] { seen[idx] = true; picked += 1; }
+            }
+        }
+        for h in 0..g {
+            if picked >= k { break; }
+            let idx = top[h][0].1;
+            for v in [idx.wrapping_sub(1), idx + 1] {
+                if picked >= k { break; }
+                if v < n && !seen[v] { seen[v] = true; picked += 1; }
+            }
+        }
+        // 후보 소진 시 전체 스캔 폴백(커널과 동일: 중복 없이 k 고정).
+        while picked < k {
+            let mut best = (-f32::INFINITY, usize::MAX);
+            for t in 0..n {
+                if seen[t] { continue; }
+                let mv = (0..g).map(|h| scores[h][t]).fold(-f32::INFINITY, f32::max);
+                if mv > best.0 { best = (mv, t); }
+            }
+            if best.1 == usize::MAX { break; }
+            seen[best.1] = true;
+            picked += 1;
+        }
+        (0..n).filter(|&i| seen[i]).collect()
+    }
+
+    /// 라운드로빈이 약한 헤드의 상위 후보를 살리고, 1위 인접 ±1을 보강하며, 오름차순·중복 제거·k 고정인지 검증.
+    #[test]
+    fn sparse_mix_selection_round_robin_and_neighbor_sorted() {
+        let (g, n, k) = (8usize, 200usize, 64usize);
+        let mut scores = vec![vec![0.0f32; n]; g];
+        for h in 0..g {
+            // 강한 헤드가 0번에 지배적이어도 헤드별 1위와 인접 타일이 살아남아야 한다.
+            scores[h][10 + 20 * h] = 100.0 - h as f32;
+            scores[h][10 + 20 * h - 1] = 1.0 - h as f32 * 0.01;
+            scores[h][10 + 20 * h + 1] = 1.0 - h as f32 * 0.01;
+        }
+        scores[0][0] = 1000.0; // 전체 점수순 1위
+        let out = ref_mix_select(&scores, k);
+        assert_eq!(out.len(), k);
+        assert!(out.windows(2).all(|w| w[0] < w[1]), "오름차순·중복 없음");
+        assert!(out.contains(&0), "전체 점수순 포함");
+        for h in 0..g {
+            let idx = 10 + 20 * h;
+            assert!(out.contains(&idx), "헤드 {h} 1위 포함");
+            assert!(out.contains(&(idx - 1)) || out.contains(&(idx + 1)), "헤드 {h} 인접 보강");
+        }
     }
 
     /// 청크 임베딩 GPU 역양자화가 CPU `lookup_embed_scaled` 식과 비트 동일한가.

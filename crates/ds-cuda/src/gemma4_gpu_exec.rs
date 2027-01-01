@@ -2721,12 +2721,14 @@ mod tests {
         // 검증 행 몫(최대 폭 × 8행)은 남긴다.
         let wide = Gemma4AuxLayout::new_trimmed(&cfg, 3072, Some(AuxChunkTrim { lin_out_n: 1, ..trim })).unwrap();
         assert_eq!(wide.lin_rot_out.bytes, (VERIFY * full.max_lin_n * 4) as u64);
-        // 희소 기본값(A안): 싱크 4타일 + 선택 128타일 + 국소 1024 → 시작 5248부터, 표본 512·꼬리 4096.
+        // 회귀 안전 기본값(V1): 싱크 4타일 + 선택 128타일(4096키) + 국소 1024 → 시작 5248,
+        // 표본 512·꼬리 4096, Dense만 기본 희소(MoE 26B는 정독). V2는 HD_SPARSE_QBLK=256 opt-in.
         let pf = batch::PfAttnCfg::from_env(false);
         if std::env::vars().all(|(k, _)| !k.starts_with("HD_SPARSE") && k != "HD_EXACT_PREFILL" && k != "HD_PF_1PASS") {
             assert!(pf.one && pf.sparse && !pf.exact);
-            assert_eq!((pf.sink_tiles, pf.topk_tiles, pf.local, pf.from, pf.tail), (4, 128, 1024, 5248, 4096));
-            assert_eq!(pf.sample, 512);
+            assert_eq!((pf.sink_tiles, pf.topk_tiles, pf.local, pf.from), (4, 128, 1024, 5248));
+            assert_eq!((pf.sample, pf.tail, pf.qblk), (512, 4096, 0));
+            assert!(!batch::PfAttnCfg::from_env(true).sparse);
         }
     }
 
@@ -4258,7 +4260,7 @@ mod tests {
             let mut ex = Gemma4GpuExec::new(&drv, cfg2, &weights, 1e-6, 30.).unwrap();
             let long: Vec<_> = tokens.into_iter().cycle().take(192).collect();
             let sp = batch::PfAttnCfg { exact: false, one: true, sparse: true, from: 64, sink_tiles: 1, local: 32, topk_tiles: 8,
-                sample: 64, tail: 16, alpha: 0.25 };
+                sample: 64, tail: 16, alpha: 0.25, qblk: 256 };
             let run = |ex: &mut Gemma4GpuExec<'_>, pfa: batch::PfAttnCfg, force: bool| {
                 ex.batch.pfa = pfa;
                 ex.batch.sparse_force = force;

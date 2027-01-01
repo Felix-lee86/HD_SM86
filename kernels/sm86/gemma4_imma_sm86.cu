@@ -523,10 +523,11 @@ gemma4_imma1_256(const unsigned* q, const float* qs, const G4Pack<256>* __restri
 // HD-PF-2000: ONE = 1-pass(QK hi + P u8). SPARSE = 행 묶음(16행, 첫 위치 p0)마다 국소 시작 타일
 // L0 = max(0, p0 - lw + 1) / 32를 두고, 팩 앞 npre개 접두(싱크 + 선택, tab 오름차순) 중 L0 앞 타일(마스크 없음)과
 // 국소 타일 L0..마지막 키 타일(팩 인덱스 npre + ti - first/32, 인과 마스크)만 본다. 행당 키 ≈ 싱크 + 선택 + lw.
-template <bool Stream, bool ONE = false, bool SPARSE = false>
+template <bool Stream, bool ONE = false, bool SPARSE = false, bool BLK = false>
 __device__ __forceinline__ void g4_imma2_512s(const unsigned* q, const float* qs,
     const G4Pack<512>* __restrict__ pack, float* out, int start, int first, int M, int nq, int nk,
-    int window, int last, float2* state, int npre = 0, const int* tab = nullptr, int lw = 0) {
+    int window, int last, float2* state, int npre = 0, const int* tab = nullptr, int lw = 0,
+    int sp_B = 1, int sp_qblk = 1) {
   constexpr int D = 512, PL = ONE ? 1 : 2;
   __shared__ uint4 qfs[4][PL * 8 * 32];
   __shared__ float xch[2][2][2][16][32];  // [쌍][버퍼][절반][값][레인]
@@ -558,18 +559,24 @@ __device__ __forceinline__ void g4_imma2_512s(const unsigned* q, const float* qs
       }
     }
   }
-  int np = 0, l0 = first >> 5, poff = 0;
+  int np = 0, l0 = first >> 5, poff = 0, base_pre = 0, base_loc = npre;
   if constexpr (SPARSE) {
     l0 = max(0, start + row - lw + 1) >> 5;
-    const int* tb = tab + kh * npre;
+    int blk = 0;
+    if constexpr (BLK) {
+      blk = row / sp_qblk;
+      base_pre = blk * npre;
+      base_loc = sp_B * npre;
+    }
+    const int* tb = tab + (BLK ? blk * nk + kh : kh) * npre;
     while (np < npre && tb[np] < l0) np++;  // 워프 쌍 균일
-    poff = npre + l0 - (first >> 5);
+    poff = base_loc + l0 - (first >> 5);
   }
   // 연속 경로: 타일 b의 첫 키 = first + 32b(기존과 같다). 희소: 접두 b < np, 국소 타일 l0 + (b - np).
   const int nb = SPARSE ? np + (end >> 5) - l0 + 1 : (end - first) / 32 + 1;  // end >= first(스트림은 위에서 반환)
   for (int b = 0; b < nb; b++) {
     const bool pre = SPARSE && b < np;
-    const G4Pack<D>& tile = pack[(SPARSE ? (pre ? b : poff + b - np) : b) * nk + kh];
+    const G4Pack<D>& tile = pack[(SPARSE ? (pre ? base_pre + b : poff + b - np) : b) * nk + kh];
     float score[4][4] = {};
     g4_qk2<D, ONE>(qfs[w], tile, 2 * hf, qsr, score);
 #pragma unroll
@@ -637,6 +644,15 @@ extern "C" __global__ void __launch_bounds__(128)
 gemma4_imma1_512s_sparse(const unsigned* q, const float* qs, const G4Pack<512>* __restrict__ pack, float* out,
                          int start, int first, int M, int nq, int nk, int window, int npre, const int* tab, int lw) {
   g4_imma2_512s<false, true, true>(q, qs, pack, out, start, first, M, nq, nk, window, 0, nullptr, npre, tab, lw);
+}
+
+// HD-SPARSE-PF-FA2PORT: 행 블록 b=row/qblk마다 독립 tab[b]·pack[b] 접두를 읽는다. 국소팩은 B*npre 뒤.
+extern "C" __global__ void __launch_bounds__(128)
+gemma4_imma1_512s_sparse_v2(const unsigned* q, const float* qs, const G4Pack<512>* __restrict__ pack, float* out,
+                            int start, int first, int M, int nq, int nk, int window, int npre, const int* tab,
+                            int lw, int B, int qblk) {
+  g4_imma2_512s<false, true, true, true>(q, qs, pack, out, start, first, M, nq, nk, window, 0, nullptr,
+                                         npre, tab, lw, B, qblk);
 }
 
 // 희소 후보 타일 요약: 정규화·p-RoPE 후 32키의 차원별 [중앙 (mx+mn)/2 | alpha·반경 (mx-mn)/2] 1024원소를

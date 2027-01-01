@@ -379,13 +379,14 @@ __device__ __forceinline__ int g4_vidx(int d, int wd) {
 template<int D, bool F = false, bool TAB = false>
 __device__ __forceinline__ void g4_prepare(const uint8_t* kv, const __nv_bfloat16* kn,
     const float* cs,const float* sn, G4Pack<D>* pack,int first,int last,int nk,int cap,
-    int cell,int vo,int meta,float eps,const uint8_t* kv2,int split,const int* tab,int ntab) {
+    int cell,int vo,int meta,float eps,const uint8_t* kv2,int split,const int* tab,int ntab,
+    int pack_base, int tab_base) {
   __shared__ unsigned vv[4][D/4];
   const int w=threadIdx.x/32, l=threadIdx.x%32, h=blockIdx.y;
   int i=blockIdx.x%8, r=i*4+w;
-  const int base=TAB?tab[h*ntab+blockIdx.x/8]*32:first+blockIdx.x/8*32;
+  const int base=TAB?tab[tab_base+h*ntab+blockIdx.x/8]*32:first+blockIdx.x/8*32;
   int t=min(base+r,(unsigned)last);
-  G4Pack<D>& tile=pack[(blockIdx.x/8)*nk+h];
+  G4Pack<D>& tile=pack[(pack_base+blockIdx.x/8)*nk+h];
   const uint8_t* src=t>=split?kv2+(size_t)(t-split)*cell:kv+(size_t)(D==512?t:t%cap)*cell;
   const __half* sc=(const __half*)(src+meta)+h*(D/128);
   const int8_t* raw=(const int8_t*)src+h*D;
@@ -449,7 +450,7 @@ __device__ __forceinline__ void g4_prepare(const uint8_t* kv, const __nv_bfloat1
 extern "C" __global__ void __launch_bounds__(128) gemma4_prepare_##D( \
  const uint8_t* kv,const __nv_bfloat16* kn,const float* cs,const float* sn,G4Pack<D>* pack, \
  int first,int last,int nk,int cap,int cell,int vo,int meta,float eps,const uint8_t* kv2,int split) { \
- g4_prepare<D>(kv,kn,cs,sn,pack,first,last,nk,cap,cell,vo,meta,eps,kv2,split,nullptr,0); }
+ g4_prepare<D>(kv,kn,cs,sn,pack,first,last,nk,cap,cell,vo,meta,eps,kv2,split,nullptr,0,0,0); }
 
 G4_PREP(256)
 
@@ -459,7 +460,7 @@ G4_PREP(512)
 extern "C" __global__ void __launch_bounds__(128) gemma4_prepare2_##D( \
  const uint8_t* kv,const __nv_bfloat16* kn,const float* cs,const float* sn,G4Pack<D>* pack, \
  int first,int last,int nk,int cap,int cell,int vo,int meta,float eps,const uint8_t* kv2,int split) { \
- g4_prepare<D,true>(kv,kn,cs,sn,pack,first,last,nk,cap,cell,vo,meta,eps,kv2,split,nullptr,0); }
+ g4_prepare<D,true>(kv,kn,cs,sn,pack,first,last,nk,cap,cell,vo,meta,eps,kv2,split,nullptr,0,0,0); }
 
 G4_PREP2(256)
 
@@ -469,7 +470,17 @@ G4_PREP2(512)
 extern "C" __global__ void __launch_bounds__(128) gemma4_prepare2t_512(
     const uint8_t* kv, const __nv_bfloat16* kn, const float* cs, const float* sn, G4Pack<512>* pack,
     int last, int nk, int cell, int meta, float eps, const int* tab, int ntab) {
-  g4_prepare<512, true, true>(kv, kn, cs, sn, pack, 0, last, nk, 1, cell, 0, meta, eps, kv, 0x7fffffff, tab, ntab);
+  g4_prepare<512, true, true>(kv, kn, cs, sn, pack, 0, last, nk, 1, cell, 0, meta, eps, kv, 0x7fffffff, tab, ntab, 0, 0);
+}
+
+// HD-SPARSE-PF-FA2PORT: 블록별 tab[b]를 pack[b] 접두(npre 타일)에 패킹한다.
+// grid=(npre*8, nk, B). pack 타일 오프셋 b*npre*nk, tab 오프셋 b*nk*npre.
+extern "C" __global__ void __launch_bounds__(128) gemma4_prepare2t_512_v2(
+    const uint8_t* kv, const __nv_bfloat16* kn, const float* cs, const float* sn, G4Pack<512>* pack,
+    int last, int nk, int cell, int meta, float eps, const int* tab, int ntab, int npre) {
+  const int b = blockIdx.z;
+  g4_prepare<512, true, true>(kv, kn, cs, sn, pack, 0, last, nk, 1, cell, 0, meta, eps, kv, 0x7fffffff,
+                              tab, ntab, b * npre, b * nk * ntab);
 }
 
 // 표본 질의 S개(마지막 행부터 stride 간격)의 정규화·RoPE 질의 q = (hi + lo/127)·qs(2-pass와 같은 값)를
@@ -598,6 +609,246 @@ gemma4_sc_topk(const float* mass, int* tab, int n, int k, int sink, int ldt, int
   er = g4_block_excl1024(eq, sm);
   for (int i = lo; i < hi; i++)
     if (mv[i] > th || (mv[i] == th && er++ < need)) out[sink + pos++] = sink + i;
+}
+
+// ───────────── HD-SPARSE-PF-FA2PORT: 행 블록별 독립 스크리닝 ─────────────
+// 블록 b(0..B-1)의 행 범위 [b*qblk, min(m,(b+1)*qblk)). 마지막 블록은 끝(마지막 행)에 정렬해
+// 샘플하고, 범위 밖 행은 점수에서 -inf로 마스킹한다(0 패딩 금지).
+__device__ __forceinline__ int g4_sp_row(int s, int spb, int B, int m, int qblk) {
+  const int b = s / spb, j = s - b * spb;
+  const int r0 = b * qblk, r1 = min(m, r0 + qblk), len = max(1, r1 - r0);
+  // 표본이 블록 길이 이상이면 중복 없이 균등 분할하고, 마지막 블록은 끝(마지막 행)에 정렬한다.
+  if (len >= spb) {
+    if (b == B - 1) return r0 + ((j + 1) * len) / spb - 1;
+    return r0 + (j * len) / spb;
+  }
+  return r0 + (j * len) / spb;
+}
+
+// 표본 행 row(16행 묶음 기준)가 볼 수 있는 후보 수. 유효하지 않은 행은 -1.
+__device__ __forceinline__ int g4_sp_nvalid(int row, int m, int start, int lw, int sink) {
+  if (row < 0 || row >= m) return -1;
+  const int l0 = max(0, start + (row & ~15) - lw + 1) >> 5;
+  return l0 - sink;
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+gemma4_q_sample_512_v2(const int8_t* xq, const float* qs, int8_t* out, float* oscale, int M, int nq, int nk,
+                       int S, int spb, int B, int qblk, int ld) {
+  const int lane = threadIdx.x & 31, wid = blockIdx.x * 4 + (threadIdx.x >> 5);
+  if (wid >= S * nq) return;
+  const int s = wid / nq, h = wid % nq, G = nq / nk, kh = h / G, g = h % G;
+  const int row = g4_sp_row(s, spb, B, M, qblk);
+  const bool ok = row >= 0 && row < M;
+  const size_t plane = (size_t)M * nq * 512;
+  const size_t off = ok ? ((size_t)row * nq + h) * 512 : 0;
+  const float* sc = qs + ((size_t)(ok ? row : 0) * nq + h) * 4;
+  float v[16], mx = 1e-20f;
+#pragma unroll
+  for (int j = 0; j < 16; j++) {
+    const int d = lane + 32 * j;
+    v[j] = ok ? ((float)xq[off + d] + (float)xq[off + d + plane] * (1.f / 127.f)) * sc[d >> 7] : 0.f;
+    mx = fmaxf(mx, fabsf(v[j]));
+  }
+  mx = g4_warp_max(mx);
+  const float inv = 127.f / mx;
+  int8_t* dst = out + ((size_t)kh * ld + s * G + g) * 1024;
+#pragma unroll
+  for (int j = 0; j < 16; j++) {
+    const int d = lane + 32 * j, q8 = __float2int_rn(v[j] * inv);
+    dst[d] = (int8_t)q8;
+    dst[512 + d] = (int8_t)abs(q8);
+  }
+  if (!lane) oscale[kh * ld + s * G + g] = ok ? mx / 127.f : 0.f;
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+gemma4_sc_rowmax_v2(const int* L, const float* sq, const float* st, float* mxq, int n, int ldl, int ldq,
+                    int ldt, int G, int m, int start, int lw, int sink, int spb, int B, int qblk) {
+  __shared__ float sm[8];
+  const int q = blockIdx.x, kh = blockIdx.y;
+  const int s = q / G;
+  const int row = g4_sp_row(s, spb, B, m, qblk);
+  int nv = g4_sp_nvalid(row, m, start, lw, sink);
+  nv = nv < 0 ? 0 : min(n, nv);
+  const int* lrow = L + ((size_t)kh * ldq + q) * ldl;
+  const float a = sq[kh * ldq + q];
+  const float* sr = st + (size_t)kh * ldt;
+  float mx = G4_NEG_BIG;
+  for (int t = threadIdx.x; t < nv; t += 256) mx = fmaxf(mx, (float)lrow[t] * a * sr[t]);
+  mx = g4_block_max256(mx, sm);
+  if (threadIdx.x == 0) mxq[kh * ldq + q] = (nv > 0) ? mx : G4_NEG_BIG;
+}
+
+// 블록 b·KV헤드 kh·Q헤드 gi별 점수: 블록 표본 spb개의 exp 합(각 Q헤드 독립).
+extern "C" __global__ void __launch_bounds__(256)
+gemma4_sc_block_mass_v2(const int* L, const float* sq, const float* st, const float* mxq, float* score,
+                        int n, int S, int spb, int B, int g, int ldl, int ldq, int ldt, int m, int start,
+                        int lw, int sink, int qblk) {
+  const int t = blockIdx.x * 256 + threadIdx.x, kh = blockIdx.y;
+  if (t >= n) return;
+  const int z = blockIdx.z, b = z / g, gi = z - b * g;
+  const float bsc = st[(size_t)kh * ldt + t];
+  float acc = 0.f;
+  for (int j = 0; j < spb; ++j) {
+    const int s = b * spb + j;
+    if (s >= S) break;
+    const int row = g4_sp_row(s, spb, B, m, qblk);
+    const int nv = g4_sp_nvalid(row, m, start, lw, sink);
+    if (t < nv) {
+      const int q = s * g + gi;
+      const float mx = mxq[(size_t)kh * ldq + q];
+      const int lv = L[((size_t)kh * ldq + q) * ldl + t];
+      acc += __expf((float)lv * sq[(size_t)kh * ldq + q] * bsc - mx);
+    }
+  }
+  score[(((size_t)kh * B + b) * g + gi) * ldt + t] = acc;
+}
+
+// 블록별 선택: 예산 절반 전체 점수순 + 나머지 Q헤드별 순위 라운드로빈 + 헤드 1위 인접 ±1 보강.
+// 출력 tab[(b*nk+kh)*ntab + i] = 전역 타일 번호(싱크 0..sink-1, 선택은 오름차순).
+extern "C" __global__ void __launch_bounds__(256)
+gemma4_sc_topk_blocks(const float* score, int* tab, int n, int k, int sink, int ldt, int ntab,
+                      int B, int g, int nk) {
+  constexpr int KPH = 16;
+  constexpr int MAXG = 32;
+  __shared__ float top_sc[MAXG][KPH];
+  __shared__ int top_idx[MAXG][KPH];
+  __shared__ unsigned seen[1024];
+  __shared__ float rsc[8];
+  __shared__ int ridx[8];
+  __shared__ float bsc;
+  __shared__ int bidx;
+  const int kh = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
+  int* out = tab + ((size_t)b * nk + kh) * ntab;
+  if (n <= k) {
+    for (int i = tid; i < ntab; i += 256)
+      out[i] = (i < sink) ? i : (sink + min(i - sink, n));
+    return;
+  }
+  const float* sc0 = score + ((size_t)kh * B + b) * g * ldt;
+  const int nw = (n + 31) >> 5;
+  for (int gi = 0; gi < g; ++gi) {
+    const float* sc = sc0 + (size_t)gi * ldt;
+    for (int i = tid; i < nw; i += 256) seen[i] = 0u;
+    __syncthreads();
+    for (int pass = 0; pass < KPH; ++pass) {
+      float best = -INFINITY;
+      int besti = 0x7fffffff;
+      for (int t = tid; t < n; t += 256) {
+        if (seen[t >> 5] & (1u << (t & 31))) continue;
+        const float v = sc[t];
+        if (v > best || (v == best && t < besti)) { best = v; besti = t; }
+      }
+      const int lane = tid & 31, warp = tid >> 5;
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, best, o);
+        const int oi = __shfl_down_sync(0xffffffffu, besti, o);
+        if (ov > best || (ov == best && oi < besti)) { best = ov; besti = oi; }
+      }
+      if (lane == 0) { rsc[warp] = best; ridx[warp] = besti; }
+      __syncthreads();
+      if (tid == 0) {
+        float mv = rsc[0];
+        int mi = ridx[0];
+        for (int w = 1; w < 8; ++w)
+          if (rsc[w] > mv || (rsc[w] == mv && ridx[w] < mi)) { mv = rsc[w]; mi = ridx[w]; }
+        bsc = mv; bidx = mi;
+        top_sc[gi][pass] = mv;
+        top_idx[gi][pass] = (mi == 0x7fffffff) ? 0xFFFF : mi;
+        if (mi != 0x7fffffff) seen[mi >> 5] |= 1u << (mi & 31);
+      }
+      __syncthreads();
+      if (bidx == 0x7fffffff) {
+        for (int q = pass + 1; q < KPH; ++q) {
+          if (tid == 0) { top_sc[gi][q] = -INFINITY; top_idx[gi][q] = 0xFFFF; }
+        }
+        __syncthreads();
+        break;
+      }
+    }
+  }
+  for (int i = tid; i < nw; i += 256) seen[i] = 0u;
+  __syncthreads();
+  if (tid == 0) {
+    int picked = 0;
+    const int nbr_budget = min(8, k >> 3);
+    const int rr_cap = k - nbr_budget;
+    const int g_cap = rr_cap >> 1;
+    // (1) 전체 점수순 상위
+    while (picked < g_cap) {
+      float bv = -INFINITY;
+      int bh = -1, br = -1, bi = 0x7fffffff;
+      for (int h = 0; h < g; ++h) {
+        for (int r = 0; r < KPH; ++r) {
+          const int idx = top_idx[h][r];
+          if (idx == 0xFFFF) continue;
+          if ((seen[idx >> 5] >> (idx & 31)) & 1u) continue;
+          const float v = top_sc[h][r];
+          if (v > bv || (v == bv && idx < bi)) { bv = v; bh = h; br = r; bi = idx; }
+        }
+      }
+      if (bh < 0) break;
+      const int idx = top_idx[bh][br];
+      (void)br;
+      seen[idx >> 5] |= 1u << (idx & 31);
+      ++picked;
+    }
+    // (2) Q헤드별 순위 라운드로빈
+    for (int r = 0; r < KPH && picked < rr_cap; ++r) {
+      for (int h = 0; h < g && picked < rr_cap; ++h) {
+        const int idx = top_idx[h][r];
+        if (idx == 0xFFFF) continue;
+        const unsigned bit = 1u << (idx & 31);
+        if ((seen[idx >> 5] & bit) == 0u) {
+          seen[idx >> 5] |= bit;
+          ++picked;
+        }
+      }
+    }
+    // (3) 각 Q헤드 1위의 인접 ±1 보강
+    for (int h = 0; h < g && picked < k; ++h) {
+      const int idx = top_idx[h][0];
+      if (idx == 0xFFFF) continue;
+      const int nb[2] = {idx - 1, idx + 1};
+      for (int q = 0; q < 2 && picked < k; ++q) {
+        const int v = nb[q];
+        if (v < 0 || v >= n) continue;
+        const unsigned bit = 1u << (v & 31);
+        if ((seen[v >> 5] & bit) == 0u) {
+          seen[v >> 5] |= bit;
+          ++picked;
+        }
+      }
+    }
+    // 후보 소진 시 전체 스캔 폴백(중복 없이 k 고정)
+    while (picked < k) {
+      float bv = -INFINITY;
+      int bt = -1;
+      for (int t = 0; t < n; ++t) {
+        if ((seen[t >> 5] >> (t & 31)) & 1u) continue;
+        float mv = -INFINITY;
+        for (int h = 0; h < g; ++h) mv = fmaxf(mv, sc0[(size_t)h * ldt + t]);
+        if (mv > bv) { bv = mv; bt = t; }
+      }
+      if (bt < 0) break;
+      seen[bt >> 5] |= 1u << (bt & 31);
+      ++picked;
+    }
+    for (int i = 0; i < sink; ++i) out[i] = i;
+    int pos = 0;
+    for (int w = 0; w < nw && pos < k; ++w) {
+      unsigned bits = seen[w];
+      while (bits != 0u && pos < k) {
+        const int bp = __ffs(bits) - 1;
+        bits &= bits - 1u;
+        const int idx = w * 32 + bp;
+        if (idx < n) out[sink + pos++] = sink + idx;
+      }
+    }
+    while (pos < k) out[sink + pos++] = sink + n;
+  }
 }
 
 // HD-P3-C2 전처리 융합(HD_PF_FUSE_V2=0이면 qk_norm_rope + qa8 분리): 질의 q_norm·RoPE(gemma4_qk_norm_rope_f32와
