@@ -356,3 +356,226 @@ extern "C" __global__ void __launch_bounds__(256, 1) gemma4_gemm_s8_epi_f32_256x
                                             g4gemm_dsm);
 }
 
+
+// ───────────── 청크 FFN 2패스 융합(FITQ2, down rot_in = 128) ─────────────
+// K1 gemma4_gemm_gu_128x128: gate·up s8 GEMM을 공유 A 1회 적재로 함께 누산하고, 에필로그에서
+//   g4_gu_a8(v2)와 같은 연산 순서로 dequant → out_signs H128 역회전 → gelu_tanh(g)·u → dsign → H128(rot 128)까지
+//   끝내 양자화 직전 값 h[M, N](f32)를 1회 기록한다(gate/up i32 중간 버퍼 2개 → f32 1개).
+// K2 gemma4_gu_a8_fin: h 1회 읽기(레지스터 보관) → 행 amax → A8(s8 자연 순서) + g4_a8_meta(v2).
+// 정수 누산은 순서와 무관하고, 부동소수 단계는 g4_gu_a8과 같은 식·같은 레인 배치(레인 = 128열 묶음의 연속 4열),
+// amax는 순서 무관, 행 합은 |Σ| < 2^24 정수라 f32 축약 순서와 무관 → 출력 q·osx·osq 비트 동일.
+// 타일: CTA 128×128×64, 8워프(4×2), 워프 32×64 = m16n8k32 2×8 × {gate, up}(누산기 128 reg).
+// 동적 smem 3단 × (A 8 KiB + Bg 8 KiB + Bu 8 KiB) = 72 KiB, 에필로그는 같은 smem에 64행 × {g, u} i32 스테이징 2회.
+// 계약: N % 128 == 0(128열 묶음 = 타일), K % 64 == 0, 포인터 16 B 정렬, M 임의. grid((N/128)·ceil(M/128)), block 256.
+namespace g4gemm {
+constexpr int STAGE_GU = 3 * TILE;               // A + Bg + Bu
+constexpr int SMEM_GU = NST * STAGE_GU;          // 73728 B
+constexpr int GU_ROWS = 64;                      // 에필로그 스테이징 행 수
+static_assert(2 * GU_ROWS * EPI_LD * 4 <= SMEM_GU, "gu 에필로그 스테이징이 동적 smem을 넘는다");
+}  // namespace g4gemm
+
+extern "C" __global__ void __launch_bounds__(256, 1) gemma4_gemm_gu_128x128(
+    const int8_t* __restrict__ a, const int8_t* __restrict__ bg, const int8_t* __restrict__ bu,
+    float* __restrict__ h, const float* __restrict__ sx, const float* __restrict__ sq,
+    const float* __restrict__ sr_g, const float* __restrict__ sr_u, const uint32_t* __restrict__ sg_g,
+    const uint32_t* __restrict__ sg_u, float unit_g, float unit_u, float corr_g, float corr_u,
+    const uint32_t* __restrict__ dsign, uint32_t M, uint32_t N, uint32_t K) {
+    using namespace g4gemm;
+    extern __shared__ __align__(128) uint8_t g4gu_dsm[];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = warp >> 1, wn = warp & 1;
+    const u32 nm = (M + BM - 1) / BM, nn = N / BN, gw = 8 * nn;
+    const u32 bid = blockIdx.x, fm = (bid / gw) * 8, gs = min(nm - fm, 8u), r = bid % gw;
+    const u32 m0 = (fm + r % gs) * BM, n0 = (r / gs) * BN;
+    const u32 sbase = u32(__cvta_generic_to_shared(g4gu_dsm));
+    const int KT = int(K / BK);
+
+    // 단 적재: 스레드당 A·Bg·Bu 각 2청크(16 B). 꼬리 행은 src-size 0(0 채움).
+    const int8_t* ga[2];
+    size_t gbo[2];
+    u32 so[2];
+    int abytes[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        int idx = tid + i * NT, rr = idx >> 2, c = idx & 3;
+        bool ok = m0 + rr < M;
+        ga[i] = a + size_t(ok ? m0 + rr : 0) * K + c * 16;
+        gbo[i] = size_t(n0 + rr) * K + c * 16;
+        abytes[i] = ok ? 16 : 0;
+        so[i] = swz(rr, c);
+    }
+    auto load = [&](int stage, int kt) {
+        u32 sa = sbase + stage * STAGE_GU;
+        size_t ko = size_t(kt) * BK;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            cp16(sa + so[i], ga[i] + ko, abytes[i]);
+            cp16(sa + TILE + so[i], bg + gbo[i] + ko, 16);
+            cp16(sa + 2 * TILE + so[i], bu + gbo[i] + ko, 16);
+        }
+    };
+
+    int accg[2][8][4], accu[2][8][4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) accg[i][j][e] = accu[i][j][e] = 0;
+
+#pragma unroll
+    for (int s = 0; s < NST - 1; ++s) {
+        if (s < KT) load(s, s);
+        asm volatile("cp.async.commit_group;\n");
+    }
+
+    const int j8 = lane >> 3, r8 = lane & 7;
+    const int arow = wm * 32 + r8 + (j8 & 1) * 8, achk = j8 >> 1;
+    const int brow = wn * 64 + r8 + (j8 >> 1) * 8, bchk = j8 & 1;
+
+    // 레지스터 단편 2중 버퍼(k32 0/1, 256×128 변형과 같은 파이프라인): 다음 k32 단편 ldmatrix를 현재 MMA 32회와 겹치고
+    // k-타일당 배리어 1회를 두 MMA 묶음 사이에 둔다.
+    u32 af[2][2][4], bgf[2][8][2], buf[2][8][2];
+    auto ldfrag = [&](int fb, int stage, int ks) {
+        u32 sa = sbase + stage * STAGE_GU;
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+            ldm4(sa + swz(arow + mi * 16, ks * 2 + achk), af[fb][mi][0], af[fb][mi][1], af[fb][mi][2], af[fb][mi][3]);
+#pragma unroll
+        for (int np = 0; np < 4; ++np)
+            ldm4(sa + TILE + swz(brow + np * 16, ks * 2 + bchk), bgf[fb][2 * np][0], bgf[fb][2 * np][1],
+                 bgf[fb][2 * np + 1][0], bgf[fb][2 * np + 1][1]);
+#pragma unroll
+        for (int np = 0; np < 4; ++np)
+            ldm4(sa + 2 * TILE + swz(brow + np * 16, ks * 2 + bchk), buf[fb][2 * np][0], buf[fb][2 * np][1],
+                 buf[fb][2 * np + 1][0], buf[fb][2 * np + 1][1]);
+    };
+    auto mmas = [&](int fb) {
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+            for (int ni = 0; ni < 8; ++ni) mma(accg[mi][ni], af[fb][mi], bgf[fb][ni][0], bgf[fb][ni][1]);
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+            for (int ni = 0; ni < 8; ++ni) mma(accu[mi][ni], af[fb][mi], buf[fb][ni][0], buf[fb][ni][1]);
+    };
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(NST - 2));
+    __syncthreads();
+    ldfrag(0, 0, 0);
+    int rst = 0, wst = NST - 1;
+    for (int kt = 0; kt < KT; ++kt) {
+        ldfrag(1, rst, 1);
+        if (kt + NST - 1 < KT) load(wst, kt + NST - 1);
+        asm volatile("cp.async.commit_group;\n");
+        mmas(0);
+        asm volatile("cp.async.wait_group %0;\n" ::"n"(NST - 2));
+        __syncthreads();
+        rst = rst + 1 == NST ? 0 : rst + 1;
+        wst = wst + 1 == NST ? 0 : wst + 1;
+        if (kt + 1 < KT) ldfrag(0, rst, 0);
+        mmas(1);
+    }
+    asm volatile("cp.async.wait_group 0;\n");
+    __syncthreads();
+
+    // 융합 에필로그: 64행씩 {g, u} i32 스테이징 → 워프 1개가 행 1개(128열 = 레인당 연속 4열)를 g4_gu_a8(v2) 순서로.
+    int* eg = reinterpret_cast<int*>(g4gu_dsm);
+    int* eu = eg + GU_ROWS * EPI_LD;
+    const int g = lane >> 2, t4 = lane & 3;
+    const int gi = int(n0) + 4 * lane;
+    const uint32_t swg = __ldg(sg_g + (gi >> 5)), swu = __ldg(sg_u + (gi >> 5));
+    const uint32_t nib = (__ldg(dsign + (gi >> 5)) >> (gi & 31)) & 0xFu;
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        if ((wm >> 1) == p) {
+            const int rb = (wm & 1) * 32;
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+                for (int ni = 0; ni < 8; ++ni) {
+                    int rl = rb + mi * 16 + g, cl = wn * 64 + ni * 8 + t4 * 2;
+                    *reinterpret_cast<int2*>(eg + rl * EPI_LD + cl) = make_int2(accg[mi][ni][0], accg[mi][ni][1]);
+                    *reinterpret_cast<int2*>(eg + (rl + 8) * EPI_LD + cl) = make_int2(accg[mi][ni][2], accg[mi][ni][3]);
+                    *reinterpret_cast<int2*>(eu + rl * EPI_LD + cl) = make_int2(accu[mi][ni][0], accu[mi][ni][1]);
+                    *reinterpret_cast<int2*>(eu + (rl + 8) * EPI_LD + cl) = make_int2(accu[mi][ni][2], accu[mi][ni][3]);
+                }
+        }
+        __syncthreads();
+#pragma unroll 2
+        for (int i = 0; i < 8; ++i) {
+            int lr = warp * 8 + i;
+            u32 m = m0 + p * GU_ROWS + lr;
+            if (m >= M) break;
+            const int4 ca = *reinterpret_cast<const int4*>(eg + lr * EPI_LD + lane * 4);
+            const int4 cc = *reinterpret_cast<const int4*>(eu + lr * EPI_LD + lane * 4);
+            const float xs = __ldg(sx + m) * (1.f / 127.f);
+            const float sqr = (float)__float_as_int(__ldg(sq + m));
+            const float cg = corr_g * sqr, cu = corr_u * sqr;
+            const float4 gv = g4_h128_out(g4_epi4(ca, xs, cg, sr_g, unit_g, gi), swg, gi, lane);
+            const float4 uv = g4_h128_out(g4_epi4(cc, xs, cu, sr_u, unit_u, gi), swu, gi, lane);
+            const float a0 = g4_gelu_tanh(gv.x) * uv.x, a1 = g4_gelu_tanh(gv.y) * uv.y;
+            const float a2 = g4_gelu_tanh(gv.z) * uv.z, a3 = g4_gelu_tanh(gv.w) * uv.w;
+            float v0 = nib & 1u ? -a0 : a0, v1 = nib & 2u ? -a1 : a1;
+            float v2 = nib & 4u ? -a2 : a2, v3 = nib & 8u ? -a3 : a3;
+            float x, y;
+            x = v0; y = v1; v0 = x + y; v1 = x - y;
+            x = v2; y = v3; v2 = x + y; v3 = x - y;
+            x = v0; y = v2; v0 = x + y; v2 = x - y;
+            x = v1; y = v3; v1 = x + y; v3 = x - y;
+#pragma unroll
+            for (int s = 0; s < 5; ++s) {
+                const float sg = ((lane >> s) & 1) ? -1.0f : 1.0f;
+                v0 = fmaf(sg, v0, __shfl_xor_sync(full, v0, 1 << s));
+                v1 = fmaf(sg, v1, __shfl_xor_sync(full, v1, 1 << s));
+                v2 = fmaf(sg, v2, __shfl_xor_sync(full, v2, 1 << s));
+                v3 = fmaf(sg, v3, __shfl_xor_sync(full, v3, 1 << s));
+            }
+            *reinterpret_cast<float4*>(h + size_t(m) * N + gi) = make_float4(v0, v1, v2, v3);
+        }
+        __syncthreads();
+    }
+}
+
+// K2: 행당 1 CTA(512스레드), 스레드당 float4 최대 12개를 레지스터에 두고 amax → A8(g4_gu_a8 v2와 같은 식).
+// 계약: K % 4 == 0, K ≤ 512·4·12 = 24576. grid(M), block(512).
+#define G4_GU_FIN_NT 512
+#define G4_GU_FIN_MAXV 12
+extern "C" __global__ void __launch_bounds__(G4_GU_FIN_NT) gemma4_gu_a8_fin(
+    const float* __restrict__ h, int8_t* __restrict__ q, float* __restrict__ osx, float* __restrict__ osq, int K,
+    float scale) {
+    constexpr int NT = G4_GU_FIN_NT, NW = NT / 32;
+    __shared__ float red[NW];
+    const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, k4 = K >> 2;
+    const size_t base = (size_t)row * K;
+    const float4* hr = reinterpret_cast<const float4*>(h + base);
+    float4 v[G4_GU_FIN_MAXV];
+    float mx = 0.f;
+#pragma unroll
+    for (int j = 0; j < G4_GU_FIN_MAXV; ++j) {
+        const int i = tid + j * NT;
+        v[j] = i < k4 ? __ldg(hr + i) : make_float4(0.f, 0.f, 0.f, 0.f);
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v[j].x), fabsf(v[j].y)), fmaxf(fabsf(v[j].z), fabsf(v[j].w))));
+    }
+    mx = g4_warp_max(mx);
+    if (!lane) red[warp] = mx;
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < NW; ++i) mx = fmaxf(mx, red[i]);
+    __syncthreads();
+    const float inv = mx > 0 ? 127.f / mx : 0.f;
+    int total = 0;
+#pragma unroll
+    for (int j = 0; j < G4_GU_FIN_MAXV; ++j) {
+        const int i = tid + j * NT;
+        if (i < k4) {
+            const int t0 = __float2int_rn(v[j].x * inv), t1 = __float2int_rn(v[j].y * inv);
+            const int t2 = __float2int_rn(v[j].z * inv), t3 = __float2int_rn(v[j].w * inv);
+            total += t0 + t1 + t2 + t3;
+            const unsigned w = (t0 & 255u) | ((t1 & 255u) << 8) | ((t2 & 255u) << 16) | ((t3 & 255u) << 24);
+            *reinterpret_cast<unsigned*>(q + base + g4_a8_col(4 * i, true)) = w;
+        }
+    }
+    const float s = g4_block_sum<NT>((float)total, red);
+    if (!tid) g4_a8_meta(osx, osq, row, mx, scale, s, true);
+}

@@ -82,18 +82,6 @@ gemma4_kv_swa_fused_i8(const float* __restrict__ k_f32, const float* __restrict_
 }
 
 // HD-P3-C. 한 CTA가 행 전체를 처리한다. 긴 행은 선행 RHT 출력을 두 번 읽는다.
-// pf_unpack_s8_*의 32열 교차 배치와 동일하게 4바이트 묶음을 재배치한다.
-// FITQ1 언팩은 32열 안에서 두 16열 타일의 워드를 교차한다. FITQ2는 자연 순서와
-// 공용 i32_epilogue_f32의 amax(f32), sum(i32) 규약을 따른다.
-__device__ __forceinline__ int g4_a8_col(int i, bool v2) {
-  return v2 ? i : (i & ~31) + ((i & 15) << 1) + ((i & 16) >> 2);
-}
-
-__device__ __forceinline__ void g4_a8_meta(float* sx, float* sum, int row, float mx, float scale, float s, bool v2) {
-  sx[row] = v2 ? mx * scale : (mx / 127.f) * scale;
-  sum[row] = v2 ? __int_as_float((int)s) : s;
-}
-
 extern "C" __global__ void __launch_bounds__(256)
 gemma4_row_a8(const float* x, const uint32_t* sign, int8_t* q, float* sx, float* sum,
               int K, int rot, float scale, int v2) {
@@ -228,56 +216,7 @@ gemma4_bf16_gemm(const float* __restrict__ x, const __nv_bfloat16* __restrict__ 
           make_float4(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
 }
 
-// ── HD-P3-C 청크 FFN 1-Pass ──
-// pf_epi4(qwen4_prefill)와 같은 식: (acc + corr·sq[m])·sx[m]·unit·s_row[n], 4열.
-__device__ __forceinline__ float4 g4_epi4(int4 a, float xs, float cq, const __half* __restrict__ sr,
-                                          float unit, int n) {
-  const uint2 s2 = __ldg(reinterpret_cast<const uint2*>(sr + n));
-  const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&s2.x));
-  const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&s2.y));
-  float4 o;
-  o.x = ((float)a.x + cq) * (xs * (unit * f0.x));
-  o.y = ((float)a.y + cq) * (xs * (unit * f0.y));
-  o.z = ((float)a.z + cq) * (xs * (unit * f1.x));
-  o.w = ((float)a.w + cq) * (xs * (unit * f1.y));
-  return o;
-}
-
-// FITQ2는 행 스케일이 f32다. 입력 보정과 H128은 GeGLU 직전에 융합한다.
-__device__ __forceinline__ float4 g4_epi4(int4 a, float xs, float cq, const float* sr, float unit, int n) {
-  const float4 r = __ldg(reinterpret_cast<const float4*>(sr + n));
-  return make_float4(((float)a.x + cq) * (xs * (unit * r.x)), ((float)a.y + cq) * (xs * (unit * r.y)),
-                     ((float)a.z + cq) * (xs * (unit * r.z)), ((float)a.w + cq) * (xs * (unit * r.w)));
-}
-
-// q4c_h128_out_w(qwen4_common)와 같은 H128·부호·1/√128. 레인은 128열 묶음의 연속 4원소를 갖는다.
-__device__ __forceinline__ float4 g4_h128_out(float4 in, uint32_t sword, int gi, int lane) {
-  float v0 = in.x, v1 = in.y, v2 = in.z, v3 = in.w, a, b;
-  a = v0; b = v1; v0 = a + b; v1 = a - b;
-  a = v2; b = v3; v2 = a + b; v3 = a - b;
-  a = v0; b = v2; v0 = a + b; v2 = a - b;
-  a = v1; b = v3; v1 = a + b; v3 = a - b;
-#pragma unroll
-  for (int s = 0; s < 5; ++s) {
-    const float sg = ((lane >> s) & 1) ? -1.0f : 1.0f;
-    const float o0 = __shfl_xor_sync(0xffffffffu, v0, 1 << s);
-    const float o1 = __shfl_xor_sync(0xffffffffu, v1, 1 << s);
-    const float o2 = __shfl_xor_sync(0xffffffffu, v2, 1 << s);
-    const float o3 = __shfl_xor_sync(0xffffffffu, v3, 1 << s);
-    v0 = fmaf(sg, v0, o0);
-    v1 = fmaf(sg, v1, o1);
-    v2 = fmaf(sg, v2, o2);
-    v3 = fmaf(sg, v3, o3);
-  }
-  const float scale = 1.0f / sqrtf(128.0f);
-  const uint32_t nib = (sword >> (gi & 31)) & 0xFu;
-  float4 o;
-  o.x = (nib & 1u ? -v0 : v0) * scale;
-  o.y = (nib & 2u ? -v1 : v1) * scale;
-  o.z = (nib & 4u ? -v2 : v2) * scale;
-  o.w = (nib & 8u ? -v3 : v3) * scale;
-  return o;
-}
+// 청크 FFN 1-Pass 헬퍼(g4_epi4·g4_h128_out·g4_a8_col·g4_a8_meta)는 gemma4_common.cuh(커스텀 GEMM 융합과 공유).
 
 // gate/up INT8 GEMM의 s32 누산 → 에필로그·H128 역회전(pf_rht_out_i8과 같은 식) → GeGLU(gemma4_geglu_f32와
 // 같은 식) → down 입력 부호·FWHT(rot) → 행 amax → A8(gemma4_row_a8과 같은 32열 교차 배치, sx에 1/√rot).

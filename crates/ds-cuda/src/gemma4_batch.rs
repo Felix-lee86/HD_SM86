@@ -223,9 +223,31 @@ fn read_embed_raw(file: &mut (impl Read + Seek), t: &Gemma4EmbedTable, token: u3
     Ok(u16::from_le_bytes(s))
 }
 
-/// 커스텀 융합 GEMM(`gemma4_gemm_s8_epi_f32`) 사용 여부: `HD_CUSTOM_GEMM`(기본 0 = cuBLAS + 에필로그) + 형상 계약.
-fn custom_gemm_ok(m: usize, n: usize, k: usize) -> bool {
-    std::env::var("HD_CUSTOM_GEMM").as_deref() == Ok("1") && m >= 128 && n % 128 == 0 && k % 64 == 0
+/// 커스텀 SM86 GEMM 사용 여부: `HD_CUSTOM_GEMM`(기본 1, `0`이면 기존 cuBLAS + 에필로그·`gu_a8` 경로로 즉시 복귀).
+fn custom_gemm_on() -> bool {
+    std::env::var("HD_CUSTOM_GEMM").as_deref() != Ok("0")
+}
+
+/// 커스텀 GEMM 동적 smem(3단 × 24 KiB, `g4gemm::SMEM_BIG`·`SMEM_GU`와 같은 값).
+const CUSTOM_GEMM_SMEM: u32 = 3 * 24 * 1024;
+
+/// 선형층 i32→f32 융합 GEMM 커널·CTA 행 수(`HD_CUSTOM_GEMM` + 형상 계약 + S1 실측 승리 형상만).
+/// 긴 K(> 4096: 12B down·o(8192), 31B 전 선형층)는 cuBLAS가 빠르므로 제외한다.
+fn custom_linear_kernel(m: usize, n: usize, k: usize) -> Option<(&'static str, usize, u32)> {
+    if !(custom_gemm_on() && m >= 128 && n % 128 == 0 && k % 64 == 0 && k <= 4096) {
+        return None;
+    }
+    Some(if m >= 256 {
+        ("gemma4_gemm_s8_epi_f32_256x128", 256, CUSTOM_GEMM_SMEM)
+    } else {
+        ("gemma4_gemm_s8_epi_f32", 128, 0)
+    })
+}
+
+/// 청크 FFN 2패스 융합(`gemma4_gemm_gu_128x128` + `gemma4_gu_a8_fin`) 형상 계약: FITQ2·down rot_in 128·
+/// K2 레지스터 보관 상한(K_ffn ≤ 24576).
+fn custom_gu_ok(m: usize, k_ffn: usize, hidden: usize, rot: usize) -> bool {
+    custom_gemm_on() && m >= 128 && k_ffn % 128 == 0 && k_ffn <= 24576 && hidden % 64 == 0 && rot == 128
 }
 
 fn plan(x: usize, y: usize, block: u32) -> Gemma4LaunchPlan {
@@ -333,8 +355,13 @@ impl<'d> Gemma4GpuExec<'d> {
 
     /// 가중치를 공용 작업 공간에 s8로 풀고 에필로그 상수 (unit, corr)를 돌려준다.
     fn unpack_s8(&self, d: &FitqMatDesc) -> Result<(f32, f32), String> {
+        self.unpack_s8_to(d, self.batch.work.as_raw())
+    }
+
+    /// [`Self::unpack_s8`]를 임의 목적지(`n·k` B, 16 B 정렬)에 쓴다.
+    fn unpack_s8_to(&self, d: &FitqMatDesc, w: u64) -> Result<(f32, f32), String> {
         let (pf, _) = self.batch.pf.as_ref().ok_or("청크 비활성")?;
-        let (st, w, data) = (&self.stream, self.batch.work.as_raw(), d.data);
+        let (st, data) = (&self.stream, d.data);
         match d.kind {
             Gemma4LinearKind::Fitq2(code) => {
                 let (kernels, _) = self.fitq2.as_ref().ok_or("FITQ2 커널 누락")?;
@@ -397,14 +424,16 @@ impl<'d> Gemma4GpuExec<'d> {
         }
         let ni = n as i32;
         if let Some(p) = d.binding() {
-            if custom_gemm_ok(m, n, k) {
+            if let Some((name, bm, smem)) = custom_linear_kernel(m, n, k) {
                 // SM86 IMMA GEMM + 에필로그 융합(i32 중간 버퍼 없음, 출력 비트 동일). `HD_CUSTOM_GEMM=0`이면 cuBLAS 경로.
                 let (signs, mi, nu, ku) = (p.out_signs, m as u32, n as u32, k as u32);
                 let (code, unit_p, rot) = (p.code_id, p.unit, p.rot_out);
+                let mut lp = plan((n / 128) * m.div_ceil(bm), 1, 256);
+                lp.smem = smem;
                 unsafe {
                     self.kernels.launch(
-                        "gemma4_gemm_s8_epi_f32",
-                        plan((n / 128) * m.div_ceil(128), 1, 256),
+                        name,
+                        lp,
                         st,
                         &mut kargs![xq, w, y, sx, sq, sr, signs, mi, nu, ku, code, unit_p, rot],
                     )?;
@@ -516,6 +545,7 @@ impl<'d> Gemma4GpuExec<'d> {
     }
 
     /// 청크 Dense FFN 1-Pass: gate/up s32 GEMM → `gemma4_gu_a8`(역회전·GeGLU·down 회전·A8) → down GEMM.
+    /// FITQ2·down rot_in 128이면 2패스 융합(`gemma4_gemm_gu_128x128` → `gemma4_gu_a8_fin`, 출력 비트 동일)으로 대체한다.
     /// 조건 밖이면 `Ok(false)`로 기존 경로에 맡긴다. `pre`는 gate 입력 A8(잔차·norm 융합).
     pub(super) fn chunk_ffn(
         &self,
@@ -539,14 +569,42 @@ impl<'d> Gemma4GpuExec<'d> {
             Some(p) => p,
             None => self.row_a8(x, g.sign_in, g.rot_in, g.k, m)?,
         };
+        let (q, osx) = self.a8_ptrs();
+        let osq = osx + (m * 4) as u64;
+        let scale = 1.0f32 / (rot as f32).sqrt();
+        // 2패스 융합: h(f32)는 gate 자리(앞 m4·k·4 B), B_up(s8 k·g.k B)은 그 뒤 up 자리를 빌린다(추가 VRAM 0 B).
+        let fitq2 = matches!(g.kind, Gemma4LinearKind::Fitq2(_)) && matches!(u.kind, Gemma4LinearKind::Fitq2(_));
+        let up_cap = (self.scratch.gate_up.bytes as usize).saturating_sub(m4 * k * 4);
+        if fitq2
+            && custom_gu_ok(m, k, g.k, rot)
+            && g.k == u.k
+            && gu == self.scratch_ptr(self.scratch.gate_up)
+            && up_cap >= k * g.k
+        {
+            let (ug, cg) = self.unpack_s8(g)?;
+            let (uu, cu) = self.unpack_s8_to(u, up)?;
+            let (mi, nu, ku, ki) = (m as u32, k as u32, g.k as u32, k as i32);
+            let (sg, su, ds, rg, ru) = (g.out_signs, u.out_signs, dn.sign_in, g.s_row, u.s_row);
+            let mut lp = plan((k / 128) * m.div_ceil(128), 1, 256);
+            lp.smem = CUSTOM_GEMM_SMEM;
+            unsafe {
+                self.kernels.launch(
+                    "gemma4_gemm_gu_128x128",
+                    lp,
+                    st,
+                    &mut kargs![xq, w, up, gu, sx, sq, rg, ru, sg, su, ug, uu, cg, cu, ds, mi, nu, ku],
+                )?;
+                self.kernels.launch("gemma4_gu_a8_fin", plan(m, 1, 512), st, &mut kargs![gu, q, osx, osq, ki, scale])?;
+            }
+            self.chunk_linear_q(dn, (q, osx, osq), y, m)?;
+            return Ok(true);
+        }
         let (ug, cg) = self.unpack_s8(g)?;
         unsafe { cb.gemm_i8_nt(m4, k, g.k, xq, w, gu, st.handle())? };
         let (uu, cu) = self.unpack_s8(u)?;
         unsafe { cb.gemm_i8_nt(m4, k, u.k, xq, w, up, st.handle())? };
         // 출력 A8은 같은 버퍼에 덮어쓴다. 각 행 CTA가 자기 sx·sq를 먼저 읽고 마지막에 쓴다.
-        let (q, osx) = self.a8_ptrs();
-        let osq = osx + (m * 4) as u64;
-        let (ki, ri, scale) = (k as i32, rot as i32, 1.0f32 / (rot as f32).sqrt());
+        let (ki, ri) = (k as i32, rot as i32);
         let (sg, su, ds) = (g.out_signs, u.out_signs, dn.sign_in);
         let (rg, ru) = (g.s_row, u.s_row);
         unsafe {

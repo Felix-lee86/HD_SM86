@@ -800,6 +800,9 @@ impl<'d> Gemma4Kernels<'d> {
         params: &mut [*mut c_void],
     ) -> Result<(), String> {
         let f = self.function(name)?;
+        if plan.smem > 48 * 1024 {
+            f.set_max_dynamic_smem(plan.smem as i32).map_err(|e| format!("{name} 동적 smem {} B 설정 실패: {e}", plan.smem))?;
+        }
         f.launch_raw(
             plan.grid,
             [plan.block, 1, 1],
