@@ -1368,11 +1368,10 @@ impl<'d> Gemma4GpuExec<'d> {
         let sum = sx + (m * (d.gu_k / 128) * 4) as u64;
         fq.quant_a8_b128_f32(st, x, d.gu_sign_in, q, sx, sum, m as u32, d.gu_k as u32, 128)?;
         fq.g4_moe(st, d.gu, q, sx, sum, gu, d.gu_n as u32, d.gu_k as u32, ids, work, slots, group, false)?;
-        self.kernels.moe_gu_post(st, gu, ids, d.gu.out_signs, d.dn.sign_in, xdn, 0, 0,
+        self.kernels.moe_gu_post_fq2(st, gu, ids, d.gu.out_signs, d.dn.sign_in, xdn, q, sx,
             8, d.dn_k, d.gu_rot_out, d.dn_rot_in, m)?;
-        // xdn에는 전문가별 부호와 H64가 이미 적용됐다.
+        // gu_post_fq2가 down 입력 A8(블록64)과 스케일·합을 fitq2 레이아웃으로 직접 기록했다.
         let sum = sx + (slots * (d.dn_k / 64) * 4) as u64;
-        fq.quant_g4(st, xdn, 0, q, sx, sum, slots as u32, d.dn_k as u32, 1)?;
         fq.g4_moe(st, d.dn, q, sx, sum, dn, d.dn_n as u32, d.dn_k as u32, ids, work, slots, group, true)
     }
 

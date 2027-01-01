@@ -78,6 +78,7 @@ pub const SYM_GEMMA4_RHT_OUT_F32: &str = "gemma4_rht_out_f32";
 pub const SYM_GEMMA4_MOE_GU_POST_F32: &str = "gemma4_moe_gu_post_f32";
 pub const SYM_GEMMA4_MOE_DN_REDUCE_F32: &str = "gemma4_moe_dn_reduce_f32";
 pub const SYM_GEMMA4_MOE_GU_POST_R64_F32: &str = "gemma4_moe_gu_post_r64_f32";
+pub const SYM_GEMMA4_MOE_GU_POST_R64_FQ2_F32: &str = "gemma4_moe_gu_post_r64_fq2_f32";
 pub const SYM_GEMMA4_RESIDUAL_NORM_F32: &str = "gemma4_residual_norm_f32";
 pub const SYM_GEMMA4_MOE_PRE_F32: &str = "gemma4_moe_pre_f32";
 pub const SYM_GEMMA4_MOE_TAIL_F32: &str = "gemma4_moe_tail_f32";
@@ -91,7 +92,7 @@ pub const GEMMA4_A8_MAX_CHUNKS: usize = 384;
 pub const GEMMA4_MOE_MAX_TOP_K: usize = 8;
 
 /// Gemma 4 cubin 모듈 중 기본 디코드 경로 커널 심볼 목록(26개; 전체 172개는 모듈별 cubin에 있다).
-pub const GEMMA4_KERNEL_SYMBOLS: [&str; 26] = [
+pub const GEMMA4_KERNEL_SYMBOLS: [&str; 27] = [
     SYM_GEMMA4_RMSNORM_DIRECT_F32,
     SYM_GEMMA4_RMSNORM_RESIDUAL_SCALE_F32,
     SYM_GEMMA4_VEC_ADD_F32,
@@ -113,6 +114,7 @@ pub const GEMMA4_KERNEL_SYMBOLS: [&str; 26] = [
     SYM_GEMMA4_MOE_GU_POST_F32,
     SYM_GEMMA4_MOE_DN_REDUCE_F32,
     SYM_GEMMA4_MOE_GU_POST_R64_F32,
+    SYM_GEMMA4_MOE_GU_POST_R64_FQ2_F32,
     SYM_GEMMA4_RESIDUAL_NORM_F32,
     SYM_GEMMA4_MOE_PRE_F32,
     SYM_GEMMA4_MOE_TAIL_F32,
@@ -1850,6 +1852,42 @@ impl<'d> Gemma4Kernels<'d> {
         unsafe { self.launch(SYM_GEMMA4_MOE_GU_POST_F32, plan, stream, &mut p) }
     }
 
+    /// FITQ2 전용: gu_post r64 + down 입력 block-64 A8 양자화 융합(비트 동일).
+    /// `xs`는 fitq2 A8 메타 시작 주소로 `top_k*rows*(inter/64)` float 뒤에 int 합이 이어진다.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_gu_post_fq2(
+        &self,
+        stream: &CudaStream<'_>,
+        y_gu: u64,
+        ids: u64,
+        tb_gu_osign: u64,
+        tb_dn_sin: u64,
+        xdn: u64,
+        xq: u64,
+        xs: u64,
+        top_k: usize,
+        inter: usize,
+        rot_out: usize,
+        rot_in: usize,
+        rows: usize,
+    ) -> Result<(), String> {
+        let mut plan = plan_moe_gu_post_r64(top_k, inter, rot_out, rot_in)
+            .ok_or("moe_gu_post_fq2: rot64 형상 아님")?;
+        plan.grid[0] *= to_u32("rows", rows)?;
+        let top_k = top_k * rows;
+        check_f32_ptr("y_gu", y_gu)?;
+        check_i32_ptr("ids", ids)?;
+        check_device_ptr("tb_gu_osign", tb_gu_osign, 8)?;
+        check_device_ptr("tb_dn_sin", tb_dn_sin, 8)?;
+        check_device_ptr("xq", xq, 16)?;
+        check_device_ptr("xs", xs, 8)?;
+        let ii = to_i32("inter", inter)?;
+        let (so, si) = (1.0f32 / (rot_out as f32).sqrt(), 1.0f32 / (rot_in as f32).sqrt());
+        let tk = to_i32("top_k", top_k)?;
+        let mut p = kargs![y_gu, ids, tb_gu_osign, tb_dn_sin, xdn, xq, xs, ii, tk, so, si];
+        unsafe { self.launch(SYM_GEMMA4_MOE_GU_POST_R64_FQ2_F32, plan, stream, &mut p) }
+    }
+
     /// HD-P3-B M=1 packed GEMV(`qwen4_fitq_gemv_<tier>_w{nw}_m1`과 비트 동일, nw = [`packed_nw`]).
     /// cp.async 16B라 `streams`/`x`는 16B 정렬이어야 한다.
     #[allow(clippy::too_many_arguments)]
@@ -2853,6 +2891,7 @@ mod tests {
             "gemma4_moe_gu_post_f32",
             "gemma4_moe_dn_reduce_f32",
             "gemma4_moe_gu_post_r64_f32",
+            "gemma4_moe_gu_post_r64_fq2_f32",
             "gemma4_residual_norm_f32",
             "gemma4_moe_pre_f32",
             "gemma4_moe_tail_f32",

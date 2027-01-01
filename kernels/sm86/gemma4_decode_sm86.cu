@@ -805,6 +805,81 @@ gemma4_moe_gu_post_r64_f32(const float* __restrict__ y_gu, const int* __restrict
   }
 }
 
+// FITQ2 전용 gu_post r64: down 입력 A8(블록64)을 gu_post 안에서 직접 양자화해
+// 별도 fitq2_quant_g4(64블록) 런치와 xdn 전역 읽기·쓰기를 함께 제거한다.
+// xs는 fitq2 레이아웃(스케일 top_k*nchunk float 뒤에 합 int top_k*nchunk)이며 xdn은 쓰지 않는다.
+// 연산·반올림·부호·FWHT 단계는 기존 gu_post_r64 뒤 quant_g4와 동일해 비트 동일하다.
+extern "C" __global__ void __launch_bounds__(128)
+gemma4_moe_gu_post_r64_fq2_f32(const float* __restrict__ y_gu, const int* __restrict__ ids,
+                           const uint64_t* __restrict__ tb_gu_osign, const uint64_t* __restrict__ tb_dn_sin,
+                           float* __restrict__ xdn, int8_t* __restrict__ xq, float* __restrict__ xs, int inter,
+                           int top_k, float scale_out, float scale_in) {
+  (void)xdn;
+  const int nchunk = inter >> 6;
+  const int gw = blockIdx.x * 4 + (threadIdx.x >> 5);
+  if (gw >= top_k * nchunk) return;
+  const int lane = threadIdx.x & 31;
+  const int slot = gw / nchunk;
+  const int b = gw - slot * nchunk;
+  const int e = ids[slot];
+  const uint32_t* osg = reinterpret_cast<const uint32_t*>(tb_gu_osign[e]);
+  const uint32_t* isg = reinterpret_cast<const uint32_t*>(tb_dn_sin[e]);
+  const float* src = y_gu + (size_t)slot * (size_t)(2 * inter);
+  const int i0 = b * 64 + lane, i1 = i0 + 32;
+  float g0 = src[i0], g1 = src[i1];
+  float u0 = src[inter + i0], u1 = src[inter + i1];
+  g4_fwht64_warp(g0, g1, lane);
+  g4_fwht64_warp(u0, u1, lane);
+  g0 *= scale_out; g1 *= scale_out; u0 *= scale_out; u1 *= scale_out;
+  if (g4_sign_bit(osg, i0)) g0 = -g0;
+  if (g4_sign_bit(osg, i1)) g1 = -g1;
+  if (g4_sign_bit(osg, inter + i0)) u0 = -u0;
+  if (g4_sign_bit(osg, inter + i1)) u1 = -u1;
+  float a0 = g4_gelu_tanh(g0) * u0;
+  float a1 = g4_gelu_tanh(g1) * u1;
+  if (g4_sign_bit(isg, i0)) a0 = -a0;
+  if (g4_sign_bit(isg, i1)) a1 = -a1;
+  g4_fwht64_warp(a0, a1, lane);
+  const float v0 = a0 * scale_in, v1 = a1 * scale_in;
+  // 레인 (i0,i1) → 짝/홀(2lane,2lane+1) 재배치 후 fitq2 block-64 양자화와 같은 식으로 기록.
+  const int se = (2 * lane) & 31, so = (2 * lane + 1) & 31;
+  const float e0 = __shfl_sync(0xffffffffu, v0, se), e1 = __shfl_sync(0xffffffffu, v1, se);
+  const float o0 = __shfl_sync(0xffffffffu, v0, so), o1 = __shfl_sync(0xffffffffu, v1, so);
+  const float w0 = (lane < 16) ? e0 : e1;
+  const float w1 = (lane < 16) ? o0 : o1;
+  float peak = fmaxf(fabsf(w0), fabsf(w1));
+  peak = g4_warp_max(peak);
+  peak = fmaxf(peak, 1e-8f);
+  const float inv = __fdiv_rn(127.f, peak);
+  const int q0 = max(-127, min(127, __float2int_rn(w0 * inv)));
+  const int q1 = max(-127, min(127, __float2int_rn(w1 * inv)));
+  reinterpret_cast<char2*>(xq + (size_t)slot * inter + b * 64)[lane] = make_char2(q0, q1);
+  const int sum = __reduce_add_sync(0xffffffffu, q0 + q1);
+  if (lane == 0) {
+    const size_t idx = (size_t)slot * nchunk + b;
+    xs[idx] = __fdiv_rn(peak, 127.f);
+    reinterpret_cast<int*>(xs + (size_t)top_k * nchunk)[idx] = sum;
+  }
+}
+
+// 128점 FWHT(레인 l이 원소 4l..4l+3 보유). h=1,2는 레인 내부, h=4..64는 레인 xor 셔플.
+// g4_fwht_blocks / moe_dn_reduce의 h 오름차순과 같은 연산 순서여서 비트 동일하다.
+__device__ __forceinline__ float4 g4_fwht128_warp(float4 x, int lane) {
+  float a = x.x, b = x.y; x.x = a + b; x.y = a - b;
+  a = x.z; b = x.w; x.z = a + b; x.w = a - b;
+  a = x.x; b = x.z; x.x = a + b; x.z = a - b;
+  a = x.y; b = x.w; x.y = a + b; x.w = a - b;
+#pragma unroll
+  for (int d = 1; d < 32; d <<= 1) {
+    float y;
+    y = __shfl_xor_sync(0xffffffffu, x.x, d); x.x = (lane & d) ? y - x.x : x.x + y;
+    y = __shfl_xor_sync(0xffffffffu, x.y, d); x.y = (lane & d) ? y - x.y : x.y + y;
+    y = __shfl_xor_sync(0xffffffffu, x.z, d); x.z = (lane & d) ? y - x.z : x.z + y;
+    y = __shfl_xor_sync(0xffffffffu, x.w, d); x.w = (lane & d) ? y - x.w : x.w + y;
+  }
+  return x;
+}
+
 // down 슬롯 합산: y_dn[s][H](회전 기저, rot_out=128) → 슬롯별 S_out·H_128·scale → accum[H] = Σ_s w[s]·o_s
 // (s=0은 w·o, 이후 fmaf(w, o, acc) — moe_accum_slot 직렬 호출과 같은 순서). grid = H/128, block = 256(워프 = 슬롯).
 extern "C" __global__ void __launch_bounds__(256)
@@ -814,31 +889,23 @@ gemma4_moe_dn_reduce_f32(const float* __restrict__ y_dn, const int* __restrict__
   const int base = blockIdx.y * top_k;
   ids += base; topk_w += base;
   y_dn += (size_t)base * H; accum += (size_t)blockIdx.y * H;
-  __shared__ float part[8][128];
+  __shared__ __align__(16) float part[8][128];
   const int blk = blockIdx.x;
   const int slot = threadIdx.x >> 5;
   if (slot < top_k) {  // 워프 균일 가드
     const int e = ids[slot];
     const uint32_t* osg = reinterpret_cast<const uint32_t*>(tb_dn_osign[e]);
-    float* v = part[slot];
+    float4* v = reinterpret_cast<float4*>(part[slot]);
     const float* src = y_dn + (size_t)slot * (size_t)H + (size_t)blk * 128;
     const int lane = threadIdx.x & 31;
-    for (int i = lane; i < 128; i += 32) v[i] = src[i];
-    __syncwarp();
-    for (int h = 1; h < 128; h <<= 1) {
-      for (int p = lane; p < 64; p += 32) {
-        const int i = ((p & ~(h - 1)) << 1) | (p & (h - 1));
-        const float a = v[i];
-        const float b = v[i + h];
-        v[i] = a + b;
-        v[i + h] = a - b;
-      }
-      __syncwarp();
-    }
-    for (int i = lane; i < 128; i += 32) {
-      const float o = v[i] * scale;
-      v[i] = g4_sign_bit(osg, blk * 128 + i) ? -o : o;
-    }
+    float4 z = g4_fwht128_warp(*reinterpret_cast<const float4*>(src + 4 * lane), lane);
+    z.x *= scale; z.y *= scale; z.z *= scale; z.w *= scale;
+    const uint32_t nib = __ldg(osg + ((blk * 128 + 4 * lane) >> 5)) >> ((4 * lane) & 31);
+    if (nib & 1u) z.x = -z.x;
+    if (nib & 2u) z.y = -z.y;
+    if (nib & 4u) z.z = -z.z;
+    if (nib & 8u) z.w = -z.w;
+    v[lane] = z;
   }
   __syncthreads();
   if (threadIdx.x < 128) {
