@@ -444,12 +444,6 @@ impl<'d> Gemma4GpuExec<'d> {
             let acc = if m % 4 == 0 { y } else { dst };
             unsafe { cb.gemm_i8_nt(m.next_multiple_of(4), n, k, xq, w, acc, st.handle())?; }
             let (kernels, _) = self.fitq2.as_ref().ok_or("FITQ2 커널 누락")?;
-            if p.rot_out == 64 {
-                let mut raw = p;
-                raw.rot_out = 1;
-                kernels.i32_epilogue_f32(st, acc, sx, sq, &raw, dst, m as u32)?;
-                return self.kernels.rht_out(st, dst, d.out_signs, y, m, n, 64);
-            }
             return kernels.i32_epilogue_f32(st, acc, sx, sq, &p, y, m as u32);
         }
         if blocks == 1 && d.rot_out == 128 && m % 4 == 0 {

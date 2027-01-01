@@ -531,18 +531,15 @@ static void g4_input(Inputs& x, int m, int k, int rot, CUmodule pf=nullptr) {
     }
 }
 
-static void g4_dense(int code,int n,int k,int ri,int ro,CUmodule dec,CUmodule pf,cublasHandle_t cb) {
+static void g4_dense(int code,int n,int k,int ri,int ro,CUmodule pf,cublasHandle_t cb) {
     Weights w(code,n,k);
-    Kernel split("fitq2_g4_split_kernel"), rht("gemma4_rht_out_f32",dec);
+    Kernel split("fitq2_g4_split_kernel");
     Kernel epi("fitq2_i32_epilogue_f32_kernel");
-    Buffer<float> tmp(64*n),y(64*n);
+    Buffer<float> y(64*n);
     vector<float> ar;
     for (int m:{16,64}) {
         Inputs x(m,k,m==64 ? k : ri);
         g4_input(x,m,k,ri,m==64 ? pf : nullptr);
-        auto inverse=[&](int rows) {
-            rht(dim3(n/ro,rows),ro/2,ro*4,tmp.p,w.signs.p,y.p,n,ro,1.f/sqrtf(float(ro)));
-        };
         if (m==16) {
             int tiles=n/ro, splits=(126+tiles-1)/tiles;
             Buffer<float> part(m*n*splits);
@@ -566,9 +563,10 @@ static void g4_dense(int code,int n,int k,int ri,int ro,CUmodule dec,CUmodule pf
             int one=1,zero=0;
             CHECK(cublasGemmEx(cb,CUBLAS_OP_T,CUBLAS_OP_N,n,m,k,&one,weights.p,CUDA_R_8I,k,
                 x.da.p,CUDA_R_8I,k,&zero,acc.p,CUDA_R_32I,n,CUBLAS_COMPUTE_32I,CUBLAS_GEMM_DEFAULT)==CUBLAS_STATUS_SUCCESS);
-            epi(dim3((n+127)/128,m/16),128,0,acc.p,x.ds.p,x.dsum.p,w.rows.p,w.signs.p,
-                ro==64 ? tmp.p : y.p,m,n,code,w.unit,ro==64 ? 1 : ro);
-            if (ro==64) inverse(m);
+            // 실사용에서는 4행 배수일 때 누산 결과와 출력을 같은 버퍼에 둔다.
+            CUDA(cudaMemcpy(y.p,acc.p,m*n*4,cudaMemcpyDeviceToDevice));
+            epi(dim3((n+127)/128,m/16),128,0,y.p,x.ds.p,x.dsum.p,w.rows.p,w.signs.p,
+                y.p,m,n,code,w.unit,ro);
         }
         vector<double> ref(m*n);
         for (int i=0;i<m;++i) reference(w,x,i,ro,ref.data()+i*n);
@@ -639,23 +637,21 @@ int main(int argc,char** argv) {
     CUDA(cudaFree(nullptr));
     CHECK(cuModuleLoad(&module,"fitq2_sm86.cubin")==CUDA_SUCCESS);
     if (argc==2 && !strcmp(argv[1],"--g4")) {
-        CUmodule dec,pf,verify;
+        CUmodule pf,verify;
         CHECK(cuModuleLoad(&verify,"gemma4_verify_sm86.cubin")==CUDA_SUCCESS);
         cublasHandle_t cb;
-        CHECK(cuModuleLoad(&dec,"gemma4_decode_sm86.cubin")==CUDA_SUCCESS);
         CHECK(cuModuleLoad(&pf,"gemma4_prefill_sm86.cubin")==CUDA_SUCCESS);
         CHECK(cublasCreate(&cb)==CUBLAS_STATUS_SUCCESS);
         for (int code:{13,14,15}) {
-            g4_dense(code,2112,2816,128,64,dec,pf,cb);
-            g4_dense(code,2816,2112,64,128,dec,pf,cb);
+            g4_dense(code,2112,2816,128,64,pf,cb);
+            g4_dense(code,2816,2112,64,128,pf,cb);
         }
-        g4_dense(15,2048,2816,128,128,dec,pf,cb);
+        g4_dense(15,2048,2816,128,128,pf,cb);
         g4_experts(false,verify);
         g4_experts(true,verify);
         CHECK(cuModuleUnload(verify)==CUDA_SUCCESS);
         CHECK(cublasDestroy(cb)==CUBLAS_STATUS_SUCCESS);
         CHECK(cuModuleUnload(pf)==CUDA_SUCCESS);
-        CHECK(cuModuleUnload(dec)==CUDA_SUCCESS);
         puts("M=1/8/16 비트 동일, 프리필 M=64 CPU 대조 통과");
     } else if (argc==2 && !strcmp(argv[1],"--bench")) {
         puts("N K 코드 GEMV(µs GB/s) MMA(µs GB/s) 언팩(µs GB/s), 회전 없음, 가중치 바이트 기준(언팩은 출력 포함)");

@@ -776,7 +776,7 @@ impl<'d> Fitq2Kernels<'d> {
         self.launch(SYM_RHT_QUANT_ROW_BF16, cfg, stream, &mut params)
     }
 
-    /// 2c) 대형 프리필 cuBLAS INT8 결과 `c_i32 [M, N]` → FP32 `y [M, N]` (+`rot_out=128` 역-FHT).
+    /// 2c) 대형 프리필 cuBLAS INT8 결과 `c_i32 [M, N]` → FP32 `y [M, N]` (+64·128열 역-FHT).
     /// `c_i32 == y` 인플레이스 실행 안전.
     #[allow(clippy::too_many_arguments)]
     pub fn i32_epilogue_f32(
@@ -793,7 +793,13 @@ impl<'d> Fitq2Kernels<'d> {
             return Err("FITQ2 i32_epilogue_f32: 디바이스 포인터 0".into());
         }
         check_code_id(proj.code_id)?;
-        check_rot_out_and_n(proj.n, proj.rot_out)?;
+        if proj.rot_out == 64 {
+            if proj.n == 0 || proj.n % 64 != 0 {
+                return Err(format!("FITQ2 H64 출력 열 수 오류: {}", proj.n));
+            }
+        } else {
+            check_rot_out_and_n(proj.n, proj.rot_out)?;
+        }
         if m == 0 {
             return Err(format!("FITQ2 i32_epilogue_f32 차원 오류: M={m}, N={}", proj.n));
         }

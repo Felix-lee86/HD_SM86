@@ -28,19 +28,19 @@ FQ2_INLINE void butterfly(float& a, float& b) {
     b = x - b;
 }
 
-FQ2_INLINE float step(float x, int d) {
-    float y = __shfl_xor_sync(full, x, d);
+FQ2_INLINE float step(float x, int d, u32 mask = full) {
+    float y = __shfl_xor_sync(mask, x, d);
     return (threadIdx.x & d) ? y - x : x + y;
 }
 
 template<int LANES = 32>
-FQ2_INLINE float4 fht128(float4 x) {
+FQ2_INLINE float4 fht128(float4 x, u32 mask = full) {
     butterfly(x.x,x.y); butterfly(x.z,x.w);
     butterfly(x.x,x.z); butterfly(x.y,x.w);
 #pragma unroll
     for (int d = 1; d < LANES; d *= 2) {
-        x.x = step(x.x,d); x.y = step(x.y,d);
-        x.z = step(x.z,d); x.w = step(x.w,d);
+        x.x = step(x.x,d,mask); x.y = step(x.y,d,mask);
+        x.z = step(x.z,d,mask); x.w = step(x.w,d,mask);
     }
     return x;
 }
@@ -270,7 +270,7 @@ extern "C" __global__ void __launch_bounds__(256) fitq2_rht_quant_a8_row_bf16_ke
     }
 }
 
-// 대형 프리필 cuBLAS INT8 결과 c_i32 [M, N] → FITQ2 FP32 out [M, N] (+rot_out=128 역-FHT).
+// 대형 프리필 cuBLAS INT8 결과 c_i32 [M, N] → FITQ2 FP32 out [M, N] (+64·128열 역-FHT).
 // 워프 1개가 128열을 레지스터로 전부 읽은 뒤 변환·기록하므로 c_i32 == y 인플레이스 실행이 100% 안전하다.
 // grid(N/128, ceil(M/16), 1), block(128, 1, 1) — 워프당 4행 재사용으로 s_row 1회 로드.
 extern "C" __global__ void __launch_bounds__(128) fitq2_i32_epilogue_f32_kernel(
@@ -280,7 +280,7 @@ extern "C" __global__ void __launch_bounds__(128) fitq2_i32_epilogue_f32_kernel(
     using namespace fq2;
     u32 warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     u32 col = blockIdx.x * 128 + lane * 4;
-    if (col >= N) return; // 64열 꼬리는 역회전 없이 기록한다.
+    if (col >= N) return;
     float4 sr = *reinterpret_cast<const float4*>(rows + col);
     sr.x *= unit; sr.y *= unit; sr.z *= unit; sr.w *= unit;
     float centre = fq2_centre_s8(code_id);
@@ -301,6 +301,10 @@ extern "C" __global__ void __launch_bounds__(128) fitq2_i32_epilogue_f32_kernel(
         if (rot_out == 128) {
             v = signs4(fht128(v), out_signs, col);
             v.x *= norm128; v.y *= norm128; v.z *= norm128; v.w *= norm128;
+        } else if (rot_out == 64) {
+            // 2112열의 마지막 반 워프는 16개 레인만 셔플에 참여한다.
+            v = signs4(fht128<16>(v,0xffffu << (lane & 16)),out_signs,col);
+            v.x *= .125f; v.y *= .125f; v.z *= .125f; v.w *= .125f;
         }
         *reinterpret_cast<float4*>(y + idx) = v;
     }
