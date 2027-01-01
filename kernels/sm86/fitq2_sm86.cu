@@ -874,6 +874,71 @@ FQ2_INLINE void q4_mma_body(
         }
     }
 }
+namespace fq2 {
+FQ2_INLINE void cp16_cg(void* dst, const void* src) {
+    u32 d = __cvta_generic_to_shared(dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(d), "l"(src));
+}
+FQ2_INLINE void cp16_ca_z(void* dst, const void* src, u32 src_bytes) {
+    u32 d = __cvta_generic_to_shared(dst);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;" :: "r"(d), "l"(src), "r"(src_bytes));
+}
+FQ2_INLINE void cp_commit() { asm volatile("cp.async.commit_group;"); }
+template<int N> FQ2_INLINE void cp_wait() { asm volatile("cp.async.wait_group %0;" :: "n"(N)); }
+
+FQ2_INLINE u32 panel(u32 r, u32 k) { return r*8 + ((r&7)^k); }
+
+FQ2_INLINE uint4 matrix4(const uint4* p, u32 row, u32 col) {
+    u32 lane = threadIdx.x & 31;
+    u32 addr = __cvta_generic_to_shared(p+panel(row+(lane&15),col+(lane>>4)));
+    uint4 v;
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x),"=r"(v.y),"=r"(v.z),"=r"(v.w) : "r"(addr));
+    return v;
+}
+
+// 한 워프가 16개 출력 행의 K 패널 두 개를 번갈아 채운다.
+// 행을 따라 연속 복사하고 ldmatrix로 바로 MMA 순서에 맞춰 읽는다.
+template<int BLOCK>
+FQ2_INLINE float4 g4_plain(const void* weights, const int8_t* a, const float* sx,
+                           u32 K, u32 M, u32 r, u32 m, u32 s, u32 splits, uint4* buf) {
+    constexpr u32 P = BLOCK/16;
+    const u32 lane = threadIdx.x & 31, t = lane & 3, B = K/BLOCK;
+    const u32 lo = s*B/splits, hi = (s+1)*B/splits;
+    const uint4* w = static_cast<const uint4*>(weights) + size_t(r & ~15u)*(K/16);
+    auto issue = [&](u32 b, uint4* dst) {
+#pragma unroll
+        for (u32 i=lane; i<16*P; i+=32)
+            cp16_cg(dst+panel(i/P,i%P),w+(i/P)*(K/16)+b*P+i%P);
+        cp_commit();
+    };
+    const u32 x = min((m & ~7u)+lane/4,M-1);
+    float4 v = {};
+    issue(lo,buf);
+    for (u32 b=lo; b<hi; ++b) {
+        u32 slot = ((b-lo)&1)*128;
+        if (b+1<hi) issue(b+1,buf+128-slot);
+        else cp_commit();
+        float f = sx[min(m,M-1)*B+b], h = sx[min(m+1,M-1)*B+b];
+        const int* ax = reinterpret_cast<const int*>(a+x*K+b*BLOCK)+t;
+        cp_wait<1>();
+        __syncwarp();
+        int4 d = {};
+#pragma unroll
+        for (u32 k=0; k<P; k+=2) {
+            uint4 p = matrix4(buf+slot,0,k);
+            constexpr u32 mask = 0x80808080u;
+            p.x ^= mask; p.y ^= mask; p.z ^= mask; p.w ^= mask;
+            mma_raw(d,p,ax[k*4],ax[k*4+4]);
+        }
+        __syncwarp();
+        v.x = fmaf(f,float(d.x),v.x); v.z = fmaf(f,float(d.z),v.z);
+        v.y = fmaf(h,float(d.y),v.y); v.w = fmaf(h,float(d.w),v.w);
+    }
+    return v;
+}
+} // namespace fq2
+
 // 밀집은 CTA 간, 전문가는 CTA 안에서 K를 분할한다. M과 무관한 경계와 합산 순서다.
 template<int C>
 FQ2_INLINE float4 g4_slice(const void* w, const int8_t* a, const float* sx, const int* sum,
@@ -896,7 +961,13 @@ extern "C" __global__ void __launch_bounds__(256) fitq2_g4_split_kernel(
     u32 m0 = blockIdx.y*8, m = m0 + 2*(lane%4), r = warp*16 + lane/4;
     u32 s = blockIdx.z, S = gridDim.z;
     float4 v = {};
-    FQ2_DISPATCH(code,v = g4_slice,w,a,sx,sum,N,K,M,start+r,m,m0+lane/4,m,m+1,false,0,s,S);
+    __shared__ uint4 stages[8][256];
+    if (code == FQ2_CODE_PLAIN8) {
+        v = K % 128 ? g4_plain<64>(w,a,sx,K,M,start+r,m,s,S,stages[warp])
+                    : g4_plain<128>(w,a,sx,K,M,start+r,m,s,S,stages[warp]);
+    } else {
+        FQ2_DISPATCH(code,v = g4_slice,w,a,sx,sum,N,K,M,start+r,m,m0+lane/4,m,m+1,false,0,s,S);
+    }
     float* ws = part + blockIdx.x*S*M*width;
     float* p = ws + (s*M+m)*width+r;
     if (m < M) { p[0] = v.x; p[8] = v.z; }
@@ -1013,17 +1084,6 @@ FQ2_KG(8) FQ2_KG(9) FQ2_KG(10) FQ2_KG(11) FQ2_KG(12) FQ2_KG(13) FQ2_KG(14) FQ2_K
 #undef FQ2_KG
 
 namespace fq2 {
-FQ2_INLINE void cp16_cg(void* dst, const void* src) {
-    u32 d = __cvta_generic_to_shared(dst);
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(d), "l"(src));
-}
-FQ2_INLINE void cp16_ca_z(void* dst, const void* src, u32 src_bytes) {
-    u32 d = __cvta_generic_to_shared(dst);
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;" :: "r"(d), "l"(src), "r"(src_bytes));
-}
-FQ2_INLINE void cp_commit() { asm volatile("cp.async.commit_group;"); }
-template<int N> FQ2_INLINE void cp_wait() { asm volatile("cp.async.wait_group %0;" :: "n"(N)); }
-
 // m16_splitk 전용 고속 타일 디코드: C=9(fq3p5, S=6)와 C=11(fq4p5, S=10)을 3워드 로드+분기 0으로 가속.
 // (3.8bpw 416투영의 60% 차지. q4_grouped 등 다른 커널 레지스터 압력에는 영향 0.)
 template<int C>
@@ -1706,17 +1766,6 @@ extern "C" __global__ void __launch_bounds__(256, 2) fitq2_plain8_lmhead_m16_ker
 
 // 16바이트 단위 XOR 배치로 ldmatrix가 읽는 여덟 행의 뱅크를 분산한다.
 namespace fq2 {
-FQ2_INLINE u32 panel(u32 r, u32 k) { return r*8 + ((r&7)^k); }
-
-FQ2_INLINE uint4 matrix4(const uint4* p, u32 row, u32 col) {
-    u32 lane = threadIdx.x & 31;
-    u32 addr = __cvta_generic_to_shared(p+panel(row+(lane&15),col+(lane>>4)));
-    uint4 v;
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-        : "=r"(v.x),"=r"(v.y),"=r"(v.z),"=r"(v.w) : "r"(addr));
-    return v;
-}
-
 // 코덱별 분기는 CTA 전체에서 동일하므로 작업 공간을 하나만 할당한다.
 struct PrefillTile {
     uint4 buf[2048];
