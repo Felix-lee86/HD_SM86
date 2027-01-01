@@ -946,7 +946,7 @@ FQ2_INLINE float4 g4_pipe(const void* w, const int8_t* a, const float* sx, const
                           u32 s, u32 S, const u32* slots, uint4* buf) {
     constexpr u32 P = BLOCK/16, W = fq2_words(C);
     constexpr u32 WARPS = MOE && BLOCK==128 ? 2 : 4;
-    constexpr u32 ROW = WARPS*W/4, SIZE = P*ROW + (MOE ? 8*(P+1) : 0);
+    constexpr u32 ROW = WARPS*W/4, SIZE = P*ROW + (MOE ? 8*P : 0);
     constexpr float centre = fq2_centre_s8(C);
     const u32 lane = threadIdx.x & 31, warp = threadIdx.x/32, t = lane%4, g = lane/4;
     const u32 tid = threadIdx.x % (WARPS*32);
@@ -964,7 +964,7 @@ FQ2_INLINE float4 g4_pipe(const void* w, const int8_t* a, const float* sx, const
                 cp16_cg(dst+i,src+size_t(b*P+i/ROW)*(N/16)*W/4+i%ROW);
             if constexpr (MOE) {
                 if (tid < M*P)
-                    cp16_cg(dst+P*ROW+tid+tid/P,ax+b*BLOCK+(tid%P)*16);
+                    cp16_cg(dst+P*ROW+tid,ax+b*BLOCK+(tid%P)*16);
             }
         }
         cp_commit();
@@ -984,7 +984,7 @@ FQ2_INLINE float4 g4_pipe(const void* w, const int8_t* a, const float* sx, const
         issue(step+2,buf+(slot==0 ? 2*SIZE : slot-SIZE));
         const u32* panel_w = reinterpret_cast<const u32*>(buf+slot)+(warp%WARPS)*W;
         const uint4* panel_a = reinterpret_cast<const uint4*>(ax+b*BLOCK);
-        if constexpr (MOE) panel_a = buf+slot+P*ROW+min(g,M-1)*(P+1);
+        if constexpr (MOE) panel_a = buf+slot+P*ROW+min(g,M-1)*P;
         int4 d = {};
 #pragma unroll
         for (u32 k=t; k<P; k+=4) {
@@ -1110,12 +1110,13 @@ extern "C" __global__ void __launch_bounds__(128) fitq2_g4_moe_split_kernel(
     auto w = reinterpret_cast<const void*>(streams[e]);
     auto sr = reinterpret_cast<const float*>(rows[e]);
     float4 v = {};
-    __shared__ uint4 pipe[2*3*(8*24+8*9)];
+    __shared__ uint4 pipe[2*3*(8*24+8*8)];
     FQ2_DISPATCH(codes[e],v = g4_expert_tile,w,a,sx,sum,N,K,M,r,m,x,y0,y1,shift,tid/64,2u,slots,pipe);
     if (short_k) {
         if (m >= M) return;
     } else {
-        __shared__ float4 red[64];
+        __syncthreads();
+        auto red = reinterpret_cast<float4*>(pipe);
         if (tid >= 64) red[tid-64] = v;
         __syncthreads();
         if (tid >= 64 || m >= M) return;
