@@ -774,7 +774,8 @@ FQ2_INLINE void mma_raw(int4& d, uint4 w, int a0, int a1) {
 } // namespace fq2
 
 // 행 16개와 입력 최대 8개를 지정한 K 블록 순서로 누산한다.
-template<int C, int BLOCK>
+// K 블록 안의 타일 로드를 먼저 모두 발행해 메모리 지연을 언팩·MMA 뒤에 겹친다.
+template<int C, int BLOCK, bool BATCH = true>
 FQ2_INLINE float4 q4_dot(const void* streams, const int8_t* a, const float* scales, const int* sums,
                          u32 N, u32 K, u32 M, u32 r, u32 m, u32 xrow, u32 y0, u32 y1,
                          bool routed, u32 shift, u32 first, u32 end, u32 stride) {
@@ -782,14 +783,27 @@ FQ2_INLINE float4 q4_dot(const void* streams, const int8_t* a, const float* scal
     u32 t = threadIdx.x & 3;
     u32 B = K/BLOCK;
     constexpr float centre = fq2_centre_s8(C);
+    constexpr u32 J = BLOCK/32;
     float4 v = make_float4(0,0,0,0);
     for (u32 b = first; b < end; b += stride) {
         int4 d = make_int4(0,0,0,0);
+        if constexpr (BATCH) {
+            uint4 w[J];
+#pragma unroll
+            for (u32 j = 0; j < J; ++j)
+                w[j] = load_row_t<C>(streams,N,K,r + 8*(t & 1),b*BLOCK/16 + 2*j + (t >> 1));
+#pragma unroll
+            for (u32 j = 0; j < J; ++j) {
+                u32 k = b*BLOCK + 32*j;
+                mma(d,w[j],load_a(a,K,xrow,routed ? ~0u : M,k+4*t),load_a(a,K,xrow,routed ? ~0u : M,k+4*t+16));
+            }
+        } else {
 FQ2_UNROLL
-        for (u32 j = 0; j < BLOCK/32; ++j) {
-            u32 k = b*BLOCK + 32*j;
-            uint4 w = load_row_t<C>(streams,N,K,r + 8*(t & 1),k/16 + (t >> 1));
-            mma(d,w,load_a(a,K,xrow,routed ? ~0u : M,k+4*t),load_a(a,K,xrow,routed ? ~0u : M,k+4*t+16));
+            for (u32 j = 0; j < J; ++j) {
+                u32 k = b*BLOCK + 32*j;
+                uint4 w = load_row_t<C>(streams,N,K,r + 8*(t & 1),k/16 + (t >> 1));
+                mma(d,w,load_a(a,K,xrow,routed ? ~0u : M,k+4*t),load_a(a,K,xrow,routed ? ~0u : M,k+4*t+16));
+            }
         }
         size_t i = size_t(y0 >> shift)*B + b;
         size_t j = size_t(y1 >> shift)*B + b;
@@ -824,7 +838,7 @@ FQ2_INLINE void q4_mma_body(
     u32 xrow = slots ? (g < M ? slots[g] >> shift : 0) : m0+g;
     u32 y0 = slots ? (m < M ? slots[m] : 0) : m;
     u32 y1 = slots ? (m+1 < M ? slots[m+1] : 0) : m+1;
-    float4 v = q4_dot<C,BLOCK>(streams,a,scales,sums,N,K,M,r,m,xrow,y0,y1,slots != nullptr,
+    float4 v = q4_dot<C,BLOCK,false>(streams,a,scales,sums,N,K,M,r,m,xrow,y0,y1,slots != nullptr,
                                 shift,rotate ? 0 : warp,K/BLOCK,rotate ? 1 : 8);
     if (rot_out == 0) {
         size_t i = size_t(y0)*N+r, j = size_t(y1)*N+r;
