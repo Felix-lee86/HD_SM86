@@ -223,6 +223,11 @@ fn read_embed_raw(file: &mut (impl Read + Seek), t: &Gemma4EmbedTable, token: u3
     Ok(u16::from_le_bytes(s))
 }
 
+/// 커스텀 융합 GEMM(`gemma4_gemm_s8_epi_f32`) 사용 여부: `HD_CUSTOM_GEMM`(기본 0 = cuBLAS + 에필로그) + 형상 계약.
+fn custom_gemm_ok(m: usize, n: usize, k: usize) -> bool {
+    std::env::var("HD_CUSTOM_GEMM").as_deref() == Ok("1") && m >= 128 && n % 128 == 0 && k % 64 == 0
+}
+
 fn plan(x: usize, y: usize, block: u32) -> Gemma4LaunchPlan {
     Gemma4LaunchPlan {
         grid: [x as u32, y as u32, 1],
@@ -392,6 +397,20 @@ impl<'d> Gemma4GpuExec<'d> {
         }
         let ni = n as i32;
         if let Some(p) = d.binding() {
+            if custom_gemm_ok(m, n, k) {
+                // SM86 IMMA GEMM + 에필로그 융합(i32 중간 버퍼 없음, 출력 비트 동일). `HD_CUSTOM_GEMM=0`이면 cuBLAS 경로.
+                let (signs, mi, nu, ku) = (p.out_signs, m as u32, n as u32, k as u32);
+                let (code, unit_p, rot) = (p.code_id, p.unit, p.rot_out);
+                unsafe {
+                    self.kernels.launch(
+                        "gemma4_gemm_s8_epi_f32",
+                        plan((n / 128) * m.div_ceil(128), 1, 256),
+                        st,
+                        &mut kargs![xq, w, y, sx, sq, sr, signs, mi, nu, ku, code, unit_p, rot],
+                    )?;
+                }
+                return Ok(());
+            }
             // 4행 패딩이 있으면 임시 버퍼에서 실제 행만 내보낸다.
             let acc = if m % 4 == 0 { y } else { dst };
             unsafe { cb.gemm_i8_nt(m.next_multiple_of(4), n, k, xq, w, acc, st.handle())?; }

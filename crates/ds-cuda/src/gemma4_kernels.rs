@@ -19,7 +19,7 @@ use crate::qwen4_fitq_ref::FitqTier;
 
 /// Gemma 4 커널 cubin 모듈 stem(= `kernels/sm86/<stem>.cu`). `Gemma4Kernels::load()`가 전부 로드한다.
 /// 모듈 추가/삭제는 이 목록과 `kernels/sm86`의 `.cu` 파일만 맞추면 된다(커널 이름 라우팅은 자동).
-pub const GEMMA4_CUBIN_STEMS: [&str; 9] = [
+pub const GEMMA4_CUBIN_STEMS: [&str; 10] = [
     "gemma4_decode_sm86",
     "gemma4_pk_sm86",
     "gemma4_p8_sm86",
@@ -29,6 +29,7 @@ pub const GEMMA4_CUBIN_STEMS: [&str; 9] = [
     "gemma4_imma_sm86",
     "gemma4_dflash_sm86",
     "gemma4_sparse_dec_sm86",
+    "gemma4_gemm_sm86",
 ];
 /// SWA 어텐션 head_dim.
 pub const GEMMA4_HEAD_DIM_SWA: usize = 256;
@@ -3072,8 +3073,8 @@ mod tests {
         }
     }
 
-    /// 분할된 Gemma 4 CUDA 소스 전체(공용 헤더 + 모듈 9개) — 소스 계약 테스트용.
-    const GEMMA4_CUDA_SRC: [&str; 10] = [
+    /// 분할된 Gemma 4 CUDA 소스 전체(공용 헤더 + 모듈 10개) — 소스 계약 테스트용.
+    const GEMMA4_CUDA_SRC: [&str; 11] = [
         include_str!("../../../kernels/sm86/gemma4_common.cuh"),
         include_str!("../../../kernels/sm86/gemma4_decode_sm86.cu"),
         include_str!("../../../kernels/sm86/gemma4_pk_sm86.cu"),
@@ -3084,6 +3085,7 @@ mod tests {
         include_str!("../../../kernels/sm86/gemma4_imma_sm86.cu"),
         include_str!("../../../kernels/sm86/gemma4_dflash_sm86.cu"),
         include_str!("../../../kernels/sm86/gemma4_sparse_dec_sm86.cu"),
+        include_str!("../../../kernels/sm86/gemma4_gemm_sm86.cu"),
     ];
 
     /// `GEMMA4_CUBIN_STEMS` ↔ `kernels/sm86/gemma4_*_sm86.cu` 1:1(누락·고아·구 모놀리스 없음).
