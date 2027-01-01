@@ -937,19 +937,109 @@ FQ2_INLINE float4 g4_plain(const void* weights, const int8_t* a, const float* sx
     }
     return v;
 }
+// 압축 타일 두 개 이상을 묶으면 6·10·14워드 타일도 16바이트 경계에 맞는다.
+// 한 K 조각의 W와 경로별 A를 함께 옮긴다. 이전 단의 소비와 현재 단의 도착을
+// 한 배리어로 확인한 뒤 세 번째 단을 채운다.
+template<int C, int BLOCK, bool MOE>
+FQ2_INLINE float4 g4_pipe(const void* w, const int8_t* a, const float* sx, const int* sums,
+                          u32 N, u32 K, u32 M, u32 r, u32 m, u32 y0, u32 y1, u32 shift,
+                          u32 s, u32 S, const u32* slots, uint4* buf) {
+    constexpr u32 P = BLOCK/16, W = fq2_words(C);
+    constexpr u32 WARPS = MOE && BLOCK==128 ? 2 : 4;
+    constexpr u32 ROW = WARPS*W/4, SIZE = P*ROW + (MOE ? 8*(P+1) : 0);
+    constexpr float centre = fq2_centre_s8(C);
+    const u32 lane = threadIdx.x & 31, warp = threadIdx.x/32, t = lane%4, g = lane/4;
+    const u32 tid = threadIdx.x % (WARPS*32);
+    const u32 B = K/BLOCK, lo = s*B/S, hi = (s+1)*B/S;
+    const uint4* src = static_cast<const uint4*>(w) + (r/(16*WARPS))*ROW;
+    const u32 x = MOE ? (slots ? slots[min(tid/P,M-1)] : y0) >> shift : min((m&~7u)+g,M-1);
+    const int8_t* ax = a+x*K;
+    buf += (warp/WARPS)*3*SIZE;
+    const u32 count = MOE && BLOCK==128 ? (B+1)/2 : hi-lo;
+    auto issue = [&](u32 step, uint4* dst) {
+        if (step < count) {
+            u32 b = lo+step;
+#pragma unroll
+            for (u32 i=tid; i<P*ROW; i+=32*WARPS)
+                cp16_cg(dst+i,src+size_t(b*P+i/ROW)*(N/16)*W/4+i%ROW);
+            if constexpr (MOE) {
+                if (tid < M*P)
+                    cp16_cg(dst+P*ROW+tid+tid/P,ax+b*BLOCK+(tid%P)*16);
+            }
+        }
+        cp_commit();
+    };
+    issue(0,buf);
+    issue(1,buf+SIZE);
+    float4 v = {}, first = {};
+    u32 slot = 0;
+#pragma unroll 1
+    for (u32 step=0; step<count; ++step) {
+        u32 b = lo+step;
+        u32 i = (y0>>shift)*B+b, j = (y1>>shift)*B+b;
+        float f = sx[i], h = sx[j];
+        int u = sums[i], z = sums[j];
+        cp_wait<1>();
+        __syncthreads();
+        issue(step+2,buf+(slot==0 ? 2*SIZE : slot-SIZE));
+        const u32* panel_w = reinterpret_cast<const u32*>(buf+slot)+(warp%WARPS)*W;
+        const uint4* panel_a = reinterpret_cast<const uint4*>(ax+b*BLOCK);
+        if constexpr (MOE) panel_a = buf+slot+P*ROW+min(g,M-1)*(P+1);
+        int4 d = {};
+#pragma unroll
+        for (u32 k=t; k<P; k+=4) {
+            const u32* p = panel_w+k*ROW*4;
+            uint4 l = tile_row<C>(p,g), h8 = tile_row<C>(p,g+8);
+            uint4 x4 = panel_a[k];
+            mma_raw(d,make_uint4(l.x,h8.x,l.y,h8.y),x4.x,x4.y);
+            mma_raw(d,make_uint4(l.z,h8.z,l.w,h8.w),x4.z,x4.w);
+        }
+        if (b < hi) {
+            v.x = accumulate(v.x,d.x,f,centre,u); v.z = accumulate(v.z,d.z,f,centre,u);
+            v.y = accumulate(v.y,d.y,h,centre,z); v.w = accumulate(v.w,d.w,h,centre,z);
+        }
+        if constexpr (MOE && BLOCK==64) {
+            if (b+1==B/2) { first=v; v={}; }
+        }
+        slot = slot==2*SIZE ? 0 : slot+SIZE;
+    }
+    if constexpr (MOE && BLOCK==64)
+        return make_float4(first.x+v.x,first.y+v.y,first.z+v.z,first.w+v.w);
+    return v;
+}
 } // namespace fq2
 
 // 밀집은 CTA 간, 전문가는 CTA 안에서 K를 분할한다. M과 무관한 경계와 합산 순서다.
-template<int C>
+template<int C, bool MOE>
 FQ2_INLINE float4 g4_slice(const void* w, const int8_t* a, const float* sx, const int* sum,
                            u32 N, u32 K, u32 M, u32 r, u32 m, u32 x, u32 y0, u32 y1,
-                           bool routed, u32 shift, u32 s, u32 S) {
-    u32 B = K % 128 ? K/64 : K/128;
-    u32 lo = s*B/S, hi = (s+1)*B/S;
-    if (K % 128)
-        return q4_dot<C,64>(w,a,sx,sum,N,K,M,r,m,x,y0,y1,routed,shift,lo,hi,1);
-    return q4_dot<C,128>(w,a,sx,sum,N,K,M,r,m,x,y0,y1,routed,shift,lo,hi,1);
+                           u32 shift, u32 s, u32 S, const u32* slots, uint4* buf) {
+    using namespace fq2;
+    if constexpr (C == FQ2_CODE_PLAIN8) {
+        if constexpr (!MOE) {
+            uint4* panel_w = buf+(threadIdx.x/32)*256;
+            return K % 128 ? g4_plain<64>(w,a,sx,K,M,r,m,s,S,panel_w)
+                           : g4_plain<128>(w,a,sx,K,M,r,m,s,S,panel_w);
+        }
+        if (K % 128) {
+            u32 B = K/64;
+            float4 v = q4_dot<C,64>(w,a,sx,sum,N,K,M,r,m,x,y0,y1,true,shift,0,B/2,1);
+            float4 b = q4_dot<C,64>(w,a,sx,sum,N,K,M,r,m,x,y0,y1,true,shift,B/2,B,1);
+            return make_float4(v.x+b.x,v.y+b.y,v.z+b.z,v.w+b.w);
+        }
+        u32 B = K/128;
+        return q4_dot<C,128>(w,a,sx,sum,N,K,M,r,m,x,y0,y1,true,shift,s*B/S,(s+1)*B/S,1);
+    } else {
+        if (K % 128)
+            return g4_pipe<C,64,MOE>(w,a,sx,sum,N,K,M,r,m,y0,y1,shift,MOE ? 0 : s,MOE ? 1 : S,slots,buf);
+        return g4_pipe<C,128,MOE>(w,a,sx,sum,N,K,M,r,m,y0,y1,shift,s,S,slots,buf);
+    }
 }
+
+template<int C, typename... Args>
+FQ2_INLINE float4 g4_dense_tile(Args... args) { return g4_slice<C,false>(args...); }
+template<int C, typename... Args>
+FQ2_INLINE float4 g4_expert_tile(Args... args) { return g4_slice<C,true>(args...); }
 
 extern "C" __global__ void __launch_bounds__(256) fitq2_g4_split_kernel(
     const int8_t* a, const float* sx, const int* sum, float* y, u32 N, u32 K, u32 M,
@@ -961,13 +1051,8 @@ extern "C" __global__ void __launch_bounds__(256) fitq2_g4_split_kernel(
     u32 m0 = blockIdx.y*8, m = m0 + 2*(lane%4), r = warp*16 + lane/4;
     u32 s = blockIdx.z, S = gridDim.z;
     float4 v = {};
-    __shared__ uint4 stages[8][256];
-    if (code == FQ2_CODE_PLAIN8) {
-        v = K % 128 ? g4_plain<64>(w,a,sx,K,M,start+r,m,s,S,stages[warp])
-                    : g4_plain<128>(w,a,sx,K,M,start+r,m,s,S,stages[warp]);
-    } else {
-        FQ2_DISPATCH(code,v = g4_slice,w,a,sx,sum,N,K,M,start+r,m,m0+lane/4,m,m+1,false,0,s,S);
-    }
+    __shared__ uint4 stages[2*3*8*48];
+    FQ2_DISPATCH(code,v = g4_dense_tile,w,a,sx,sum,N,K,M,start+r,m,m0+lane/4,min(m,M-1),min(m+1,M-1),0u,s,S,nullptr,stages);
     float* ws = part + blockIdx.x*S*M*width;
     float* p = ws + (s*M+m)*width+r;
     if (m < M) { p[0] = v.x; p[8] = v.z; }
@@ -987,6 +1072,7 @@ extern "C" __global__ void __launch_bounds__(256) fitq2_g4_split_kernel(
     for (u32 i=m0+warp*(128/width); i<min(M,m0+8); i+=8) {
         u32 row = i + lane*4/width;
         float4 z = {};
+#pragma unroll 4
         for (u32 h=0; h<S; ++h) {
             float4 u = __ldcg(reinterpret_cast<const float4*>(ws+(h*M+min(row,M-1))*width+col));
             z.x += u.x; z.y += u.y; z.z += u.z; z.w += u.w;
@@ -1000,15 +1086,6 @@ extern "C" __global__ void __launch_bounds__(256) fitq2_g4_split_kernel(
         }
         if (row < M) *reinterpret_cast<float4*>(y+size_t(row)*N+start+col) = z;
     }
-}
-
-template<int C>
-FQ2_INLINE float4 g4_down(const void* w, const int8_t* a, const float* sx, const int* sum,
-                          u32 N, u32 K, u32 M, u32 r, u32 m, u32 x, u32 y0, u32 y1, u32 shift) {
-    u32 B = K/64;
-    float4 v = q4_dot<C,64>(w,a,sx,sum,N,K,M,r,m,x,y0,y1,true,shift,0,B/2,1);
-    float4 b = q4_dot<C,64>(w,a,sx,sum,N,K,M,r,m,x,y0,y1,true,shift,B/2,B,1);
-    return make_float4(v.x+b.x,v.y+b.y,v.z+b.z,v.w+b.w);
 }
 
 // gemma4_moe_group의 고유 전문가별 슬롯 목록을 8행씩 처리한다. AR도 같은 두 조각으로 누산한다.
@@ -1033,11 +1110,11 @@ extern "C" __global__ void __launch_bounds__(128) fitq2_g4_moe_split_kernel(
     auto w = reinterpret_cast<const void*>(streams[e]);
     auto sr = reinterpret_cast<const float*>(rows[e]);
     float4 v = {};
+    __shared__ uint4 pipe[2*3*(8*24+8*9)];
+    FQ2_DISPATCH(codes[e],v = g4_expert_tile,w,a,sx,sum,N,K,M,r,m,x,y0,y1,shift,tid/64,2u,slots,pipe);
     if (short_k) {
-        FQ2_DISPATCH(codes[e],v = g4_down,w,a,sx,sum,N,K,M,r,m,x,y0,y1,shift);
         if (m >= M) return;
     } else {
-        FQ2_DISPATCH(codes[e],v = g4_slice,w,a,sx,sum,N,K,M,r,m,x,y0,y1,true,shift,tid/64,2);
         __shared__ float4 red[64];
         if (tid >= 64) red[tid-64] = v;
         __syncthreads();
