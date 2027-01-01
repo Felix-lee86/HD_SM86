@@ -619,7 +619,7 @@ static void g4_experts(bool down,CUmodule verify) {
                a.p,r.p,c.p,u.p,wl.p,count.p,order.p,down ? 0 : 3);
         } else {
             if (m>1) group(1,128,0,id.p,m,8,grp.p,grp.p+128,grp.p+256,grp.p+256+128*16);
-            moe(dim3(n/32,m*8,(m+7)/8),128,0,x.da.p,x.ds.p,x.dsum.p,y.p,n,k,
+            moe(dim3(n/(down ? 64 : 32),m*8,(m+7)/8),128,0,x.da.p,x.ds.p,x.dsum.p,y.p,n,k,
                 a.p,r.p,c.p,u.p,id.p,m>1 ? grp.p : nullptr,down ? 0 : 3);
         }
         auto got=y.get(m*8*n);

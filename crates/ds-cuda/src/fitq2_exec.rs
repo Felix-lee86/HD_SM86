@@ -661,9 +661,10 @@ impl<'d> Fitq2Kernels<'d> {
                 q, sx, sum, y, n, k, weights, rows, codes, units, wl, count, sorted, shift
             ]);
         }
+        let width = if k % 128 != 0 { 64 } else { 32 };
         let chunks = if group == 0 { 1 } else { slots.div_ceil(64) as u32 };
         let cfg = Fitq2LaunchConfig {
-            grid: [n / 32, slots as u32, chunks], block: [128, 1, 1], shared_mem_bytes: 0,
+            grid: [n / width, slots as u32, chunks], block: [128, 1, 1], shared_mem_bytes: 0,
         };
         self.launch("fitq2_g4_moe_split_kernel", cfg, st, &mut crate::gemma4_kernels::kargs![
             q, sx, sum, y, n, k, weights, rows, codes, units, ids, group, shift

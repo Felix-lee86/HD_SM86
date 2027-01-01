@@ -913,6 +913,15 @@ extern "C" __global__ void __launch_bounds__(256) fitq2_g4_split_kernel(
     }
 }
 
+template<int C>
+FQ2_INLINE float4 g4_down(const void* w, const int8_t* a, const float* sx, const int* sum,
+                          u32 N, u32 K, u32 M, u32 r, u32 m, u32 x, u32 y0, u32 y1, u32 shift) {
+    u32 B = K/64;
+    float4 v = q4_dot<C,64>(w,a,sx,sum,N,K,M,r,m,x,y0,y1,true,shift,0,B/2,1);
+    float4 b = q4_dot<C,64>(w,a,sx,sum,N,K,M,r,m,x,y0,y1,true,shift,B/2,B,1);
+    return make_float4(v.x+b.x,v.y+b.y,v.z+b.z,v.w+b.w);
+}
+
 // gemma4_moe_group의 고유 전문가별 슬롯 목록을 8행씩 처리한다. AR도 같은 두 조각으로 누산한다.
 extern "C" __global__ void __launch_bounds__(128) fitq2_g4_moe_split_kernel(
     const int8_t* a, const float* sx, const int* sum, float* y, u32 N, u32 K,
@@ -926,22 +935,31 @@ extern "C" __global__ void __launch_bounds__(128) fitq2_g4_moe_split_kernel(
     u32 M = min(cnt-first,8u), e = group ? group[z] : ids[z];
     const u32* slots = group ? group+256+z*16+first : nullptr;
     u32 tid = threadIdx.x, g = (tid%32)/4, m = 2*(tid%4);
+    // 704열은 11블록뿐이므로 같은 워프 안에서 두 조각을 합산한다.
+    bool short_k = K % 128 != 0;
     u32 r = blockIdx.x*32+(tid/32%2)*16+g;
+    if (short_k) r = blockIdx.x*64+tid/32*16+g;
     u32 x = (slots ? slots[min(g,M-1)] : z) >> shift;
     u32 y0 = slots ? slots[min(m,M-1)] : z, y1 = slots ? slots[min(m+1,M-1)] : z;
     auto w = reinterpret_cast<const void*>(streams[e]);
     auto sr = reinterpret_cast<const float*>(rows[e]);
     float4 v = {};
-    FQ2_DISPATCH(codes[e],v = g4_slice,w,a,sx,sum,N,K,M,r,m,x,y0,y1,true,shift,tid/64,2);
-    __shared__ float4 red[64];
-    if (tid >= 64) red[tid-64] = v;
-    __syncthreads();
-    if (tid >= 64 || m >= M) return;
-    float4 b = red[tid];
+    if (short_k) {
+        FQ2_DISPATCH(codes[e],v = g4_down,w,a,sx,sum,N,K,M,r,m,x,y0,y1,shift);
+        if (m >= M) return;
+    } else {
+        FQ2_DISPATCH(codes[e],v = g4_slice,w,a,sx,sum,N,K,M,r,m,x,y0,y1,true,shift,tid/64,2);
+        __shared__ float4 red[64];
+        if (tid >= 64) red[tid-64] = v;
+        __syncthreads();
+        if (tid >= 64 || m >= M) return;
+        float4 b = red[tid];
+        v = make_float4(v.x+b.x,v.y+b.y,v.z+b.z,v.w+b.w);
+    }
     float f = sr[r]*units[e], h = sr[r+8]*units[e];
-    y[y0*N+r] = (v.x+b.x)*f; y[y0*N+r+8] = (v.z+b.z)*h;
+    y[y0*N+r] = v.x*f; y[y0*N+r+8] = v.z*h;
     if (m+1 < M) {
-        y[y1*N+r] = (v.y+b.y)*f; y[y1*N+r+8] = (v.w+b.w)*h;
+        y[y1*N+r] = v.y*f; y[y1*N+r+8] = v.w*h;
     }
 }
 
@@ -1719,22 +1737,31 @@ FQ2_INLINE void prefill(const void* weights, const float* rows, const u32* signs
             offset[tid] = centre*float(sums[xs*B+b]);
         }
         const uint4* ax = reinterpret_cast<const uint4*>(a)+P*b+(kb%P);
-        if (kb < P) {
-            buf[1024+panel(token,kb)] = ax[x0*P*B];
-            buf[1024+panel(token+32,kb)] = ax[x1*P*B];
-        }
-#pragma unroll 1
-        for (u32 l=0; l<P/2; ++l) {
-            if constexpr (C >= 0) {
+        if constexpr (C >= 0) {
+            if (kb < P) {
+                cp16_cg(buf+1024+panel(token,kb),ax+x0*P*B);
+                cp16_cg(buf+1024+panel(token+32,kb),ax+x1*P*B);
+            }
+            cp_commit();
+#pragma unroll 2
+            for (u32 l=0; l<P/2; ++l) {
                 u32 r = C == FQ2_CODE_PLAIN8 ? tid/P + (256/P)*l : tid%128;
                 u32 k = C == FQ2_CODE_PLAIN8 ? tid%P : tid/128+2*l;
                 buf[panel(r,k)] = load_row_t<C>(weights,N,K,n0+r,b*P+k);
-            } else if (Grouped) {
-                u32 r = tid%128, k = tid/128+2*l;
-                buf[panel(r,k)] = load_row(weights,N,K,n0+r,b*P+k,code);
-            } else {
-                u32 r = token+32*l;
-                buf[panel(r,kb)] = static_cast<const uint4*>(weights)[((n0+r)*B+b)*8+kb];
+            }
+            cp_wait<0>();
+        } else {
+            buf[1024+panel(token,kb)] = ax[x0*8*B];
+            buf[1024+panel(token+32,kb)] = ax[x1*8*B];
+#pragma unroll 1
+            for (u32 l=0; l<4; ++l) {
+                if (Grouped) {
+                    u32 r = tid%128, k = tid/128+2*l;
+                    buf[panel(r,k)] = load_row(weights,N,K,n0+r,b*8+k,code);
+                } else {
+                    u32 r = token+32*l;
+                    buf[panel(r,kb)] = static_cast<const uint4*>(weights)[((n0+r)*B+b)*8+kb];
+                }
             }
         }
         __syncthreads();
