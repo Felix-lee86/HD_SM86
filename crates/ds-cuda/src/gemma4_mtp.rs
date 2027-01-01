@@ -61,6 +61,7 @@ fn check_config(v: &Value, target_h: usize) -> R<Shape> {
     }
     let (want_arch, want_mt, want_text) = match backbone {
         5376 => ("Gemma4AssistantForCausalLM", "gemma4_assistant", "gemma4_text"),
+        2816 => ("Gemma4AssistantForCausalLM", "gemma4_assistant", "gemma4_text"),
         3840 => (
             "Gemma4UnifiedAssistantForCausalLM",
             "gemma4_unified_assistant",
@@ -534,6 +535,21 @@ mod tests {
         })
     }
 
+    fn cfg_26b() -> Value {
+        json!({
+            "architectures": ["Gemma4AssistantForCausalLM"], "model_type": "gemma4_assistant",
+            "backbone_hidden_size": 2816, "tie_word_embeddings": true, "use_ordered_embeddings": false,
+            "text_config": {
+                "model_type": "gemma4_text",
+                "hidden_size": 1024, "intermediate_size": 8192, "num_hidden_layers": 4, "num_attention_heads": 16,
+                "num_key_value_heads": 8, "num_global_key_value_heads": 2,
+                "head_dim": 256, "global_head_dim": 512, "vocab_size": 262144, "hidden_activation": "gelu_pytorch_tanh",
+                "rms_norm_eps": 1e-6,
+                "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"]
+            }
+        })
+    }
+
     fn cfg_12b() -> Value {
         json!({
             "architectures": ["Gemma4UnifiedAssistantForCausalLM"], "model_type": "gemma4_unified_assistant",
@@ -560,6 +576,16 @@ mod tests {
         v = cfg();
         v["text_config"]["layer_types"][3] = json!("sliding_attention");
         assert!(check_config(&v, 5376).is_err());
+    }
+
+    #[test]
+    fn accepts_official_26b_assistant() {
+        let sh = check_config(&cfg_26b(), 2816).unwrap();
+        assert_eq!((sh.backbone, sh.heads, sh.swa, sh.global), (2816, 16, (256, 8), (512, 2)));
+        assert!(check_config(&cfg_26b(), 5376).is_err());
+        let mut v = cfg_26b();
+        v["architectures"][0] = json!("Gemma4UnifiedAssistantForCausalLM");
+        assert!(check_config(&v, 2816).is_err());
     }
 
     #[test]

@@ -50,7 +50,7 @@ impl PfAttnCfg {
         let alpha = var("HD_SPARSE_ALPHA").and_then(|v| v.parse::<f32>().ok())
             .filter(|a| a.is_finite() && (0.0..=4.0).contains(a)).unwrap_or(0.25);
         let (sink_tiles, local) = (num("HD_SPARSE_SINK", 128).div_ceil(32), num("HD_SPARSE_LOCAL", 1024));
-        let topk_tiles = num("HD_SPARSE_TOPK", 2048).div_ceil(32).max(1);
+        let topk_tiles = num("HD_SPARSE_TOPK", 4096).div_ceil(32).max(1);
         Self {
             exact,
             one: !exact && !off("HD_PF_1PASS"),
@@ -60,8 +60,8 @@ impl PfAttnCfg {
             sink_tiles,
             local,
             topk_tiles,
-            sample: num("HD_SPARSE_SAMPLE", 64).clamp(1, 512),
-            tail: num("HD_SPARSE_TAIL", 256),
+            sample: num("HD_SPARSE_SAMPLE", 512).clamp(1, 512),
+            tail: num("HD_SPARSE_TAIL", 4096),
             alpha,
         }
     }
@@ -247,7 +247,7 @@ fn custom_linear_kernel(m: usize, n: usize, k: usize) -> Option<(&'static str, u
 /// 청크 FFN 2패스 융합(`gemma4_gemm_gu_128x128` + `gemma4_gu_a8_fin`) 형상 계약: FITQ2·down rot_in 128·
 /// K2 레지스터 보관 상한(K_ffn ≤ 24576).
 fn custom_gu_ok(m: usize, k_ffn: usize, hidden: usize, rot: usize) -> bool {
-    custom_gemm_on() && m >= 128 && k_ffn % 128 == 0 && k_ffn <= 24576 && hidden % 64 == 0 && rot == 128
+    custom_gemm_on() && m >= 128 && m % 128 == 0 && k_ffn % 128 == 0 && k_ffn <= 24576 && hidden % 64 == 0 && rot == 128
 }
 
 fn plan(x: usize, y: usize, block: u32) -> Gemma4LaunchPlan {
