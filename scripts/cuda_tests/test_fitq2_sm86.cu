@@ -596,11 +596,14 @@ static void g4_experts(bool down,CUmodule verify) {
         codes.push_back(e);
         int start=sorted.size();
         for (int i=slots-1;i>=0;--i) if (ids[i]==u32(e)) sorted.push_back(i);
-        jobs.push_back(make_int4(e,start,int(sorted.size())-start,0));
+        // 같은 코덱에서 작은 묶음과 큰 묶음을 모두 대조한다.
+        int tail=1+e%8;
+        jobs.push_back(make_int4(e,start,tail,0));
+        jobs.push_back(make_int4(e,start+tail,int(sorted.size())-start-tail,0));
     }
     Buffer<uint64_t> a(addr),r(rows);
     Buffer<float> u(units),y(slots*n);
-    Buffer<u32> c(codes),id(ids),order(sorted),count(vector<u32>{16});
+    Buffer<u32> c(codes),id(ids),order(sorted),count(vector<u32>{u32(jobs.size())});
     Buffer<int4> wl(jobs);
     int input_rows=down ? slots : 64;
     Inputs x(input_rows,k,down ? 64 : 128);
@@ -612,7 +615,7 @@ static void g4_experts(bool down,CUmodule verify) {
     for (int m:{1,8,16,64}) {
         CUDA(cudaMemset(y.p,0xff,m*8*n*4));
         if (m==64) {
-            pf(dim3(n/128,17),256,0,x.da.p,x.ds.p,x.dsum.p,y.p,n,k,
+            pf(dim3(n/128,jobs.size()+1),256,0,x.da.p,x.ds.p,x.dsum.p,y.p,n,k,
                a.p,r.p,c.p,u.p,wl.p,count.p,order.p,down ? 0 : 3);
         } else {
             if (m>1) group(1,128,0,id.p,m,8,grp.p,grp.p+128,grp.p+256,grp.p+256+128*16);
