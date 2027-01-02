@@ -610,16 +610,25 @@ impl Gemma4GpuRuntime {
         self.hi_water = HI_WATER_POISON;
         let mut hi = floor;
         let t_pf = Instant::now();
+        // 이미지 요청은 마지막 프롬프트 토큰의 로짓을 항상 1행 디코드 커널로 계산한다.
+        // 콜드 프리필(청크 GEMM/IMMA)과 Prefix KV 재사용(1행)이 서로 다른 커널로 마지막 토큰을
+        // 계산하면 1 ULP 차이로 greedy 경계가 갈라진다(#813). 마지막 토큰을 양쪽 모두
+        // `forward_token`으로 통일하면 캐시 히트(1토큰 재계산)와 100% 비트 동일해진다.
+        let split_last = should_split_image_last_token(has_images, ids.len(), &cur_spans);
+        let prefill_end = if split_last { ids.len() - 1 } else { ids.len() };
+        let prefill_slice = if lcp < prefill_end { &ids[lcp..prefill_end] } else { &ids[0..0] };
         // 타깃은 공통 접두를 재사용하되 두 드래프터 모두 이번 요청의 탭 구간만 읽는다.
-        let tap_from = ids.len().saturating_sub(self.tap_rows).max(lcp);
+        let tap_from = ids.len().saturating_sub(self.tap_rows).max(lcp).min(prefill_end);
         let pf = {
             let Self { exec, drafter, tap_layers, .. } = self;
             match (use_spec, drafter.as_mut()) {
                 (true, Some(dr)) => {
                     dr.reset();
-                    let r = if has_images {
+                    let r = if prefill_slice.is_empty() {
+                        Ok((Some(Vec::new()), prefill_end))
+                    } else if has_images {
                         exec.prefill_mm_cancellable(
-                            &ids[lcp..],
+                            prefill_slice,
                             lcp,
                             &embed_spans,
                             Some((tap_layers.as_slice(), tap_from)),
@@ -628,7 +637,7 @@ impl Gemma4GpuRuntime {
                         )
                     } else {
                         exec.prefill_cancellable(
-                            &ids[lcp..],
+                            prefill_slice,
                             lcp,
                             Some((tap_layers.as_slice(), tap_from)),
                             &is_cancelled,
@@ -639,9 +648,11 @@ impl Gemma4GpuRuntime {
                     r
                 }
                 _ => {
-                    if has_images {
+                    if prefill_slice.is_empty() {
+                        Ok((Some(Vec::new()), prefill_end))
+                    } else if has_images {
                         exec.prefill_mm_cancellable(
-                            &ids[lcp..],
+                            prefill_slice,
                             lcp,
                             &embed_spans,
                             None,
@@ -649,7 +660,7 @@ impl Gemma4GpuRuntime {
                             |_, _, _| Ok(()),
                         )
                     } else {
-                        exec.prefill_cancellable(&ids[lcp..], lcp, None, &is_cancelled, |_, _, _| Ok(()))
+                        exec.prefill_cancellable(prefill_slice, lcp, None, &is_cancelled, |_, _, _| Ok(()))
                     }
                 }
             }
@@ -657,7 +668,7 @@ impl Gemma4GpuRuntime {
         let logits = match pf {
             Ok((Some(l), _)) => l,
             Ok((None, done)) => {
-                let done = done.clamp(lcp, ids.len());
+                let done = done.clamp(lcp, prefill_end);
                 self.kv_tokens.extend_from_slice(&ids[lcp..done]);
                 if has_images {
                     for s in &cur_spans {
@@ -675,6 +686,48 @@ impl Gemma4GpuRuntime {
                 self.hi_water = 0;
                 return Err(gpu(format!("Gemma-4 프리필 실패: {e}")));
             }
+        };
+        let logits = if split_last {
+            if is_cancelled() {
+                self.kv_tokens.extend_from_slice(&ids[lcp..prefill_end]);
+                if has_images {
+                    for s in &cur_spans {
+                        if s.start >= lcp && s.start.saturating_add(s.len) <= prefill_end {
+                            self.kv_image_spans.push(*s);
+                        }
+                    }
+                }
+                self.hi_water = hi.max(prefill_end);
+                return Err(EngineError::Cancelled);
+            }
+            let last_pos = ids.len() - 1;
+            let last_logits = match self.exec.forward_token(ids[last_pos], last_pos, true) {
+                Ok(Some(l)) => l,
+                Ok(None) => {
+                    self.kv_tokens.clear();
+                    self.kv_image_spans.clear();
+                    self.hi_water = 0;
+                    return Err(gpu("Gemma-4 마지막 토큰 로짓 누락"));
+                }
+                Err(e) => {
+                    self.kv_tokens.clear();
+                    self.kv_image_spans.clear();
+                    self.hi_water = 0;
+                    return Err(gpu(format!("Gemma-4 마지막 토큰 디코드 실패: {e}")));
+                }
+            };
+            // MTP 드래프터는 마지막 프롬프트 토큰의 마지막 층 잔차를 탭 버퍼 0행에서 읽는다.
+            if self.tap_rows == 1 && self.tap_layers.len() == 1 {
+                if let Err(e) = self.exec.store_last_hidden_to_taps() {
+                    self.kv_tokens.clear();
+                    self.kv_image_spans.clear();
+                    self.hi_water = 0;
+                    return Err(gpu(format!("Gemma-4 MTP 탭 저장 실패: {e}")));
+                }
+            }
+            last_logits
+        } else {
+            logits
         };
         self.kv_tokens.extend_from_slice(&ids[lcp..]);
         if has_images {
@@ -938,8 +991,18 @@ impl DecodeState {
     }
 }
 
+/// 이미지 스팬을 자르지 않으면서 마지막 토큰만 별도 디코드 경로로 계산할 수 있는지.
+fn should_split_image_last_token(has_images: bool, total: usize, spans: &[ImageSpanKey]) -> bool {
+    has_images
+        && total >= 2
+        && spans
+            .iter()
+            .all(|s| s.start.saturating_add(s.len) <= total - 1)
+}
+
 #[cfg(test)]
 mod mm_cache_tests {
+    use super::should_split_image_last_token;
     use ds_core::vision_cache::{
         clamp_lcp_for_images, image_embed_key, ImageSpanKey, VISION_MODEL_GEMMA4,
     };
@@ -969,5 +1032,17 @@ mod mm_cache_tests {
         // [A]→[A,B]: B 이전까지는 부분 프리픽스 재사용, B가 장부에 없으면 B 시작에서 절단.
         assert_eq!(clamp_lcp_for_images(250, &stored, &current), 250);
         assert_eq!(clamp_lcp_for_images(400, &stored, &current), 300);
+    }
+
+    #[test]
+    fn vision_last_token_split_keeps_image_spans_intact() {
+        let key = image_embed_key(VISION_MODEL_GEMMA4, 48, 48, &[1, 2, 3]);
+        // 이미지 스팬이 마지막 토큰 전에 끝나면(예: eoi+템플릿 꼬리) 마지막 토큰만 분리 계산.
+        let spans = vec![ImageSpanKey { start: 12, len: 70, key }];
+        assert!(should_split_image_last_token(true, 100, &spans));
+        // 마지막 토큰이 이미지 스팬에 속하거나 스팬을 가르면 분리하지 않는다.
+        assert!(!should_split_image_last_token(true, 82, &spans));
+        assert!(!should_split_image_last_token(true, 1, &spans));
+        assert!(!should_split_image_last_token(false, 100, &[]));
     }
 }

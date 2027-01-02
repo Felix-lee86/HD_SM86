@@ -22,6 +22,7 @@ use crate::cubin_registry::{embedded_cubin, validate_cubin};
 use crate::cublas_bf16::CublasBf16;
 use crate::driver::{CudaDriver, CudaStream, DeviceBuf, CU_STREAM_NON_BLOCKING};
 use crate::gemma4_kernels::kargs;
+use crate::ops_ref::{bf16_to_f32, f32_to_bf16_rne};
 
 /// Gemma-4 비전 cubin stem.
 pub const GEMMA4_VISION_STEM: &str = "gemma4_vision_sm86";
@@ -35,6 +36,17 @@ pub const G4V_POOL: usize = 3;
 pub const G4V_POS_SIZE: usize = 10240;
 pub const G4V_EPS: f32 = 1e-6;
 pub const G4V_ROPE_THETA: f64 = 100.0;
+
+/// Gemma-4 12B Unified Vision(`gemma4_unified_vision`, encoder-free) 상수.
+pub const G4U_PATCH: usize = 48;
+pub const G4U_PATCH_DIM: usize = G4U_PATCH * G4U_PATCH * 3; // 6912
+pub const G4U_MM_DIM: usize = 3840;
+pub const G4U_TEXT_HIDDEN: usize = 3840;
+pub const G4U_POS_SIZE: usize = 1120;
+/// `nn.LayerNorm` 기본값(PyTorch): `patch_ln1/patch_ln2/pos_norm`에 사용.
+pub const G4U_LN_EPS: f32 = 1e-5;
+/// `Gemma4UnifiedRMSNorm(with_scale=False)`의 `rms_norm_eps`.
+pub const G4U_RMS_EPS: f32 = 1e-6;
 
 /// ViT 어텐션 커널 선택(`DS_VISION_ATTN_MODE=fp16|scalar`, 기본 fp16).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,10 +75,19 @@ pub fn gemma4_vision_attn_mode() -> Gemma4VisionAttnMode {
     parse_gemma4_vision_attn_mode(std::env::var("DS_VISION_ATTN_MODE").ok().as_deref())
 }
 
+/// `vision.safetensors` 헤더로 자동 판별하는 비전 인코더 종류.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gemma4VisionKind {
+    /// 26B-A4B / 31B: 27층 SigLIP형 ViT + pooler + embed_vision.
+    Vit27L,
+    /// 12B Unified: 10텐서 encoder-free patch embedder + embedding_projection.
+    Unified12B,
+}
+
 /// ViT 인코딩 결과.
 #[derive(Clone, Debug)]
 pub struct Gemma4VisionOutput {
-    /// Standardize 후 vision_tower 출력 `[n_soft, 1152]`.
+    /// ViT27L: standardize 후 `[n_soft, 1152]`; Unified12B: pos_norm 후 `[n_soft, 3840]`.
     pub vision_tower_out: Vec<f32>,
     /// 임베딩 프로젝션 후 `[n_soft, text_hidden]`.
     pub embed_vision_out: Vec<f32>,
@@ -76,12 +97,128 @@ pub struct Gemma4VisionOutput {
     pub attn_mode: &'static str,
 }
 
-/// Zero-VRAM Gemma-4 ViT 실행기(호스트 RAM 가중치 보유, GPU 상주 0 B).
+/// Zero-VRAM Gemma-4 비전 실행기(호스트 RAM 가중치 보유, GPU 상주 0 B).
 pub struct Gemma4VisionEncoder {
     data: Vec<u8>,
     spans: HashMap<String, (usize, usize)>,
     text_hidden: usize,
     depth: usize,
+    kind: Gemma4VisionKind,
+}
+
+fn bf16_bytes_to_f32(bytes: &[u8]) -> Result<Vec<f32>, String> {
+    if bytes.len() % 2 != 0 {
+        return Err(format!("BF16 바이트 길이 홀수: {}", bytes.len()));
+    }
+    Ok(bytes
+        .chunks_exact(2)
+        .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+        .collect())
+}
+
+fn f32_to_bf16_bytes(values: &[f32], dst: &mut [u8]) -> Result<(), String> {
+    if dst.len() != values.len() * 2 {
+        return Err("BF16 출력 버퍼 길이 불일치".into());
+    }
+    for (i, &v) in values.iter().enumerate() {
+        let b = f32_to_bf16_rne(v).to_le_bytes();
+        dst[2 * i] = b[0];
+        dst[2 * i + 1] = b[1];
+    }
+    Ok(())
+}
+
+/// PyTorch `nn.LayerNorm` FP32 row(편향 분산, eps).
+fn layer_norm_row_f32(x: &[f32], w: &[f32], b: &[f32], eps: f32, out: &mut [f32]) {
+    let n = x.len();
+    let mean = x.iter().sum::<f32>() / n as f32;
+    let var = x.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / n as f32;
+    let inv = 1.0f32 / (var + eps).sqrt();
+    for i in 0..n {
+        out[i] = (x[i] - mean) * inv * w[i] + b[i];
+    }
+}
+
+/// `Gemma4UnifiedRMSNorm(with_scale=False)` FP32 row.
+fn rms_norm_noscale_row_f32(x: &[f32], eps: f32, out: &mut [f32]) {
+    let n = x.len();
+    let ms = x.iter().map(|&v| v * v).sum::<f32>() / n as f32;
+    let inv = 1.0f32 / (ms + eps).sqrt();
+    for i in 0..n {
+        out[i] = x[i] * inv;
+    }
+}
+
+/// 12B Unified 멀티모달 임베딩 출력용 3×3 교사 패치 병합.
+/// `patches [S16,768]`(패치 내부 `[ph,pw,c]`)와 `(x,y)` 좌표 → `[S48,6912]`(48×48×3) + 병합 좌표.
+fn merge_3x3_to_unified(
+    patches: &[f32],
+    pos_xy: &[(i32, i32)],
+) -> Result<(Vec<f32>, Vec<(i32, i32)>), String> {
+    if pos_xy.is_empty() || patches.len() != pos_xy.len() * 768 {
+        return Err(format!(
+            "패치 길이 불일치: {} != {}×768",
+            patches.len(),
+            pos_xy.len()
+        ));
+    }
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    for &(x, y) in pos_xy {
+        if x < 0 || y < 0 {
+            return Err(format!("음수 패치 좌표({x},{y})는 지원하지 않습니다"));
+        }
+        max_x = max_x.max(x as usize);
+        max_y = max_y.max(y as usize);
+    }
+    let cols = (max_x + 1) / 3;
+    let rows = (max_y + 1) / 3;
+    if cols == 0
+        || rows == 0
+        || (max_x + 1) % 3 != 0
+        || (max_y + 1) % 3 != 0
+        || pos_xy.len() != cols * rows * 9
+    {
+        return Err(format!(
+            "3×3 병합 격자가 직사각형이 아닙니다: max=({max_x},{max_y}) n={}",
+            pos_xy.len()
+        ));
+    }
+    let n_soft = cols * rows;
+    let mut merged = vec![0.0f32; n_soft * G4U_PATCH_DIM];
+    let mut seen = vec![false; n_soft * 9];
+    let mut merged_pos = Vec::with_capacity(n_soft);
+    for my in 0..rows {
+        for mx in 0..cols {
+            merged_pos.push((mx as i32, my as i32));
+        }
+    }
+    for (i, &(x, y)) in pos_xy.iter().enumerate() {
+        let (x, y) = (x as usize, y as usize);
+        let (mx, my) = (x / 3, y / 3);
+        let cell = my * cols + mx;
+        let slot = cell * 9 + (y % 3) * 3 + (x % 3);
+        if seen[slot] {
+            return Err(format!("중복 패치 좌표({x},{y})"));
+        }
+        seen[slot] = true;
+        let src_patch = &patches[i * 768..(i + 1) * 768];
+        let dst_patch = &mut merged[cell * G4U_PATCH_DIM..(cell + 1) * G4U_PATCH_DIM];
+        let (rx, ry) = (x % 3, y % 3);
+        for py in 0..16usize {
+            for px in 0..16usize {
+                let s = (py * 16 + px) * 3;
+                let dr = ry * 16 + py;
+                let dc = rx * 16 + px;
+                let d = (dr * G4U_PATCH + dc) * 3;
+                dst_patch[d..d + 3].copy_from_slice(&src_patch[s..s + 3]);
+            }
+        }
+    }
+    if seen.iter().any(|&v| !v) {
+        return Err("3×3 병합에 누락된 교사 패치가 있습니다".into());
+    }
+    Ok((merged, merged_pos))
 }
 
 fn div_up(a: usize, b: usize) -> usize {
@@ -224,65 +361,101 @@ impl Gemma4VisionEncoder {
             }
             spans.insert(k.clone(), (header_end + s, e - s));
         }
-        let emb = spans
-            .get("model.embed_vision.embedding_projection.weight")
-            .ok_or_else(|| "embedding_projection.weight 누락".to_string())?;
-        if emb.1 % (G4V_HIDDEN * 2) != 0 {
-            return Err(format!(
-                "embedding_projection.weight 크기({})가 1152*b2의 배수가 아닙니다",
-                emb.1
-            ));
-        }
-        let text_hidden = emb.1 / (G4V_HIDDEN * 2);
+        let is_unified = spans.contains_key("model.vision_embedder.patch_dense.weight")
+            || spans.contains_key("model.vision_embedder.patch_ln1.weight");
+        let (kind, text_hidden, depth) = if is_unified {
+            (Gemma4VisionKind::Unified12B, G4U_TEXT_HIDDEN, 0)
+        } else {
+            let emb = spans
+                .get("model.embed_vision.embedding_projection.weight")
+                .ok_or_else(|| "embedding_projection.weight 누락".to_string())?;
+            if emb.1 % (G4V_HIDDEN * 2) != 0 {
+                return Err(format!(
+                    "embedding_projection.weight 크기({})가 1152*b2의 배수가 아닙니다",
+                    emb.1
+                ));
+            }
+            (Gemma4VisionKind::Vit27L, emb.1 / (G4V_HIDDEN * 2), G4V_DEPTH)
+        };
         let enc = Self {
             data,
             spans,
             text_hidden,
-            depth: G4V_DEPTH,
+            depth,
+            kind,
         };
         enc.validate_tensors()?;
         Ok(Some(enc))
     }
 
     fn validate_tensors(&self) -> Result<(), String> {
-        let need = |name: String, elems: usize| -> Result<(), String> {
+        let need = |name: &str, elems: usize| -> Result<(), String> {
             let (_, len) = self
                 .spans
-                .get(&name)
+                .get(name)
                 .ok_or_else(|| format!("vision.safetensors 텐서 누락: {name}"))?;
             if *len != elems * 2 {
                 return Err(format!("{name}: 크기 {} != {} (BF16)", *len, elems * 2));
             }
             Ok(())
         };
-        need("model.vision_tower.patch_embedder.input_proj.weight".into(), G4V_HIDDEN * 768)?;
-        need(
-            "model.vision_tower.patch_embedder.position_embedding_table".into(),
-            2 * G4V_POS_SIZE * G4V_HIDDEN,
-        )?;
-        need("model.vision_tower.std_bias".into(), G4V_HIDDEN)?;
-        need("model.vision_tower.std_scale".into(), G4V_HIDDEN)?;
-        need(
-            "model.embed_vision.embedding_projection.weight".into(),
-            self.text_hidden * G4V_HIDDEN,
-        )?;
-        for l in 0..self.depth {
-            let p = format!("model.vision_tower.encoder.layers.{l}");
-            need(format!("{p}.input_layernorm.weight"), G4V_HIDDEN)?;
-            need(format!("{p}.post_attention_layernorm.weight"), G4V_HIDDEN)?;
-            need(format!("{p}.pre_feedforward_layernorm.weight"), G4V_HIDDEN)?;
-            need(format!("{p}.post_feedforward_layernorm.weight"), G4V_HIDDEN)?;
-            need(format!("{p}.self_attn.q_norm.weight"), G4V_HD)?;
-            need(format!("{p}.self_attn.k_norm.weight"), G4V_HD)?;
-            need(format!("{p}.self_attn.q_proj.linear.weight"), G4V_HIDDEN * G4V_HIDDEN)?;
-            need(format!("{p}.self_attn.k_proj.linear.weight"), G4V_HIDDEN * G4V_HIDDEN)?;
-            need(format!("{p}.self_attn.v_proj.linear.weight"), G4V_HIDDEN * G4V_HIDDEN)?;
-            need(format!("{p}.self_attn.o_proj.linear.weight"), G4V_HIDDEN * G4V_HIDDEN)?;
-            need(format!("{p}.mlp.gate_proj.linear.weight"), G4V_INTER * G4V_HIDDEN)?;
-            need(format!("{p}.mlp.up_proj.linear.weight"), G4V_INTER * G4V_HIDDEN)?;
-            need(format!("{p}.mlp.down_proj.linear.weight"), G4V_HIDDEN * G4V_INTER)?;
+        match self.kind {
+            Gemma4VisionKind::Vit27L => {
+                need("model.vision_tower.patch_embedder.input_proj.weight", G4V_HIDDEN * 768)?;
+                need(
+                    "model.vision_tower.patch_embedder.position_embedding_table",
+                    2 * G4V_POS_SIZE * G4V_HIDDEN,
+                )?;
+                need("model.vision_tower.std_bias", G4V_HIDDEN)?;
+                need("model.vision_tower.std_scale", G4V_HIDDEN)?;
+                need(
+                    "model.embed_vision.embedding_projection.weight",
+                    self.text_hidden * G4V_HIDDEN,
+                )?;
+                for l in 0..self.depth {
+                    let p = format!("model.vision_tower.encoder.layers.{l}");
+                    need(&format!("{p}.input_layernorm.weight"), G4V_HIDDEN)?;
+                    need(&format!("{p}.post_attention_layernorm.weight"), G4V_HIDDEN)?;
+                    need(&format!("{p}.pre_feedforward_layernorm.weight"), G4V_HIDDEN)?;
+                    need(&format!("{p}.post_feedforward_layernorm.weight"), G4V_HIDDEN)?;
+                    need(&format!("{p}.self_attn.q_norm.weight"), G4V_HD)?;
+                    need(&format!("{p}.self_attn.k_norm.weight"), G4V_HD)?;
+                    need(&format!("{p}.self_attn.q_proj.linear.weight"), G4V_HIDDEN * G4V_HIDDEN)?;
+                    need(&format!("{p}.self_attn.k_proj.linear.weight"), G4V_HIDDEN * G4V_HIDDEN)?;
+                    need(&format!("{p}.self_attn.v_proj.linear.weight"), G4V_HIDDEN * G4V_HIDDEN)?;
+                    need(&format!("{p}.self_attn.o_proj.linear.weight"), G4V_HIDDEN * G4V_HIDDEN)?;
+                    need(&format!("{p}.mlp.gate_proj.linear.weight"), G4V_INTER * G4V_HIDDEN)?;
+                    need(&format!("{p}.mlp.up_proj.linear.weight"), G4V_INTER * G4V_HIDDEN)?;
+                    need(&format!("{p}.mlp.down_proj.linear.weight"), G4V_HIDDEN * G4V_INTER)?;
+                }
+            }
+            Gemma4VisionKind::Unified12B => {
+                need("model.vision_embedder.patch_ln1.weight", G4U_PATCH_DIM)?;
+                need("model.vision_embedder.patch_ln1.bias", G4U_PATCH_DIM)?;
+                need(
+                    "model.vision_embedder.patch_dense.weight",
+                    G4U_MM_DIM * G4U_PATCH_DIM,
+                )?;
+                need("model.vision_embedder.patch_dense.bias", G4U_MM_DIM)?;
+                need("model.vision_embedder.patch_ln2.weight", G4U_MM_DIM)?;
+                need("model.vision_embedder.patch_ln2.bias", G4U_MM_DIM)?;
+                need(
+                    "model.vision_embedder.pos_embedding",
+                    G4U_POS_SIZE * 2 * G4U_MM_DIM,
+                )?;
+                need("model.vision_embedder.pos_norm.weight", G4U_MM_DIM)?;
+                need("model.vision_embedder.pos_norm.bias", G4U_MM_DIM)?;
+                need(
+                    "model.embed_vision.embedding_projection.weight",
+                    self.text_hidden * G4U_MM_DIM,
+                )?;
+            }
         }
         Ok(())
+    }
+
+    pub fn kind(&self) -> Gemma4VisionKind {
+        self.kind
     }
 
     pub fn text_hidden(&self) -> usize {
@@ -310,16 +483,50 @@ impl Gemma4VisionEncoder {
         rgb_h: usize,
         rgb_f32_0_255: &[f32],
     ) -> Result<Gemma4VisionOutput, String> {
-        if rgb_w == 0 || rgb_h == 0 || rgb_w % G4V_PATCH != 0 || rgb_h % G4V_PATCH != 0 {
-            return Err(format!(
-                "RGB 크기는 16의 배수여야 합니다: {rgb_w}x{rgb_h}"
-            ));
+        if rgb_w == 0 || rgb_h == 0 {
+            return Err("RGB 크기가 0입니다".into());
         }
         if rgb_f32_0_255.len() != rgb_w * rgb_h * 3 {
             return Err(format!(
                 "RGB 길이 불일치: {} != {}",
                 rgb_f32_0_255.len(),
                 rgb_w * rgb_h * 3
+            ));
+        }
+        if self.kind == Gemma4VisionKind::Unified12B {
+            if rgb_w % G4U_PATCH != 0 || rgb_h % G4U_PATCH != 0 {
+                return Err(format!(
+                    "RGB 크기는 48의 배수여야 합니다: {rgb_w}x{rgb_h}"
+                ));
+            }
+            let gw = rgb_w / G4U_PATCH;
+            let gh = rgb_h / G4U_PATCH;
+            let s = gw * gh;
+            let mut patches = vec![0.0f32; s * G4U_PATCH_DIM];
+            let mut pos_xy = Vec::with_capacity(s);
+            for gy in 0..gh {
+                for gx in 0..gw {
+                    let pidx = gy * gw + gx;
+                    let dst = &mut patches[pidx * G4U_PATCH_DIM..(pidx + 1) * G4U_PATCH_DIM];
+                    for py in 0..G4U_PATCH {
+                        let y = gy * G4U_PATCH + py;
+                        for px in 0..G4U_PATCH {
+                            let x = gx * G4U_PATCH + px;
+                            let src = (y * rgb_w + x) * 3;
+                            let o = (py * G4U_PATCH + px) * 3;
+                            dst[o] = rgb_f32_0_255[src] / 255.0;
+                            dst[o + 1] = rgb_f32_0_255[src + 1] / 255.0;
+                            dst[o + 2] = rgb_f32_0_255[src + 2] / 255.0;
+                        }
+                    }
+                    pos_xy.push((gx as i32, gy as i32));
+                }
+            }
+            return self.encode_unified_patches_f32(ctx, cublas, &patches, &pos_xy);
+        }
+        if rgb_w % G4V_PATCH != 0 || rgb_h % G4V_PATCH != 0 {
+            return Err(format!(
+                "RGB 크기는 16의 배수여야 합니다: {rgb_w}x{rgb_h}"
             ));
         }
         let gw = rgb_w / G4V_PATCH;
@@ -356,6 +563,10 @@ impl Gemma4VisionEncoder {
         patches_0_1: &[f32],
         pos_xy: &[(i32, i32)],
     ) -> Result<Gemma4VisionOutput, String> {
+        if self.kind == Gemma4VisionKind::Unified12B {
+            let (merged, merged_pos) = merge_3x3_to_unified(patches_0_1, pos_xy)?;
+            return self.encode_unified_patches_f32(ctx, cublas, &merged, &merged_pos);
+        }
         let s = pos_xy.len();
         if s == 0 || patches_0_1.len() != s * 768 {
             return Err(format!(
@@ -773,6 +984,157 @@ impl Gemma4VisionEncoder {
             attn_mode: mode.as_str(),
         })
     }
+
+    /// 12B Unified(patch `[S,6912]`, 위치 `(x,y)`)의 encoder-free 비전 임베딩.
+    /// 공식 `Gemma4UnifiedVisionEmbedder`와 동일: LN1→Dense→LN2→+pos[x,0]+pos[y,1]→LN→RMSNorm→Linear.
+    fn encode_unified_patches_f32(
+        &self,
+        ctx: &CudaDriver,
+        cublas: &CublasBf16,
+        patches_0_1: &[f32],
+        pos_xy: &[(i32, i32)],
+    ) -> Result<Gemma4VisionOutput, String> {
+        let t0 = Instant::now();
+        let s = pos_xy.len();
+        if s == 0 || patches_0_1.len() != s * G4U_PATCH_DIM {
+            return Err(format!(
+                "Unified 패치 길이 불일치: {} != {}×{G4U_PATCH_DIM}",
+                patches_0_1.len(),
+                s
+            ));
+        }
+        let mm = G4U_MM_DIM;
+        let text_hidden = self.text_hidden;
+        let ln1_w = bf16_bytes_to_f32(self.tensor("model.vision_embedder.patch_ln1.weight")?)?;
+        let ln1_b = bf16_bytes_to_f32(self.tensor("model.vision_embedder.patch_ln1.bias")?)?;
+        let dense_b = bf16_bytes_to_f32(self.tensor("model.vision_embedder.patch_dense.bias")?)?;
+        let ln2_w = bf16_bytes_to_f32(self.tensor("model.vision_embedder.patch_ln2.weight")?)?;
+        let ln2_b = bf16_bytes_to_f32(self.tensor("model.vision_embedder.patch_ln2.bias")?)?;
+        let pos_norm_w = bf16_bytes_to_f32(self.tensor("model.vision_embedder.pos_norm.weight")?)?;
+        let pos_norm_b = bf16_bytes_to_f32(self.tensor("model.vision_embedder.pos_norm.bias")?)?;
+        for &(x, y) in pos_xy {
+            if x < 0 || y < 0 || x as usize >= G4U_POS_SIZE || y as usize >= G4U_POS_SIZE {
+                return Err(format!("Unified 위치({x},{y})가 pos_embedding 범위를 벗어남"));
+            }
+        }
+        // 1) patch_ln1(host FP32) → BF16 (공식 module dtype과 동일)
+        let mut row_ln1 = vec![0.0f32; G4U_PATCH_DIM];
+        let mut a1 = vec![0u8; s * G4U_PATCH_DIM * 2];
+        for r in 0..s {
+            let x = &patches_0_1[r * G4U_PATCH_DIM..(r + 1) * G4U_PATCH_DIM];
+            layer_norm_row_f32(x, &ln1_w, &ln1_b, G4U_LN_EPS, &mut row_ln1);
+            f32_to_bf16_bytes(&row_ln1, &mut a1[r * G4U_PATCH_DIM * 2..(r + 1) * G4U_PATCH_DIM * 2])?;
+        }
+        let stream = ctx
+            .stream_create(CU_STREAM_NON_BLOCKING)
+            .map_err(|e| format!("Unified 스트림 생성 실패: {e}"))?;
+        // 2) GPU 임시 버퍼(RAII; 영구 VRAM 0 B) — 가중치는 요청 동안만 H2D.
+        let w_dense_bytes = G4U_MM_DIM * G4U_PATCH_DIM * 2;
+        let w_proj_bytes = text_hidden * mm * 2;
+        let d_w = alloc(ctx, w_dense_bytes.max(w_proj_bytes), "u12_weight")?;
+        let a_bytes = s * G4U_PATCH_DIM * 2;
+        let d_a = alloc(ctx, a_bytes.max(s * mm * 2), "u12_act_bf16")?;
+        let d_c = alloc(ctx, s * mm * 4, "u12_out_f32")?;
+        h2d(
+            ctx,
+            d_w.as_raw(),
+            self.tensor("model.vision_embedder.patch_dense.weight")?,
+            &stream,
+            "u12_patch_dense",
+        )?;
+        h2d(ctx, d_a.as_raw(), &a1, &stream, "u12_a1")?;
+        unsafe {
+            cublas
+                .gemm_bf16_row_nt(
+                    s,
+                    mm,
+                    G4U_PATCH_DIM,
+                    d_a.as_raw() as *const u8,
+                    d_w.as_raw() as *const u8,
+                    d_c.as_raw() as *mut u8,
+                    true,
+                    stream.handle(),
+                )
+                .map_err(|e| format!("Unified patch_dense GEMM: {e}"))?;
+        }
+        let mut dense_out = vec![0.0f32; s * mm];
+        ctx.memcpy_d2h_async_at(as_bytes_mut(&mut dense_out), d_c.as_raw(), &stream)
+            .map_err(|e| format!("Unified patch_dense D2H: {e}"))?;
+        stream
+            .synchronize()
+            .map_err(|e| format!("Unified 스트림 동기화: {e}"))?;
+        // 3) bias + patch_ln2 + factorized pos + pos_norm
+        let pos_bytes = self.tensor("model.vision_embedder.pos_embedding")?;
+        let pos_stride = G4U_MM_DIM * 2;
+        let mut row_tmp = vec![0.0f32; mm];
+        let mut vision_tower_out = vec![0.0f32; s * mm];
+        for r in 0..s {
+            for d in 0..mm {
+                dense_out[r * mm + d] += dense_b[d];
+            }
+            let ln_in = &dense_out[r * mm..(r + 1) * mm];
+            layer_norm_row_f32(ln_in, &ln2_w, &ln2_b, G4U_LN_EPS, &mut row_tmp);
+            let (px, py) = pos_xy[r];
+            let bx = (px as usize * 2) * pos_stride; // axis 0 = x
+            let by = (py as usize * 2 + 1) * pos_stride; // axis 1 = y
+            for d in 0..mm {
+                let vx = u16::from_le_bytes([pos_bytes[bx + 2 * d], pos_bytes[bx + 2 * d + 1]]);
+                let vy = u16::from_le_bytes([pos_bytes[by + 2 * d], pos_bytes[by + 2 * d + 1]]);
+                row_tmp[d] += bf16_to_f32(vx) + bf16_to_f32(vy);
+            }
+            layer_norm_row_f32(
+                &row_tmp,
+                &pos_norm_w,
+                &pos_norm_b,
+                G4U_LN_EPS,
+                &mut vision_tower_out[r * mm..(r + 1) * mm],
+            );
+        }
+        // 4) RMSNorm(with_scale=False) → embedding_projection
+        let mut a2 = vec![0u8; s * mm * 2];
+        let mut norm_row = vec![0.0f32; mm];
+        for r in 0..s {
+            rms_norm_noscale_row_f32(&vision_tower_out[r * mm..(r + 1) * mm], G4U_RMS_EPS, &mut norm_row);
+            f32_to_bf16_bytes(&norm_row, &mut a2[r * mm * 2..(r + 1) * mm * 2])?;
+        }
+        h2d(
+            ctx,
+            d_w.as_raw(),
+            self.tensor("model.embed_vision.embedding_projection.weight")?,
+            &stream,
+            "u12_embedding_projection",
+        )?;
+        h2d(ctx, d_a.as_raw(), &a2, &stream, "u12_a2")?;
+        unsafe {
+            cublas
+                .gemm_bf16_row_nt(
+                    s,
+                    text_hidden,
+                    mm,
+                    d_a.as_raw() as *const u8,
+                    d_w.as_raw() as *const u8,
+                    d_c.as_raw() as *mut u8,
+                    true,
+                    stream.handle(),
+                )
+                .map_err(|e| format!("Unified embedding_projection GEMM: {e}"))?;
+        }
+        let mut embed_vision_out = vec![0.0f32; s * text_hidden];
+        ctx.memcpy_d2h_async_at(as_bytes_mut(&mut embed_vision_out), d_c.as_raw(), &stream)
+            .map_err(|e| format!("Unified projection D2H: {e}"))?;
+        stream
+            .synchronize()
+            .map_err(|e| format!("Unified 최종 동기화: {e}"))?;
+        let vit_ms = t0.elapsed().as_secs_f64() * 1e3;
+        Ok(Gemma4VisionOutput {
+            vision_tower_out,
+            embed_vision_out,
+            n_soft: s,
+            text_hidden,
+            vit_ms,
+            attn_mode: "unified",
+        })
+    }
 }
 
 #[cfg(test)]
@@ -852,5 +1214,57 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         assert!(Gemma4VisionEncoder::load(&dir).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unified_layer_norm_and_rms_norm_match_reference() {
+        let x = [1.0f32, 2.0, 3.0, 4.0];
+        let w = [1.0f32; 4];
+        let b = [0.0f32; 4];
+        let mut out = [0.0f32; 4];
+        layer_norm_row_f32(&x, &w, &b, 1e-5, &mut out);
+        let mean = 2.5f32;
+        let var = ((1.5f32 * 1.5) * 2.0 + (0.5f32 * 0.5) * 2.0) / 4.0;
+        let inv = 1.0 / (var + 1e-5).sqrt();
+        for (o, v) in out.iter().zip([1.0f32, 2.0, 3.0, 4.0]) {
+            assert!((*o - (v - mean) * inv).abs() < 1e-6);
+        }
+        // 무가중 RMSNorm: 평균 제곱의 역제곱근만 곱한다.
+        let mut rms = [0.0f32; 4];
+        rms_norm_noscale_row_f32(&x, 1e-6, &mut rms);
+        let ms = (1.0f32 + 4.0 + 9.0 + 16.0) / 4.0;
+        let rinv = 1.0 / (ms + 1e-6).sqrt();
+        for (o, v) in rms.iter().zip(x) {
+            assert!((*o - v * rinv).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn unified_merge_3x3_preserves_48x48_raster_layout() {
+        // 3x3 교사 패치(16px): 각 패치 값은 좌표를 채널0에 인코딩.
+        let mut patches = vec![0.0f32; 9 * 768];
+        let mut pos = Vec::new();
+        for y in 0..3i32 {
+            for x in 0..3i32 {
+                let i = (y * 3 + x) as usize;
+                pos.push((x, y));
+                for k in 0..768 {
+                    patches[i * 768 + k] = (i * 1000 + k) as f32;
+                }
+            }
+        }
+        let (merged, mpos) = merge_3x3_to_unified(&patches, &pos).unwrap();
+        assert_eq!(mpos, vec![(0, 0)]);
+        assert_eq!(merged.len(), 6912);
+        // 교사 패치 (x=2,y=1)은 48x48에서 열 32..48, 행 16..32에 놓인다.
+        let src = (1 * 3 + 2) * 768;
+        let py = 16usize;
+        let px = 32usize;
+        for c in 0..3 {
+            let d = (py * 48 + px) * 3 + c;
+            assert_eq!(merged[d], patches[src + c]);
+        }
+        // 위치 (0,0)은 48x48의 (0,0).
+        assert_eq!(merged[0], patches[0]);
     }
 }

@@ -260,14 +260,43 @@ impl PreprocessOptions {
     /// `DS_VISION_BINNING=official|bicubic|dpid` (default official),
     /// `DS_VISION_UPSCALE_SMALL` (default OFF; 1/true/on/yes enables).
     pub fn from_env() -> Self {
-        let mut o = Self::from_raw(
-            std::env::var("DS_VISION_REMOSAIC").ok().as_deref(),
+        Self::from_env_with_remosaic_default(None)
+    }
+
+    /// 모델 프로파일의 `remosaic_tile_policy.enabled_by_default`를
+    /// `DS_VISION_REMOSAIC` 미설정 시 기본값으로 적용한다(명시 환경변수는 항상 우선).
+    pub fn from_env_for(profile: &VisionProfile) -> Self {
+        Self::from_env_with_remosaic_default(Some(profile.remosaic_tile_policy.enabled_by_default))
+    }
+
+    fn from_env_with_remosaic_default(profile_default: Option<bool>) -> Self {
+        let raw_remosaic = std::env::var("DS_VISION_REMOSAIC").ok();
+        let mut o = Self::from_raw_for(
+            raw_remosaic.as_deref(),
             std::env::var("DS_VISION_MAX_TILES").ok().as_deref(),
             std::env::var("DS_VISION_HIGHFREQ_THRESHOLD").ok().as_deref(),
             std::env::var("DS_VISION_LOW_CONTRAST").ok().as_deref(),
+            profile_default,
         );
         o.binning = parse_binning_mode(std::env::var("DS_VISION_BINNING").ok().as_deref());
         o.upscale_small = parse_flag_default_off(std::env::var("DS_VISION_UPSCALE_SMALL").ok().as_deref());
+        o
+    }
+
+    /// [`Self::from_raw`] + 프로파일 기본값(환경변수 미설정 시에만).
+    pub fn from_raw_for(
+        remosaic: Option<&str>,
+        max_tiles: Option<&str>,
+        threshold: Option<&str>,
+        low_contrast: Option<&str>,
+        profile_default_remosaic: Option<bool>,
+    ) -> Self {
+        let mut o = Self::from_raw(remosaic, max_tiles, threshold, low_contrast);
+        if remosaic.is_none() {
+            if let Some(default) = profile_default_remosaic {
+                o.remosaic = default;
+            }
+        }
         o
     }
 
@@ -1678,6 +1707,20 @@ mod tests {
         assert_eq!(gemma4_snap_soft_tokens(1120), 1120);
         assert_eq!(gemma4_snap_soft_tokens(4096), 1120);
         assert_eq!(gem.norm_mean, [0.0; 3]);
+        assert!(!gem.remosaic_tile_policy.enabled_by_default);
+        assert!(mus.remosaic_tile_policy.enabled_by_default);
+        assert!(q.remosaic_tile_policy.enabled_by_default);
+        assert!(hy.remosaic_tile_policy.enabled_by_default);
+        assert!(mist.remosaic_tile_policy.enabled_by_default);
+        // Gemma-4는 env 미설정 시 OFF, DS_VISION_REMOSAIC=1 명시 옵트인 시 ON 유지.
+        let gem_off = PreprocessOptions::from_raw_for(None, None, None, None, Some(gem.remosaic_tile_policy.enabled_by_default));
+        assert!(!gem_off.remosaic);
+        let gem_on = PreprocessOptions::from_raw_for(Some("1"), None, None, None, Some(gem.remosaic_tile_policy.enabled_by_default));
+        assert!(gem_on.remosaic);
+        let q_on = PreprocessOptions::from_raw_for(None, None, None, None, Some(q.remosaic_tile_policy.enabled_by_default));
+        assert!(q_on.remosaic);
+        let q_off = PreprocessOptions::from_raw_for(Some("0"), None, None, None, Some(q.remosaic_tile_policy.enabled_by_default));
+        assert!(!q_off.remosaic);
         assert!(VisionProfile::by_id("qwen4").is_some());
         assert!(VisionProfile::by_id("gemma4").is_some());
         assert!(VisionProfile::by_id("unknown").is_none());

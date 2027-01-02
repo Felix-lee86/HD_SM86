@@ -124,7 +124,7 @@ pub fn load_image_url_profile(
         &bytes,
         max_tokens,
         profile,
-        PreprocessOptions::from_env(),
+        PreprocessOptions::from_env_for(&profile),
     )
 }
 

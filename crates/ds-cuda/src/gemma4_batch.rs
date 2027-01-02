@@ -1674,6 +1674,19 @@ impl<'d> Gemma4GpuExec<'d> {
         self.taps.as_ref().map(|b| (b.as_raw(), self.tap_cap))
     }
 
+    /// 직전 `forward_token` 실행의 마지막 층 잔차(`scratch.x`) 1행을 탭 버퍼 0행에 복사한다.
+    /// 이미지 요청에서 마지막 프롬프트 토큰만 1행 디코드로 계산할 때 MTP 드래프터 입력을 유지한다.
+    pub fn store_last_hidden_to_taps(&self) -> Result<(), String> {
+        let taps = self.taps.as_ref().ok_or("탭 버퍼 없음")?;
+        let src = self.scratch_ptr(self.scratch.x);
+        let bytes = self.cfg.hidden_size * 4;
+        self.drv
+            .memcpy_dtod_async_at(taps.as_raw(), src, bytes, &self.stream)
+            .map_err(|e| format!("탭 D2D 복사 실패: {e}"))?;
+        self.stream.synchronize().map_err(|e| format!("탭 복사 동기화 실패: {e}"))?;
+        Ok(())
+    }
+
     /// HD-P3-D: 연속 1~8개 입력을 검증하고 행별 argmax(GPU, `argmax_f32_kernel`: NaN→-inf, 동점은 작은 ID)만
     /// 돌려준다. 로짓 [M, vocab] D2H와 호스트 argmax가 없다. `taps`면 층 종료 잔차 [5][M][H]도 캡처한다.
     /// M=4~8·탭 캡처는 행 수별 CUDA Graph로 캐시한다(`HD_CUDA_GRAPH`). 행 로짓은 [`Self::forward_batch_tokens`]와 같은

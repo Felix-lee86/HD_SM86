@@ -218,6 +218,12 @@ impl VisionProfile {
     pub fn gemma4() -> Self {
         let factor = 48usize;
         let max_tokens = GEMMA4_SOFT_TOKEN_TIERS[4];
+        // 12B/26B 실측(#797~800): 1,120 Global이 Remosaic보다 CER·표 판독 모두 우세.
+        // DS_VISION_REMOSAIC=1로 명시 옵트인할 때만 고주파 로컬 타일을 사용한다.
+        let remosaic = RemosaicPolicy {
+            enabled_by_default: false,
+            ..DEFAULT_REMOSAIC
+        };
         Self {
             id: "gemma4",
             patch_size: 16,
@@ -236,7 +242,7 @@ impl VisionProfile {
             native_max_tokens: max_tokens,
             aspect_max: 200.0,
             patch_layout: PatchLayout::Gemma4Pool3x3,
-            remosaic_tile_policy: DEFAULT_REMOSAIC,
+            remosaic_tile_policy: remosaic,
         }
     }
 
