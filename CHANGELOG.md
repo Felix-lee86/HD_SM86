@@ -14,7 +14,7 @@
   - 이미지 그룹 전용 양방향 어텐션 커널(`_mm`) 분리 추가(텍스트 전용 경로 오버헤드 0).
   - 순수 Rust SHA-256 `(VISION_MODEL_GEMMA4, w, h, rgb)` 키 + Host RAM LRU (`DS_VISION_CACHE_MB`, `0`=비활성) + 멀티턴 `kv_image_spans` 바인딩 및 이미지 요청 마지막 토큰 `forward_token` 통일(Full/Short `3/3 exact`, `A→B→A` 오염 0, `[A]→[A,B]` 부분 프리픽스).
 - **서빙 멀티모달 활성화 (`ds-server`)**: `vision.safetensors` 로드 시 `/health` `vision=true` 및 OpenAI/Anthropic/Responses `image_url`(data URI base64) 지원.
-- **공식 성적표 & 문답**: `docs/BENCHMARK_HYANGDAN_v1.2.0_2027-01-02.png` (9축 통합 수묵 화첩), `docs/RELEASE_QA_v1.2.0.md`.
+- **공식 성적표 & 문답**: `docs/BENCHMARK_HYANGDAN_v1.2.0_{1_speed,2_longctx,3_vision_gate}.png` (3장 분할 1:1 고선명 수묵 화첩), `docs/RELEASE_QA_v1.2.0.md`.
 
 ### 성능 개선 및 수정 (Changed / Fixed)
 - **`sm_86` 커널 최적화 7종 (`a16fa41..401c63a`)**: MoE `gu_post` down A8 융합+벡터 FWHT, FITQ2 K블록 타일 선행 발행, 밀집 `plain8` 워프별 이중 버퍼, 압축 타일·전문가 입력 3단 비동기 복사+전치 MMA, 전문가 입력 패딩 축소, `grouped` 프리필 이중 버퍼, 라우터 BF16 텐서코어 교체(`-69.6%`).

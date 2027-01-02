@@ -2,7 +2,9 @@
 
 **향단엔진 (`HD_SM86`, Hyangdan SM86)** 은 Python 런타임 없이 Direct Rust + `sm_86` 오프라인 `.cubin`으로 구동되는 Gemma-4 전용 추론 엔진입니다. **단일 RTX 3090 24GB** 한 장에서 **Gemma-4 전 3종(`12B Dense` · `26B-A4B MoE` · `31B Dense`) FITQ 2.0 본체 + Google 공식 MTP 드래프터 + Zero-VRAM 공용 비전 + `256K`(`262,144`) 풀 상주**를 실현합니다.
 
-![향단엔진 v1.2.0 공식 성적표](docs/BENCHMARK_HYANGDAN_v1.2.0_2027-01-02.png)
+![향단엔진 v1.2.0 공식 성적표 1/3 — 요약 · SpeedBench 8갈래](docs/BENCHMARK_HYANGDAN_v1.2.0_1_speed.png)
+![향단엔진 v1.2.0 공식 성적표 2/3 — 장문 감쇄 · 256K VRAM](docs/BENCHMARK_HYANGDAN_v1.2.0_2_longctx.png)
+![향단엔진 v1.2.0 공식 성적표 3/3 — 비전 전후 · 9축 검수표](docs/BENCHMARK_HYANGDAN_v1.2.0_3_vision_gate.png)
 
 > 전 3종 통합 검수 문답은 [docs/RELEASE_QA_v1.2.0.md](docs/RELEASE_QA_v1.2.0.md), 변경 이력은 [CHANGELOG.md](CHANGELOG.md)를 보십시오. (이전 문답: [v1.1.0](docs/RELEASE_QA_v1.1.0.md) · [v1.0.0](docs/RELEASE_QA_v1.0.0.md))
 
