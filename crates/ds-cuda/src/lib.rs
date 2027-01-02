@@ -18,6 +18,7 @@ pub mod fitq2_weights;
 pub mod gemma4_dflash;
 pub mod gemma4_eagle3;
 pub mod gemma4_mtp;
+pub mod gemma4_vision;
 pub mod gemma4_gpu_exec;
 pub mod gemma4_kernels;
 pub mod gemma4_layout;

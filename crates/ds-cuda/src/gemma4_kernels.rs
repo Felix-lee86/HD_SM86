@@ -19,7 +19,7 @@ use crate::qwen4_fitq_ref::FitqTier;
 
 /// Gemma 4 커널 cubin 모듈 stem(= `kernels/sm86/<stem>.cu`). `Gemma4Kernels::load()`가 전부 로드한다.
 /// 모듈 추가/삭제는 이 목록과 `kernels/sm86`의 `.cu` 파일만 맞추면 된다(커널 이름 라우팅은 자동).
-pub const GEMMA4_CUBIN_STEMS: [&str; 10] = [
+pub const GEMMA4_CUBIN_STEMS: [&str; 11] = [
     "gemma4_decode_sm86",
     "gemma4_pk_sm86",
     "gemma4_p8_sm86",
@@ -30,6 +30,7 @@ pub const GEMMA4_CUBIN_STEMS: [&str; 10] = [
     "gemma4_dflash_sm86",
     "gemma4_sparse_dec_sm86",
     "gemma4_gemm_sm86",
+    "gemma4_vision_sm86",
 ];
 /// SWA 어텐션 head_dim.
 pub const GEMMA4_HEAD_DIM_SWA: usize = 256;

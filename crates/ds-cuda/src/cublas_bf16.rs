@@ -104,6 +104,7 @@ pub fn loaded_path() -> Option<&'static str> {
 }
 
 const CUDA_R_16BF: i32 = 14;
+const CUDA_R_16F: i32 = 2;
 const CUDA_R_32F: i32 = 0;
 const CUDA_R_8I: i32 = 3;
 const CUDA_R_32I: i32 = 10;
@@ -479,7 +480,76 @@ impl CublasBf16 {
         Ok(())
     }
 
-    /// Row-major INT8 GEMM: `C[M, N] (i32) = A[M, K] (i8) @ W[N, K]^T (i8)`.
+    /// Row-major FP16 GEMM: `C[M, N] (f32) = A[M, K] (f16) @ W[N, K]^T (f16)` (FP32 누산).
+    ///
+    /// Column-major 동치 `C^T[N, M] = W^T[K, N]^T @ A^T[K, M]`로 `cublasGemmEx`를 실행한다.
+    /// 비전 ViT(가중치 BF16→FP16 변환 스트리밍 + FP16 Tensor Core)용.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn gemm_f16_row_nt(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        a_f16: *const u8,
+        w_f16: *const u8,
+        c_f32: *mut u8,
+        stream: *mut c_void,
+    ) -> Result<(), CublasBf16Error> {
+        if m == 0 || n == 0 || k == 0 {
+            return Err(CublasBf16Error::InvalidArgument("f16 gemm 차원"));
+        }
+        let m32 = i32::try_from(n).map_err(|_| CublasBf16Error::InvalidArgument("m"))?;
+        let n32 = i32::try_from(m).map_err(|_| CublasBf16Error::InvalidArgument("n"))?;
+        let k32 = i32::try_from(k).map_err(|_| CublasBf16Error::InvalidArgument("k"))?;
+        if a_f16.is_null() {
+            return Err(CublasBf16Error::NullPointer("A"));
+        }
+        if w_f16.is_null() {
+            return Err(CublasBf16Error::NullPointer("W"));
+        }
+        if c_f32.is_null() {
+            return Err(CublasBf16Error::NullPointer("C"));
+        }
+        let ss = (self.set_stream)(self.handle, stream);
+        if ss != CUBLAS_STATUS_SUCCESS {
+            return Err(CublasBf16Error::CublasStatus {
+                op: "cublasSetStream_v2",
+                code: ss,
+            });
+        }
+        let alpha: f32 = 1.0;
+        let beta: f32 = 0.0;
+        let status = (self.gemm_ex)(
+            self.handle,
+            CUBLAS_OP_T,
+            CUBLAS_OP_N,
+            m32,
+            n32,
+            k32,
+            &alpha as *const f32 as *const c_void,
+            w_f16 as *const c_void,
+            CUDA_R_16F,
+            k32,
+            a_f16 as *const c_void,
+            CUDA_R_16F,
+            k32,
+            &beta as *const f32 as *const c_void,
+            c_f32 as *mut c_void,
+            CUDA_R_32F,
+            m32,
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT,
+        );
+        if status != CUBLAS_STATUS_SUCCESS {
+            return Err(CublasBf16Error::CublasStatus {
+                op: "cublasGemmEx(f16)",
+                code: status,
+            });
+        }
+        Ok(())
+    }
+
+    /// Row-major INT8 GEMM: `C[M, N] (i32) = A[M, K] (i8) @ W[N, K]^T (i8)`. 
     ///
     /// Column-major 동치 `C^T[N, M] = W^T[K, N]^T @ A^T[K, M]`로 `cublasGemmEx`
     /// INT8 Tensor Core IMMA(`CUBLAS_COMPUTE_32I`)를 실행한다.
