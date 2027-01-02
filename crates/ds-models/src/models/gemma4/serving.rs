@@ -213,9 +213,100 @@ pub fn sample_gumbel(logits: &[f32], cfg: &SamplerConfig, abs_pos: usize) -> u32
     ds_core::sample_gumbel_max_top_k(&mut cands, cfg.temperature, top_p, cfg.seed, abs_pos)
 }
 
+/// Applies the model policy after any grammar mask and before sampling/truncation.
+pub(super) fn select_host_token(
+    logits: &mut [f32],
+    suppressed: &[u32],
+    cfg: &SamplerConfig,
+    sampled: bool,
+    pos: usize,
+) -> std::result::Result<u32, String> {
+    use ds_cuda::gemma4_dflash::{mask_suppressed_logits, select_suppressed_greedy};
+
+    if !sampled {
+        return select_suppressed_greedy(logits, suppressed);
+    }
+    mask_suppressed_logits(logits, suppressed);
+    let token = sample_gumbel(logits, cfg, pos);
+    // Sampling only admits finite logits. The legacy empty-candidate fallback is 0,
+    // which cannot point to a finite logit when the candidate set is empty.
+    if !suppressed.is_empty() && !logits.get(token as usize).is_some_and(|x| x.is_finite()) {
+        return Err("no selectable output token after applying suppress_tokens (sampling requires finite logits)".into());
+    }
+    Ok(token)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suppression_preserves_greedy_ties_and_sampling_over_allowed_tokens() {
+        let logits = [80.0, 4.0, 4.0, 3.0];
+        let greedy = SamplerConfig::greedy();
+        assert_eq!(select_host_token(&mut logits.clone(), &[], &greedy, false, 0).unwrap(), 0);
+        assert_eq!(select_host_token(&mut logits.clone(), &[0], &greedy, false, 0).unwrap(), 1);
+        let cfg = SamplerConfig { temperature: 0.8, top_k: 2, top_p: 0.9, ..greedy };
+        let masked = [f32::NEG_INFINITY, 4.0, 4.0, 3.0];
+        for pos in 0..64 {
+            let token = select_host_token(&mut logits.clone(), &[0], &cfg, true, pos).unwrap();
+            assert_eq!(token, sample_gumbel(&masked, &cfg, pos));
+            assert!(token == 1 || token == 2);
+        }
+        for sampled in [false, true] {
+            let mut impossible = [8.0, f32::NAN, f32::NEG_INFINITY];
+            assert!(select_host_token(&mut impossible, &[0], &cfg, sampled, 0).is_err());
+        }
+    }
+
+    #[test]
+    fn suppression_sampling_requires_finite_candidate() {
+        let cfg = SamplerConfig { temperature: 0.8, ..SamplerConfig::greedy() };
+        let inf = f32::INFINITY;
+        let neg = f32::NEG_INFINITY;
+        let nan = f32::NAN;
+        for (mut logits, suppressed) in [
+            ([inf, 8.0], 1),
+            ([8.0, inf], 0),
+            ([neg, neg], 1),
+            ([nan, nan], 1),
+            ([inf, nan], 1),
+        ] {
+            assert!(select_host_token(&mut logits, &[suppressed], &cfg, true, 0).is_err(),
+                "logits={logits:?}, suppressed={suppressed}");
+        }
+        assert_eq!(select_host_token(&mut [inf, 4.0, 8.0], &[2], &cfg, true, 0).unwrap(), 1);
+        assert_eq!(select_host_token(&mut [0.0, inf, 8.0], &[2], &cfg, false, 0).unwrap(), 1);
+        assert_eq!(select_host_token(&mut [inf, neg], &[], &cfg, true, 0).unwrap(), 0);
+    }
+
+    #[test]
+    fn suppression_composes_with_json_and_leaves_eos_available() {
+        use std::sync::Arc;
+        use ds_core::{JsonGrammar, JsonLogitMasker, MaskActivation, VocabByteIndex};
+
+        let vocab = Arc::new(VocabByteIndex::from_token_bytes(
+            ["{", "{}", "bad", "", "<channel|>"].map(|s| s.as_bytes().to_vec()).to_vec()
+        ));
+        let mut grammar = JsonLogitMasker::new(vocab, vec![3], &JsonGrammar::json_object(), MaskActivation::Immediate);
+        let cfg = SamplerConfig::greedy();
+        let mut logits = [8.0, 7.0, 9.0, 6.0, 5.0];
+        grammar.mask_logits(&mut logits);
+        let token = select_host_token(&mut logits, &[0], &cfg, false, 0).unwrap();
+        assert_eq!(token, 1);
+        grammar.accept_token(token, Some("{}"));
+        let mut logits = [8.0, 7.0, 9.0, 6.0, 5.0];
+        grammar.mask_logits(&mut logits);
+        assert_eq!(select_host_token(&mut logits, &[0], &cfg, false, 1).unwrap(), 3);
+        assert!(select_host_token(&mut logits, &[0, 3], &cfg, false, 1).is_err());
+        let sampled = SamplerConfig { temperature: 0.8, ..cfg.clone() };
+        let mut logits = [8.0, 7.0, 9.0, 6.0, 5.0];
+        grammar.mask_logits(&mut logits);
+        assert_eq!(select_host_token(&mut logits, &[0], &sampled, true, 1).unwrap(), 3);
+        assert!(select_host_token(&mut logits, &[0, 3], &sampled, true, 1).is_err());
+        let mut protocol = [8.0, 1.0, 2.0, 3.0, 7.0];
+        assert_eq!(select_host_token(&mut protocol, &[0], &cfg, false, 0).unwrap(), 4);
+    }
 
     #[test]
     fn converts_openai_messages_tools_and_string_arguments() {

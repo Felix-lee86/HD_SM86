@@ -44,6 +44,9 @@ fn main() {
         .collect();
 
     let cubin_dir = std::env::var("DS_CUBIN_DIR").ok().filter(|s| !s.trim().is_empty());
+    if cubin_dir.is_some() {
+        println!("cargo:rustc-env=HD_SM86_PREBUILT=1");
+    }
     let built: Vec<(String, PathBuf)> = if let Some(dir) = cubin_dir {
         prebuilt_from_dir(Path::new(&dir), &stems, &out_dir)
     } else {

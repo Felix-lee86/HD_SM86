@@ -122,6 +122,17 @@ export DS_MAX_CTX=262144
 
 ---
 
+### Gemma 4 생성 설정
+
+모델 디렉터리의 `generation_config.json`에서 `suppress_tokens`를 읽어 생성 후보를 제한합니다.
+파일이나 필드가 없거나 필드가 `null` 또는 빈 배열이면 기존 선택 방식을 사용합니다.
+파일이 있으면 UTF-8 JSON 객체여야 하며, 읽기 실패와 잘못된 JSON 또는 토큰 ID는 모델 적재 오류로 보고합니다.
+이전에는 EOS만 읽을 때 비정상 파일도 기본값으로 진행할 수 있었습니다. 유효한 설정 파일의 EOS 처리 규칙은 그대로입니다.
+
+생성 제한을 활성화할 때는 해당 정책 ABI를 포함한 `gemma4_decode_sm86.cubin`이 필요합니다.
+`HD_CUBIN_DIR` 또는 `DS_CUBIN_DIR`로 cubin을 교체한다면 모델을 적재할 때 CUDA 드라이버가 선택된 모듈의 인자 규격을 검사합니다.
+호환성 오류가 발생하면 같은 소스와 대상 GPU로 cubin을 다시 빌드하거나 기본 내장 cubin을 사용하세요.
+
 ## 빌드·검증
 
 ```bash

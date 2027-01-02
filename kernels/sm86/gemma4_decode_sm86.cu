@@ -1229,6 +1229,13 @@ __device__ __forceinline__ void g4d_argmax_upd(float v, uint32_t idx, float& bv,
   if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
 }
 
+// The IDs are validated and uploaded once by the target executor.
+extern "C" __global__ void __launch_bounds__(128)
+gemma4_suppress_logits_f32(float* logits, uint32_t ld, const uint32_t* ids, uint32_t count) {
+  const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < count) logits[(size_t)blockIdx.y * ld + ids[i]] = __int_as_float(0xff800000u);
+}
+
 extern "C" __global__ void __launch_bounds__(256)
 gemma4_argmax_s1_f32(const float* __restrict__ logits, uint32_t ld, uint32_t vocab,
                      float* __restrict__ part_v, uint32_t* __restrict__ part_i, int rows) {
@@ -1284,9 +1291,10 @@ gemma4_argmax_s1_f32(const float* __restrict__ logits, uint32_t ld, uint32_t voc
   }
 }
 
-extern "C" __global__ void __launch_bounds__(64)
-gemma4_argmax_s2_f32(const float* __restrict__ part_v, const uint32_t* __restrict__ part_i,
-                     uint32_t* __restrict__ out_ids, int nblk, int rows) {
+template <bool reject_empty>
+__device__ __forceinline__ void g4d_argmax_s2(const float* __restrict__ part_v,
+                                           const uint32_t* __restrict__ part_i,
+                                           uint32_t* __restrict__ out_ids, int nblk, int rows) {
   __shared__ float sv[2];
   __shared__ uint32_t si[2];
   const int row = (int)blockIdx.x;
@@ -1307,8 +1315,25 @@ gemma4_argmax_s2_f32(const float* __restrict__ part_v, const uint32_t* __restric
   if (tid == 0) {
     bv = sv[0]; bi = si[0];
     g4d_argmax_upd(sv[1], si[1], bv, bi);
-    out_ids[row] = (bi == 0xffffffffu) ? 0u : bi;
+    if (reject_empty && bv == neg_inf) {
+      out_ids[row] = 0xffffffffu;
+    } else {
+      out_ids[row] = (bi == 0xffffffffu) ? 0u : bi;
+    }
   }
+}
+
+extern "C" __global__ void __launch_bounds__(64)
+gemma4_argmax_s2_f32(const float* __restrict__ part_v, const uint32_t* __restrict__ part_i,
+                     uint32_t* __restrict__ out_ids, int nblk, int rows) {
+  g4d_argmax_s2<false>(part_v, part_i, out_ids, nblk, rows);
+}
+
+// Versioned policy entry point. An empty row yields UINT32_MAX instead of the legacy fallback.
+extern "C" __global__ void __launch_bounds__(64)
+gemma4_argmax_s2_suppressed_v1_f32(const float* __restrict__ part_v, const uint32_t* __restrict__ part_i,
+                                   uint32_t* __restrict__ out_ids, int nblk, int rows) {
+  g4d_argmax_s2<true>(part_v, part_i, out_ids, nblk, rows);
 }
 
 // 2) FITQ2 디코드(M=1..8) 1-Pass RHT-128 + A8 양자화 헬퍼(fq2::rht·quant128과 연산 순서·비트 동일).

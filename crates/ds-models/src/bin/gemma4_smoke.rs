@@ -11,13 +11,14 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use ds_cuda::gemma4_dflash::{drafter_env_disabled, gemma4_spec_generate, resolve_drafter_dir};
+use ds_cuda::gemma4_dflash::{drafter_env_disabled, gemma4_spec_generate, resolve_drafter_dir, select_suppressed_greedy};
 use ds_cuda::gemma4_eagle3::Gemma4Draft;
 use ds_cuda::gemma4_gpu_exec::Gemma4GpuExec;
 use ds_cuda::gemma4_weights::{Gemma4GpuWeights, Gemma4WeightPlan};
 use ds_cuda::CudaDriver;
 use ds_models::models::gemma4::chat_template::{Gemma4ChatOptions, Gemma4ChatTemplate};
 use ds_models::models::gemma4::config::Gemma4Config;
+use ds_models::models::gemma4::generation_policy::load_suppressed_tokens;
 use ds_models::models::gemma4::loader::Gemma4Fitq1Loader;
 use ds_models::models::gemma4::model_cpu::Gemma4KvCache;
 use ds_models::models::gemma4::tokenizer::Gemma4Tokenizer;
@@ -86,6 +87,13 @@ fn argmax(v: &[f32]) -> u32 {
         }
     }
     best as u32
+}
+
+fn generation_greedy(logits: &mut [f32], suppressed: &[u32]) -> Result<u32, String> {
+    if suppressed.is_empty() {
+        return Ok(argmax(logits));
+    }
+    select_suppressed_greedy(logits, suppressed)
 }
 
 fn cosine(a: &[f32], b: &[f32]) -> f64 {
@@ -218,6 +226,7 @@ fn run() -> Result<(), String> {
         None
     };
     let mut exec = Gemma4GpuExec::new(&driver, gcfg.clone(), &weights, eps, softcap)?;
+    exec.set_suppressed_tokens(load_suppressed_tokens(&a.dir, gcfg.vocab_size)?)?;
     drop(hold);
     let mut drafter = match &drafter_dir {
         Some(d) => {
@@ -369,7 +378,7 @@ fn run() -> Result<(), String> {
         let mut pos = ids.len();
         if mem.is_none() && dec_dump.is_none() && a.gen > 0 {
             // HD-SURG-1: 순수 greedy AR은 GPU 2-Pass argmax + M=1 CUDA Graph(4B D2H, 1.05MB 로짓 D2H 제거).
-            let mut next = argmax(&logits);
+            let mut next = generation_greedy(&mut logits, exec.suppressed_tokens())?;
             drop(logits);
             loop {
                 out.push(next);
@@ -379,7 +388,7 @@ fn run() -> Result<(), String> {
             }
         } else {
         while out.len() < a.gen {
-            let next = argmax(&logits);
+            let next = generation_greedy(&mut logits, exec.suppressed_tokens())?;
             out.push(next);
             if eos.contains(&next) { break; }
             if let Some(db) = mem.as_mut() {
@@ -388,11 +397,11 @@ fn run() -> Result<(), String> {
                 if let Some(draft) = db.lookup_chain(&history, limit, 3) {
                     let mut inputs = vec![next];
                     inputs.extend_from_slice(&draft.tokens);
-                    let rows = exec.forward_batch_tokens(&inputs, pos, None)?;
+                    let mut rows = exec.forward_batch_tokens(&inputs, pos, None)?;
                     let mut keep = 0;
                     let width = logits.len();
-                    for (&tok, row) in draft.tokens.iter().zip(rows.chunks_exact(width)) {
-                        if tok != argmax(row) { break; }
+                    for (&tok, row) in draft.tokens.iter().zip(rows.chunks_exact_mut(width)) {
+                        if tok != generation_greedy(row, exec.suppressed_tokens())? { break; }
                         out.push(tok);
                         history.push(tok);
                         keep += 1;

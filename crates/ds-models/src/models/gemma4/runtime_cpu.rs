@@ -12,6 +12,7 @@ use serde_json::Value;
 use super::chat_template::{Gemma4ChatOptions, Gemma4ChatTemplate};
 use super::config::Gemma4Config;
 use super::loader::Gemma4Fitq1Loader;
+use super::generation_policy::load_suppressed_tokens;
 use super::model_cpu::{Gemma4CpuModel, Gemma4KvCache};
 use super::tokenizer::Gemma4Tokenizer;
 
@@ -40,6 +41,7 @@ pub struct Gemma4CpuSession {
     pub template: Gemma4ChatTemplate,
     pub model: Gemma4CpuModel,
     pub cache: Gemma4KvCache,
+    suppressed_tokens: Vec<u32>,
 }
 
 impl Gemma4CpuSession {
@@ -62,6 +64,7 @@ impl Gemma4CpuSession {
             template,
             model,
             cache,
+            suppressed_tokens: Vec::new(),
         })
     }
 
@@ -73,8 +76,12 @@ impl Gemma4CpuSession {
     ) -> Result<Self> {
         let config = Gemma4Config::from_file(config_path.as_ref())?;
         let tokenizer = Gemma4Tokenizer::from_file(tokenizer_path.as_ref())?;
+        let dir = config_path.as_ref().parent().unwrap_or_else(|| Path::new("."));
+        let suppressed = load_suppressed_tokens(dir, config.vocab_size).map_err(invalid)?;
         let model = Gemma4Fitq1Loader::new(fitq_path, config.clone())?.load()?;
-        Self::new(config, tokenizer, model)
+        let mut session = Self::new(config, tokenizer, model)?;
+        session.suppressed_tokens = suppressed;
+        Ok(session)
     }
 
     /// `.fitq` + `config.json` + `tokenizer.json`에서 저메모리 지연 모델로 세션을 만든다.
@@ -85,8 +92,12 @@ impl Gemma4CpuSession {
     ) -> Result<Self> {
         let config = Gemma4Config::from_file(config_path.as_ref())?;
         let tokenizer = Gemma4Tokenizer::from_file(tokenizer_path.as_ref())?;
+        let dir = config_path.as_ref().parent().unwrap_or_else(|| Path::new("."));
+        let suppressed = load_suppressed_tokens(dir, config.vocab_size).map_err(invalid)?;
         let model = Gemma4Fitq1Loader::new(fitq_path, config.clone())?.load_lazy()?;
-        Self::new(config, tokenizer, model)
+        let mut session = Self::new(config, tokenizer, model)?;
+        session.suppressed_tokens = suppressed;
+        Ok(session)
     }
 
     /// KV 캐시를 비운다(다음 `chat_complete_greedy`도 시작 시 자동 reset).
@@ -164,7 +175,12 @@ impl Gemma4CpuSession {
         let mut stopped_on_eos = false;
         let mut stream = self.tokenizer.stream_decoder(true);
         for _ in 0..max_new_tokens {
-            let next = argmax(&logits)?;
+            let next = if self.suppressed_tokens.is_empty() {
+                argmax(&logits)?
+            } else {
+                ds_cuda::gemma4_dflash::select_suppressed_greedy(&mut logits, &self.suppressed_tokens)
+                    .map_err(invalid)?
+            };
             if stop_ids.contains(&next) {
                 stopped_on_eos = true;
                 break;
