@@ -23,7 +23,7 @@ use ds_core::{
 };
 use ds_cuda::cublas_bf16::CublasBf16;
 use ds_cuda::driver::CUcontext;
-use ds_cuda::gemma4_dflash::{accept_len, drafter_env_disabled, resolve_drafter_dir, G4DF_BLOCK, G4DF_DRAFTS};
+use ds_cuda::gemma4_dflash::{accept_len, drafter_env_disabled, resolve_drafter_dir, select_suppressed_greedy, G4DF_BLOCK, G4DF_DRAFTS};
 use ds_cuda::gemma4_eagle3::Gemma4Draft;
 use ds_cuda::gemma4_gpu_exec::{exec_vram_estimate, Gemma4GpuExec, ImageEmbedSpan};
 use ds_cuda::gemma4_vision::Gemma4VisionEncoder;
@@ -33,9 +33,10 @@ use vision_isp::gemma4_snap_soft_tokens;
 
 use super::chat_template::Gemma4ChatTemplate;
 use super::config::Gemma4Config;
+use super::generation_policy::load_suppressed_tokens;
 use super::serving::{
-    argmax_first, explicit_ctx_request, greedy_cutoff_exceeded, pick_auto_ctx, render_gemma4_prompt,
-    reusable_prefix_len, sample_gumbel, GEMMA4_MAX_AUTO_CTX,
+    explicit_ctx_request, greedy_cutoff_exceeded, pick_auto_ctx, render_gemma4_prompt,
+    reusable_prefix_len, select_host_token, GEMMA4_MAX_AUTO_CTX,
 };
 use super::tokenizer::{
     Gemma4Tokenizer, GEMMA4_BOI_ID, GEMMA4_EOI_ID, GEMMA4_IMAGE_ID,
@@ -192,6 +193,7 @@ impl Gemma4GpuRuntime {
     pub fn open(model_path: &Path, opts: &Gemma4OpenOptions) -> std::result::Result<Self, String> {
         let dir = normalize_gemma4_dir(model_path)?;
         let cfg = Gemma4Config::from_file(dir.join("config.json")).map_err(|e| e.to_string())?;
+        let suppressed_tokens = load_suppressed_tokens(&dir, cfg.vocab_size)?;
         let tokenizer = Gemma4Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| e.to_string())?;
         let fitq_version = if dir.join("fitq_manifest.json").is_file() { 2 } else { 1 };
         let vision = Gemma4VisionEncoder::load(&dir)
@@ -268,6 +270,7 @@ impl Gemma4GpuRuntime {
             softcap,
             vision_max_tokens.unwrap_or(0),
         )?;
+        exec.set_suppressed_tokens(suppressed_tokens)?;
         let cublas_bf16 = if vision.is_some() {
             Some(CublasBf16::load().map_err(|e| format!("비전 cuBLAS 로드 실패: {e}"))?)
         } else {
@@ -798,7 +801,7 @@ impl Gemma4GpuRuntime {
         let mut pos = ids.len();
         if !sampled && masker.is_none() {
             // HD-SURG-1: 순수 greedy AR은 GPU 2-Pass argmax + M=1 CUDA Graph(1.05MB 로짓 D2H 제거).
-            let mut tok = argmax_first(&logits);
+            let mut tok = select_suppressed_greedy(&mut logits, self.exec.suppressed_tokens()).map_err(gpu)?;
             drop(logits);
             loop {
                 if is_cancelled() {
@@ -829,7 +832,8 @@ impl Gemma4GpuRuntime {
             if let Some(m) = masker.as_deref() {
                 m.mask_logits(&mut logits);
             }
-            let tok = if sampled { sample_gumbel(&logits, cfg, pos) } else { argmax_first(&logits) };
+            let tok = select_host_token(&mut logits, self.exec.suppressed_tokens(), cfg, sampled, pos)
+                .map_err(gpu)?;
             if let Some(m) = masker.as_deref_mut() {
                 let raw = self.tokenizer.token_bytes(tok, false)?.map(|b| String::from_utf8_lossy(&b).into_owned());
                 m.accept_token(tok, raw.as_deref());
@@ -859,14 +863,14 @@ impl Gemma4GpuRuntime {
     fn decode_spec<F: FnMut(&str) -> bool>(
         &mut self,
         ids: &[u32],
-        logits: Vec<f32>,
+        mut logits: Vec<f32>,
         st: &mut DecodeState,
         hi: &mut usize,
         is_cancelled: &dyn Fn() -> bool,
         on_text: &mut F,
     ) -> Result<()> {
         let mut pos = ids.len();
-        let mut root = argmax_first(&logits);
+        let mut root = select_suppressed_greedy(&mut logits, self.exec.suppressed_tokens()).map_err(gpu)?;
         drop(logits);
         if !emit_token(&self.tokenizer, st, root, on_text)? {
             return Ok(());

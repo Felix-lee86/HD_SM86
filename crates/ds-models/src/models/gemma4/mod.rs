@@ -13,6 +13,7 @@
 pub mod chat_template;
 pub mod config;
 pub mod cpu_ref;
+pub mod generation_policy;
 pub mod gpu_runtime;
 pub mod loader;
 pub mod model_cpu;

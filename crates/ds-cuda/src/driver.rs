@@ -221,6 +221,7 @@ type FnCuModuleLoadData = unsafe extern "C" fn(*mut CUmodule, *const c_void) -> 
 type FnCuModuleGetFunction =
     unsafe extern "C" fn(*mut CUfunction, CUmodule, *const c_char) -> CUresult;
 type FnCuModuleUnload = unsafe extern "C" fn(CUmodule) -> CUresult;
+type FnCuFuncGetParamInfo = unsafe extern "C" fn(CUfunction, usize, *mut usize, *mut usize) -> CUresult;
 type FnCuFuncSetAttribute = unsafe extern "C" fn(CUfunction, c_int, c_int) -> CUresult;
 type FnCuLaunchKernel = unsafe extern "C" fn(
     CUfunction,
@@ -276,6 +277,7 @@ struct DriverSymbols {
     cu_module_load_data: FnCuModuleLoadData,
     cu_module_get_function: FnCuModuleGetFunction,
     cu_module_unload: FnCuModuleUnload,
+    cu_func_get_param_info: Option<FnCuFuncGetParamInfo>,
     cu_func_set_attribute: FnCuFuncSetAttribute,
     cu_launch_kernel: FnCuLaunchKernel,
     cu_stream_begin_capture_v2: FnCuStreamBeginCapture,
@@ -413,6 +415,8 @@ impl DriverSymbols {
                 "cuModuleUnload",
                 FnCuModuleUnload
             ),
+            cu_func_get_param_info: unsafe { library.get::<FnCuFuncGetParamInfo>(b"cuFuncGetParamInfo") }
+                .ok().map(|symbol| *symbol),
             cu_func_set_attribute: load_symbol!(
                 library,
                 "cuFuncSetAttribute",
@@ -1288,6 +1292,39 @@ impl<'m, 'd> CudaFunc<'m, 'd> {
     /// 원시 함수 핸들.
     pub fn handle(&self) -> CUfunction {
         self.handle
+    }
+
+    /// Validates the entire CUDA parameter layout, including the absence of extra arguments.
+    pub(crate) fn validate_param_layout(
+        &self,
+        expected: &[(usize, usize)],
+        compiled_with_host: bool,
+    ) -> Result<(), String> {
+        let Some(query) = self.module.driver.symbols.cu_func_get_param_info else {
+            return if compiled_with_host {
+                Ok(())
+            } else {
+                Err("the CUDA driver lacks cuFuncGetParamInfo for checking prebuilt cubins; update the driver".into())
+            };
+        };
+        let param = |index| {
+            let (mut offset, mut size) = (0, 0);
+            let code = unsafe { query(self.handle, index, &mut offset, &mut size) };
+            (code, (offset, size))
+        };
+        for (index, &layout) in expected.iter().enumerate() {
+            let (code, actual) = param(index);
+            if code != CUDA_SUCCESS || actual != layout {
+                return Err(format!("parameter {index}: expected {layout:?}, got {actual:?} (CUDA {code})"));
+            }
+        }
+        // CUDA_ERROR_INVALID_VALUE indicates that the next parameter index is out of range.
+        const INVALID_VALUE: CUresult = 1;
+        let (code, _) = param(expected.len());
+        if code != INVALID_VALUE {
+            return Err(format!("expected exactly {} parameters (CUDA {code})", expected.len()));
+        }
+        Ok(())
     }
 
     /// `cuFuncSetAttribute(CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES)` — 48 KiB 초과 동적 smem 허용.

@@ -896,6 +896,8 @@ pub struct Gemma4GpuExec<'d> {
     /// HD-P3-D + HD-SURG-1: GPU argmax 출력/중간 버퍼 및 [밀집/희소][M-1] 검증/AR 그래프(탭 층 키).
     verify_ids: Option<DeviceBuf<'d>>,
     verify_graph: [[Option<(CudaGraphExec<'d>, Vec<usize>)>; VERIFY]; 2],
+    suppressed_tokens: Vec<u32>,
+    suppressed_tokens_dev: Option<DeviceBuf<'d>>,
     /// HD-SURG-1: 디코드(M=1..16) 호스트 임베딩 재사용 버퍼(매 토큰 힙 할당 제거) 및 1-Pass 융합 토글(`HD_DEC_FUSE`).
     embed_host: Vec<f32>,
     dec_fuse: bool,
@@ -1308,6 +1310,7 @@ impl<'d> Gemma4GpuExec<'d> {
             batch, taps: None, tap_rows: 0, rewind_floor: 0,
             graphs: [[None, None], [None, None]],
             tap_cap: 0, tap_n: 0, verify_ids: None, verify_graph: Default::default(),
+            suppressed_tokens: Vec::new(), suppressed_tokens_dev: None,
             embed_host,
             dec_fuse: !matches!(
                 std::env::var("HD_DEC_FUSE").ok().as_deref().map(str::trim),
@@ -1337,6 +1340,35 @@ impl<'d> Gemma4GpuExec<'d> {
     /// 청크 프리필 cuBLAS(FP16 GEMM)를 적재해 쓰는가(`/health` `cublas`).
     pub fn cublas_active(&self) -> bool {
         self.batch.has_cublas()
+    }
+
+    /// Installs the generation policy before verification graphs capture its device address.
+    pub fn set_suppressed_tokens(&mut self, mut ids: Vec<u32>) -> Result<(), String> {
+        if self.verify_ids.is_some() {
+            return Err("generation suppression must be configured before verification".into());
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let mut device = None;
+        if !ids.is_empty() {
+            let vocab = self.cfg.vocab_size;
+            if ids.len() >= vocab || ids.last().is_some_and(|&id| id as usize >= vocab) {
+                return Err("invalid suppress_tokens for the output vocabulary".into());
+            }
+            self.kernels.require_suppression_abi()?;
+            let bytes: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+            let buffer = self.drv.mem_alloc(bytes.len()).map_err(|e| e.to_string())?;
+            self.stream.memcpy_h2d_async(&buffer, &bytes).map_err(|e| e.to_string())?;
+            self.stream.synchronize().map_err(|e| e.to_string())?;
+            device = Some(buffer);
+        }
+        self.suppressed_tokens = ids;
+        self.suppressed_tokens_dev = device;
+        Ok(())
+    }
+
+    pub fn suppressed_tokens(&self) -> &[u32] {
+        &self.suppressed_tokens
     }
 
     /// 설정 사본.
@@ -4198,6 +4230,75 @@ mod tests {
         // 어텐션 디코드는 Split-KV 부분합(고정 주소 aux 버퍼) 경로만 사용한다(SWA·Global 정독 + 타일 공유 2곳 + 희소).
         assert_eq!(body.matches("attn_partial,").count(), 5);
         assert!(body.contains("attn_partial_o") && body.contains("attn_partial_ml"));
+    }
+
+    #[test]
+    #[ignore = "requires CUDA and Gemma-4 cubins"]
+    fn gpu_verify_recovers_after_empty_policy_rows() {
+        let drv = CudaDriver::load().unwrap();
+        drv.init().unwrap();
+        let ctx = drv.primary_ctx_retain(0).unwrap();
+        drv.ctx_set_current(ctx).unwrap();
+        {
+            let mut cfg = synthetic_cfg(false);
+            cfg.hidden_size = 128;
+            cfg.dense_inter = 128;
+            let path = temp_fitq_path("verify-recovery");
+            write_synthetic_fitq(&path, &cfg, 0x1234_5678_9abc_def1);
+            let weights = Gemma4GpuWeights::load_from_fitq(&drv, &path, &cfg).unwrap();
+            let new_exec = |use_graph| {
+                let mut exec = Gemma4GpuExec::new(&drv, cfg.clone(), &weights, 1e-6, 0.).unwrap();
+                exec.use_graph = use_graph;
+                exec.set_suppressed_tokens((2..cfg.vocab_size as u32).collect()).unwrap();
+                exec
+            };
+            let taps = [0, 1];
+            let window = [5, 6, 7, 8];
+            for use_graph in [false, true] {
+                let mut exec = new_exec(use_graph);
+                exec.prefill_tokens(&[1, 2, 3, 4, 5], 0).unwrap();
+                let warm = exec.verify_greedy(&window, 5, Some(&taps)).unwrap();
+                assert_eq!(exec.captured_taps().unwrap().1, 4);
+                assert!(warm.iter().all(|&id| id < 2));
+                let graph = exec.verify_graph[0][3].as_ref().map(|(g, _)| g.handle());
+                assert_eq!(graph.is_some(), use_graph);
+
+                // Corrupt just the two permitted output rows of the test LM head in
+                // place. The graph and the KV writes still run on the actual GPU.
+                let scale_ptr = exec.lm_head.s_row;
+                let mut saved = [0u8; 4];
+                drv.memcpy_d2h_async_at(&mut saved, scale_ptr, &exec.stream).unwrap();
+                exec.stream.synchronize().unwrap();
+                let nan_scales = [0, 0x7e, 0, 0x7e]; // Two FP16 quiet NaNs.
+                drv.memcpy_h2d_async_at(scale_ptr, &nan_scales, &exec.stream).unwrap();
+                exec.stream.synchronize().unwrap();
+                let error = exec.verify_greedy(&[9, 10, 11, 12], 9, Some(&taps)).unwrap_err();
+                assert!(error.contains("no selectable output token"));
+                assert!(error.contains("prefill again from position 0"));
+                assert_eq!(exec.position(), 0);
+                assert!(exec.captured_taps().is_none());
+                assert!(exec.rewind_verified(9).is_err());
+                assert!(exec.verify_greedy(&window, 9, Some(&taps)).is_err());
+                assert_eq!(exec.verify_graph[0][3].as_ref().map(|(g, _)| g.handle()), graph);
+                drv.memcpy_h2d_async_at(scale_ptr, &saved, &exec.stream).unwrap();
+                exec.stream.synchronize().unwrap();
+
+                let mut clean = new_exec(use_graph);
+                let prompt = [13, 14, 15];
+                assert_eq!(exec.prefill_tokens(&prompt, 0).unwrap(), clean.prefill_tokens(&prompt, 0).unwrap());
+                let recovered = exec.verify_greedy(&window, 3, Some(&taps)).unwrap();
+                assert_eq!(recovered, clean.verify_greedy(&window, 3, Some(&taps)).unwrap());
+                assert!(recovered.iter().all(|&id| id < 2));
+                let next = exec.verify_greedy(&[recovered[3]], 7, None).unwrap();
+                assert_eq!(next, clean.verify_greedy(&[recovered[3]], 7, None).unwrap());
+                assert!(next[0] < 2);
+                assert_eq!(exec.forward_token(next[0], 8, true).unwrap(),
+                    clean.forward_token(next[0], 8, true).unwrap());
+                eprintln!("graph={use_graph}, warm={warm:?}, error={error}, recovered={recovered:?}, next={next:?}");
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+        drv.primary_ctx_release(0).unwrap();
     }
 
     #[test]

@@ -1455,6 +1455,26 @@ impl Gemma4SpecStats {
     }
 }
 
+/// Excludes model-declared output IDs from the existing host selectors.
+pub fn mask_suppressed_logits(logits: &mut [f32], ids: &[u32]) {
+    for &id in ids {
+        logits[id as usize] = f32::NEG_INFINITY;
+    }
+}
+
+/// Rejects the selectors' legacy token-0 fallback when suppression is active.
+pub fn check_suppressed_selection(logits: &[f32], token: u32, ids: &[u32]) -> R<u32> {
+    if !ids.is_empty() && !logits.get(token as usize).is_some_and(|&x| x > f32::NEG_INFINITY) {
+        return Err("no selectable output token after applying suppress_tokens".into());
+    }
+    Ok(token)
+}
+
+pub fn select_suppressed_greedy(logits: &mut [f32], ids: &[u32]) -> R<u32> {
+    mask_suppressed_logits(logits, ids);
+    check_suppressed_selection(logits, argmax_first(logits), ids)
+}
+
 /// 탐욕 생성: 탭 캡처 프리필 → (검증 M=K+1 → 수락 → 컨텍스트 갱신 + 드래프트) 반복.
 /// 결과 토큰은 AR(M=1, 같은 프리필)과 같다. `eos`를 만나면 그 토큰까지(포함), 최대 `n_gen`개.
 pub fn gemma4_spec_generate<'d>(
@@ -1475,9 +1495,9 @@ pub fn gemma4_spec_generate<'d>(
     let p = prompt.len();
     let tap_from = p.saturating_sub(dr.tap_rows());
     let t0 = Instant::now();
-    let logits = ex.prefill_tokens_tapped(prompt, 0, &taps, tap_from, |e, rows, pos0| dr.ctx_from_taps(e, rows, pos0, prompt))?;
+    let mut logits = ex.prefill_tokens_tapped(prompt, 0, &taps, tap_from, |e, rows, pos0| dr.ctx_from_taps(e, rows, pos0, prompt))?;
     dr.set_ctx_start(tap_from);
-    let mut root = argmax_first(&logits);
+    let mut root = select_suppressed_greedy(&mut logits, ex.suppressed_tokens())?;
     st.prefill_s = t0.elapsed().as_secs_f64();
     let t1 = Instant::now();
     let max_ctx = ex.config().max_ctx;

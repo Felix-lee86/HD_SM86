@@ -722,12 +722,36 @@ pub fn fused_norm_smem(h: usize, bufs: usize) -> Result<u32, String> {
     to_u32("smem", b)
 }
 
+const DECODE_STEM: &str = "gemma4_decode_sm86";
+const ARGMAX_S1: &str = "gemma4_argmax_s1_f32";
+const ARGMAX_S2: &str = "gemma4_argmax_s2_f32";
+const POLICY_ARGMAX_S2: &str = "gemma4_argmax_s2_suppressed_v1_f32";
+const POLICY_MASK: &str = "gemma4_suppress_logits_f32";
+const ARGMAX_S2_PARAMS: &[(usize, usize)] = &[(0, 8), (8, 8), (16, 8), (24, 4), (28, 4)];
+
+fn decode_abi_error(detail: &str) -> String {
+    format!("incompatible {DECODE_STEM}.cubin: {detail}. Rebuild the decode cubin from matching sources \
+             for your GPU, or remove HD_CUBIN_DIR and rebuild the host without DS_CUBIN_DIR")
+}
+
+fn validate_decode_kernel(
+    module: &CudaModule<'_>,
+    symbol: &str,
+    params: &[(usize, usize)],
+    compiled_with_host: bool,
+) -> Result<(), String> {
+    module.function(symbol).map_err(|e| decode_abi_error(&format!("{symbol}: {e}")))?
+        .validate_param_layout(params, compiled_with_host)
+        .map_err(|e| decode_abi_error(&format!("{symbol}: {e}")))
+}
+
 /// 커널 모듈 + 안전 런치 래퍼. 모든 포인터 인자는 디바이스 주소(`u64`)다.
 pub struct Gemma4Kernels<'d> {
     /// 로드된 cubin 모듈(`load()` = [`GEMMA4_CUBIN_STEMS`] 전부, `load_module()` = 1개).
     modules: Vec<CudaModule<'d>>,
     /// 커널 이름 → `modules` 인덱스. 첫 조회 때 채우는 라우팅 캐시(이름이 곧 라우팅 키).
     routes: Mutex<HashMap<String, usize>>,
+    suppression_abi: Result<(), String>,
     /// HD-P3-B3: 단일 블록 norm·라우터 완전 전개판(`*_n{11,15,21}`, `gemma4_router_topk_e128`) 사용
     /// (`HD_FASTNORM`, 기본 ON). 원판과 비트 동일하다.
     fast: bool,
@@ -768,23 +792,44 @@ impl<'d> Gemma4Kernels<'d> {
 
     fn load_modules(driver: &'d CudaDriver, stems: &[&str]) -> Result<Self, String> {
         let mut modules = Vec::with_capacity(stems.len());
-        for stem in stems {
+        let mut routes = HashMap::new();
+        let mut suppression_abi = Err(decode_abi_error("generation suppression needs the decode module"));
+        for &stem in stems {
             let image = embedded_cubin(stem).ok_or_else(|| {
                 format!(
                     "내장 cubin `{stem}`이 없다(mock 빌드: nvcc 필요, DS_CUBIN_DIR 또는 HD_CUBIN_DIR 지정)"
                 )
             })?;
-            modules.push(
-                driver
-                    .module_load_data(image)
-                    .map_err(|e| format!("cubin 모듈 `{stem}` 로드 실패: {e}"))?,
-            );
+            let module = driver.module_load_data(image)
+                .map_err(|e| format!("cubin 모듈 `{stem}` 로드 실패: {e}"))?;
+            if stem == DECODE_STEM {
+                let compiled_with_host = option_env!("HD_SM86_PREBUILT").is_none()
+                    && crate::cubin_registry::EMBEDDED_CUBINS.iter().any(|&(name, bytes)| {
+                        name == stem && std::ptr::eq(bytes, image)
+                    });
+                validate_decode_kernel(&module, ARGMAX_S1,
+                    &[(0, 8), (8, 4), (12, 4), (16, 8), (24, 8), (32, 4)], compiled_with_host)?;
+                validate_decode_kernel(&module, ARGMAX_S2, ARGMAX_S2_PARAMS, compiled_with_host)?;
+                routes.extend([ARGMAX_S1, ARGMAX_S2].map(|name| (name.to_owned(), modules.len())));
+                suppression_abi = validate_decode_kernel(&module, POLICY_ARGMAX_S2,
+                    ARGMAX_S2_PARAMS, compiled_with_host)
+                    .and_then(|()| validate_decode_kernel(&module, POLICY_MASK,
+                        &[(0, 8), (8, 4), (16, 8), (24, 4)], compiled_with_host));
+                if suppression_abi.is_ok() {
+                    routes.extend([POLICY_ARGMAX_S2, POLICY_MASK].map(|name| (name.to_owned(), modules.len())));
+                }
+            }
+            modules.push(module);
         }
         let fast = !matches!(
             std::env::var("HD_FASTNORM").ok().as_deref().map(str::trim),
             Some("0") | Some("off") | Some("false")
         );
-        Ok(Self { modules, routes: Mutex::new(HashMap::new()), fast })
+        Ok(Self { modules, routes: Mutex::new(routes), suppression_abi, fast })
+    }
+
+    pub(crate) fn require_suppression_abi(&self) -> Result<(), String> {
+        self.suppression_abi.as_ref().copied().map_err(Clone::clone)
     }
 
     /// 커널 이름으로 소속 모듈의 함수를 조회한다(첫 조회 때 모듈을 찾아 라우팅 캐시에 기록).
@@ -1262,6 +1307,23 @@ impl<'d> Gemma4Kernels<'d> {
         part_i: u64,
         m: usize,
     ) -> Result<(), String> {
+        self.argmax_2pass_impl(stream, logits, ld, vocab, out_ids, part_v, part_i, m, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn argmax_2pass_suppressed(
+        &self, stream: &CudaStream<'_>, logits: u64, ld: u32, vocab: u32,
+        out_ids: u64, part_v: u64, part_i: u64, m: usize, suppression: (u64, u32),
+    ) -> Result<(), String> {
+        self.require_suppression_abi()?;
+        self.argmax_2pass_impl(stream, logits, ld, vocab, out_ids, part_v, part_i, m, Some(suppression))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn argmax_2pass_impl(
+        &self, stream: &CudaStream<'_>, logits: u64, ld: u32, vocab: u32,
+        out_ids: u64, part_v: u64, part_i: u64, m: usize, suppression: Option<(u64, u32)>,
+    ) -> Result<(), String> {
         const NBLK: u32 = 64;
         ensure_dim("M", m)?;
         check_f32_ptr("logits", logits)?;
@@ -1271,11 +1333,19 @@ impl<'d> Gemma4Kernels<'d> {
         let rows = to_i32("M", m)?;
         let nblki = NBLK as i32;
         let p1 = Gemma4LaunchPlan { grid: [NBLK, to_u32("M", m)?, 1], block: 256, smem: 0 };
+        if let Some((ids, count)) = suppression {
+            let plan = Gemma4LaunchPlan {
+                grid: [count.div_ceil(128), to_u32("M", m)?, 1], block: 128, smem: 0,
+            };
+            let mut args = kargs![logits, ld, ids, count];
+            unsafe { self.launch(POLICY_MASK, plan, stream, &mut args)? };
+        }
         let mut a1 = kargs![logits, ld, vocab, part_v, part_i, rows];
-        unsafe { self.launch("gemma4_argmax_s1_f32", p1, stream, &mut a1)? };
+        unsafe { self.launch(ARGMAX_S1, p1, stream, &mut a1)? };
         let p2 = Gemma4LaunchPlan { grid: [to_u32("M", m)?, 1, 1], block: 64, smem: 0 };
+        let stage2 = if suppression.is_some() { POLICY_ARGMAX_S2 } else { ARGMAX_S2 };
         let mut a2 = kargs![part_v, part_i, out_ids, nblki, rows];
-        unsafe { self.launch("gemma4_argmax_s2_f32", p2, stream, &mut a2) }
+        unsafe { self.launch(stage2, p2, stream, &mut a2) }
     }
 
     /// HD-SURG-1: 31B FITQ2 GeGLU + RHT-128 + A8(b128) 1-Pass(`gemma4_geglu_q128_f32`).
@@ -2577,6 +2647,113 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[ignore = "requires CUDA and embedded Gemma-4 cubins"]
+    fn gpu_suppression_masks_target_rows_and_rejects_empty_selection() {
+        use crate::{driver::CU_STREAM_NON_BLOCKING, gemma4_dflash::accept_len};
+
+        let driver = CudaDriver::load().unwrap();
+        driver.init().unwrap();
+        let ctx = driver.primary_ctx_retain(0).unwrap();
+        driver.ctx_set_current(ctx).unwrap();
+        {
+            let kernels = Gemma4Kernels::load(&driver).unwrap();
+            let stream = driver.stream_create(CU_STREAM_NON_BLOCKING).unwrap();
+            let neg = f32::NEG_INFINITY;
+            let values = [[9.0f32, 5.0, 5.0, 1.0], [9.0, 0.0, 6.0, 6.0], [9.0, neg, f32::NAN, neg]];
+            let logits = driver.mem_alloc(48).unwrap();
+            let ids = driver.mem_alloc(4).unwrap();
+            let out = driver.mem_alloc(12).unwrap();
+            let part_v = driver.mem_alloc(3 * 64 * 4).unwrap();
+            let part_i = driver.mem_alloc(3 * 64 * 4).unwrap();
+            let bytes: Vec<_> = values.into_iter().flatten().flat_map(f32::to_le_bytes).collect();
+            let suppress = 0u32.to_le_bytes();
+            stream.memcpy_h2d_async(&ids, &suppress).unwrap();
+            let select = |m: usize, policy| {
+                stream.memcpy_h2d_async(&logits, &bytes).unwrap();
+                if let Some(policy) = policy {
+                    kernels.argmax_2pass_suppressed(&stream, logits.as_raw(), 4, 4, out.as_raw(),
+                        part_v.as_raw(), part_i.as_raw(), m, policy).unwrap();
+                } else {
+                    kernels.argmax_2pass(&stream, logits.as_raw(), 4, 4, out.as_raw(),
+                        part_v.as_raw(), part_i.as_raw(), m).unwrap();
+                }
+                let mut raw = [0u8; 12];
+                driver.memcpy_d2h_async_at(&mut raw[..m * 4], out.as_raw(), &stream).unwrap();
+                stream.synchronize().unwrap();
+                raw[..m * 4].chunks_exact(4)
+                    .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(select(3, None), [0, 0, 0]);
+            let policy = Some((ids.as_raw(), 1));
+            assert_eq!(select(1, policy), [1]);
+            let target = select(3, policy);
+            assert_eq!(target, [1, 2, u32::MAX]);
+            let window = [3, 1, 0]; // One accepted token, then a suppressed draft.
+            let keep = accept_len(&window, &target);
+            assert_eq!(keep, 2);
+            assert_eq!(target[keep - 1], 2); // The fallback is an allowed target token.
+        }
+        driver.primary_ctx_release(0).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires CUDA and a selected Gemma-4 decode cubin"]
+    fn gpu_decode_abi_and_multiblock_suppression() {
+        let drv = CudaDriver::load().unwrap();
+        drv.init().unwrap();
+        let ctx = drv.primary_ctx_retain(0).unwrap();
+        drv.ctx_set_current(ctx).unwrap();
+        {
+            let expected = std::env::var("HD_TEST_DECODE_ABI").unwrap_or_else(|_| "policy".into());
+            let loaded = Gemma4Kernels::load(&drv);
+            if expected == "incompatible" {
+                let err = loaded.err().expect("incompatible legacy ABI was accepted");
+                assert!(err.contains(ARGMAX_S2) && err.contains("expected exactly 5 parameters"));
+                eprintln!("{err}");
+            } else {
+                assert!(expected == "legacy" || expected == "policy");
+                let kernels = loaded.unwrap();
+                let stream = drv.stream_create(crate::driver::CU_STREAM_NON_BLOCKING).unwrap();
+                const V: usize = 132;
+                let mut values = [1f32; V];
+                values[129] = 100.0;
+                values[130] = f32::INFINITY;
+                values[131] = 2.0;
+                let bytes: Vec<_> = values.into_iter().flat_map(f32::to_le_bytes).collect();
+                let logits = drv.mem_alloc(V * 4).unwrap();
+                let out = drv.mem_alloc(4).unwrap();
+                let part_v = drv.mem_alloc(64 * 4).unwrap();
+                let part_i = drv.mem_alloc(64 * 4).unwrap();
+                stream.memcpy_h2d_async(&logits, &bytes).unwrap();
+                let read = || {
+                    let mut raw = [0u8; 4];
+                    stream.memcpy_d2h_async(&mut raw, &out).unwrap();
+                    stream.synchronize().unwrap();
+                    u32::from_le_bytes(raw)
+                };
+                kernels.argmax_2pass(&stream, logits.as_raw(), V as u32, V as u32, out.as_raw(),
+                    part_v.as_raw(), part_i.as_raw(), 1).unwrap();
+                assert_eq!(read(), 130);
+                if expected == "legacy" {
+                    let err = kernels.require_suppression_abi().unwrap_err();
+                    assert!(err.contains(POLICY_ARGMAX_S2) && err.contains("Rebuild"));
+                    eprintln!("{err}");
+                } else {
+                    let ids: Vec<_> = (0..131u32).flat_map(u32::to_le_bytes).collect();
+                    let mask = drv.mem_alloc(ids.len()).unwrap();
+                    stream.memcpy_h2d_async(&mask, &ids).unwrap();
+                    kernels.argmax_2pass_suppressed(&stream, logits.as_raw(), V as u32, V as u32,
+                        out.as_raw(), part_v.as_raw(), part_i.as_raw(), 1, (mask.as_raw(), 131)).unwrap();
+                    assert_eq!(read(), 131);
+                    eprintln!("policy: 131 suppressed IDs across two blocks, selected ID 131");
+                }
+            }
+        }
+        drv.primary_ctx_release(0).unwrap();
     }
 
     /// HD-DEC-SPEED: 검증 M=2..8 packed GEMV(`gemma4_verify4_*`·`gemma4_verify_w16_*`, x 링 스트리밍판과

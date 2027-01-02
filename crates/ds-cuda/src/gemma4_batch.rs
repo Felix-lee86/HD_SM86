@@ -1692,6 +1692,10 @@ impl<'d> Gemma4GpuExec<'d> {
     /// 돌려준다. 로짓 [M, vocab] D2H와 호스트 argmax가 없다. `taps`면 층 종료 잔차 [5][M][H]도 캡처한다.
     /// M=4~8·탭 캡처는 행 수별 CUDA Graph로 캐시한다(`HD_CUDA_GRAPH`). 행 로짓은 [`Self::forward_batch_tokens`]와 같은
     /// `enqueue_rows` 산출이라 AR M=1과 비트 동일하다.
+    ///
+    /// If policy selection fails after the GPU writes KV, the entire sequence is discarded.
+    /// Start a new prefill at position 0 before resuming generation. This recovery applies
+    /// to a synchronized no-candidate result, independently of CUDA execution errors.
     pub fn verify_greedy(
         &mut self,
         tokens: &[u32],
@@ -1774,10 +1778,17 @@ impl<'d> Gemma4GpuExec<'d> {
             .memcpy_d2h_async_at(&mut raw[..4 * m], ids_dev, &self.stream)
             .map_err(|e| e.to_string())?;
         self.stream.synchronize().map_err(|e| e.to_string())?;
+        let ids: Vec<_> = raw[..4 * m].chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        if ids.contains(&u32::MAX) {
+            self.reset_kv();
+            return Err("no selectable output token after applying suppress_tokens; KV reset, prefill again from position 0".into());
+        }
         self.kv_pos = end;
         self.tap_rows = if taps.is_some() { m } else { 0 };
         self.rewind_floor = start_pos + 1;
-        Ok(raw[..4 * m].chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+        Ok(ids)
     }
 
     /// 검증 로짓 행별 argmax(HD-SURG-1: 64블록 2-Pass 병렬 argmax, `M=1..8` 공용).
@@ -1786,7 +1797,12 @@ impl<'d> Gemma4GpuExec<'d> {
         let base = self.verify_ids.as_ref().ok_or("검증 ID 버퍼 없음")?.as_raw();
         let (part_v, part_i) = (base + 256, base + 256 + (VERIFY * 64 * 4) as u64);
         let vocab = self.cfg.vocab_size as u32;
-        self.kernels.argmax_2pass(&self.stream, logits, vocab, vocab, base, part_v, part_i, m)
+        if let Some(ids) = &self.suppressed_tokens_dev {
+            self.kernels.argmax_2pass_suppressed(&self.stream, logits, vocab, vocab, base,
+                part_v, part_i, m, (ids.as_raw(), self.suppressed_tokens.len() as u32))
+        } else {
+            self.kernels.argmax_2pass(&self.stream, logits, vocab, vocab, base, part_v, part_i, m)
+        }
     }
 
     /// HD-P3-D: [`Self::prefill_tokens`]와 같은 분할(청크/M=1)·같은 커널로 프리필하면서 위치 `tap_from` 이후 행의
