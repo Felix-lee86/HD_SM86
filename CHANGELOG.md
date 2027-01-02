@@ -2,6 +2,31 @@
 
 이 프로젝트는 [Semantic Versioning](https://semver.org/lang/ko/)을 따르며, 이 문서는 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/) 형식을 참고합니다.
 
+## [1.2.0] - 2027-01-02 (전 3종 Zero-VRAM 공용 비전 인프라 + `sm_86` 커널 최적화 + 멀티턴 SWA 링 512 확장)
+
+### 추가 (Added)
+- **공용 비전 전처리 크레이트 (`crates/vision-isp`)**: 순수 Rust CPU ISP. Gemma-4 실제 학습 지원 티어(`70/140/280/560/1,120` soft tokens, `1,120` 초과 외삽 금지), 공식 `BicubicAa`, `DS_VISION_UPSCALE_SMALL=0`, `1,120` Global 출하 기본값(`DS_VISION_REMOSAIC=1` 옵트인)을 구현했다.
+- **Gemma-4 전 3종 Zero-VRAM 비전 인코더 (`gemma4_vision.rs`, `gemma4_vision_sm86.cu`)**:
+  - `26B-A4B` · `31B`: 27층 `gemma4_vision` ViT (`scaling=1.0`, `q/k/v_norm`, 2D RoPE `theta=100`, GeGLU, 3×3 풀링×`√1152`, `std_scale`, `embed_vision`) + `sm_86` FP16 Tensor Core FlashAttention(`hd=72`, `grid=(qtile, head)` L2 공유, **`4.22×`**, 공식 골든 `cos=0.999990~0.999997`).
+  - `12B`: `gemma4_unified_vision` (10텐서 `99.8 MB` 직결 경로) 자동 분기 로드.
+  - 기존 FITQ 2.0 본체 재양자화 없이 모델 폴더 사이드카 `vision.safetensors` 자동 감지로 `256K` VRAM 예산 유지.
+- **이미지 임베딩 주입 · 양방향 어텐션 마스크 · 통합 캐시 (`vision_cache.rs`, `gemma4_imma_sm86.cu`)**:
+  - 이미지 그룹 전용 양방향 어텐션 커널(`_mm`) 분리 추가(텍스트 전용 경로 오버헤드 0).
+  - 순수 Rust SHA-256 `(VISION_MODEL_GEMMA4, w, h, rgb)` 키 + Host RAM LRU (`DS_VISION_CACHE_MB`, `0`=비활성) + 멀티턴 `kv_image_spans` 바인딩 및 이미지 요청 마지막 토큰 `forward_token` 통일(Full/Short `3/3 exact`, `A→B→A` 오염 0, `[A]→[A,B]` 부분 프리픽스).
+- **서빙 멀티모달 활성화 (`ds-server`)**: `vision.safetensors` 로드 시 `/health` `vision=true` 및 OpenAI/Anthropic/Responses `image_url`(data URI base64) 지원.
+- **공식 성적표 & 문답**: `docs/BENCHMARK_HYANGDAN_v1.2.0_2027-01-02.png` (9축 통합 수묵 화첩), `docs/RELEASE_QA_v1.2.0.md`.
+
+### 성능 개선 및 수정 (Changed / Fixed)
+- **`sm_86` 커널 최적화 7종 (`a16fa41..401c63a`)**: MoE `gu_post` down A8 융합+벡터 FWHT, FITQ2 K블록 타일 선행 발행, 밀집 `plain8` 워프별 이중 버퍼, 압축 타일·전문가 입력 3단 비동기 복사+전치 MMA, 전문가 입력 패딩 축소, `grouped` 프리필 이중 버퍼, 라우터 BF16 텐서코어 교체(`-69.6%`).
+- **멀티턴 SWA 물리 링 여유 512행 확장 (`0c8c8b6`)**: `SWA_RING_EXTRA_CAP=512` 및 `exec.swa_ring_slack()` 단일화로 Gemma-4 사고 채널(`<thought>`) 제거 시에도 512토큰 이내 Prefix KV를 무오염 재사용(`31B` 100턴 체인 `600초+ → 129.7초`, `26B` `47.2 → 27.4초`, `12B` `35.7초`).
+
+### 성능 및 검증 (1차 실측, `0c8c8b6`, RTX 3090 24GB 단독)
+- **SpeedBench 8분야 (Thinking ON, 공식 MTP)**: `12B` `201.9 ~ 322.8` · `26B-A4B` **`250.1 ~ 350.2`** (한국어 QA **`303.6`**, Hard `131K` **`310.4`**) · `31B` `121.4 ~ 194.4 tok/s` (한국어 QA `160.6`, Hard `131K 158.8`).
+- **누적 `0~4,096` 디코드**: `26B` 평균 **`356.4 tok/s`**(`-4.07%`) · `12B 313.9` (`-33.2%`) · `31B 195.2` (`-43.2%`), `26B` 경계 `4K→256K` `12.58 → 11.95 ms` (`-5.07%`), 4K 프리필 `10,891 tok/s` (V2 희소 256K `9,761`).
+- **비전 전 3종 완결 (`1,120` Global)**: 합성 6종 형식무관 CER `31B 0.038 · 26B 0.049 · 12B 0.077`, 실사 8종 `31B 0.652 · 26B 0.640 · 12B 0.481` (94MP 포함 8/8 HTTP 200), 공인 18종 **`31B 85.0%`** · `26B 80.7%` · `12B 80.5%`, 통합 캐시 TTFT `2.5~5.1×` (ViT `0ms`, 전 3종 Full/Short `3/3 exact`, `A→B→A` 오염 0), `256K` 상주/피크 VRAM `12B 9.54/9.64 · 26B 15.94/16.60 · 31B 22.40/23.07 GiB` (OOM 0).
+- **통합 JSON/도구/100턴 체인 (`strict_eval.py`)**: 전 3종 `100/100` 완주 (`26B 27.4s`, `12B 35.7s`, `31B 129.7s`, 결함/누출/`watchdog`/VRAM 누수 0, `31B` JSON `5/5`).
+- **무결성**: `18 cubin / 640함수 0 spill / 0 stack / 0 LDL·STL / 0 warning`, `cargo build --release` 경고 0, `cargo test` `398/398` PASS, 전 3종 `AR == MTP` 3/3 100% 비트 동일.
+
 ## [1.1.0] - 2027-01-01 (Gemma-4 전 3종 통합 릴리스 — 12B Dense · 26B-A4B MoE · 31B Dense)
 
 ### 추가 (Added)

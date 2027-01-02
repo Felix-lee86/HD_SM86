@@ -1,84 +1,94 @@
-# 향단엔진 (`HD_SM86`) — 단일 RTX 3090 24GB에서 Gemma-4 전 3종(12B · 26B-A4B · 31B)을 256K까지 품는 Direct Rust + CUDA 추론 엔진
+# 향단엔진 (`HD_SM86`) — 단일 RTX 3090 24GB에서 Gemma-4 전 3종(12B · 26B-A4B · 31B)의 텍스트·비전을 256K까지 품는 Direct Rust + CUDA 추론 엔진
 
-**향단엔진 (`HD_SM86`, Hyangdan SM86)** 은 Python 런타임 없이 Direct Rust + `sm_86` 오프라인 `.cubin`으로 구동되는 Gemma-4 전용 추론 엔진입니다. **단일 RTX 3090 24GB** 한 장에서 **Gemma-4 전 3종(`12B Dense` · `26B-A4B MoE` · `31B Dense`) FITQ 2.0 본체 + Google 공식 MTP 드래프터 + `256K`(`262,144`) 풀 상주**를 실현합니다.
+**향단엔진 (`HD_SM86`, Hyangdan SM86)** 은 Python 런타임 없이 Direct Rust + `sm_86` 오프라인 `.cubin`으로 구동되는 Gemma-4 전용 추론 엔진입니다. **단일 RTX 3090 24GB** 한 장에서 **Gemma-4 전 3종(`12B Dense` · `26B-A4B MoE` · `31B Dense`) FITQ 2.0 본체 + Google 공식 MTP 드래프터 + Zero-VRAM 공용 비전 + `256K`(`262,144`) 풀 상주**를 실현합니다.
 
-![향단엔진 v1.1.0 공식 성적표](docs/BENCHMARK_HYANGDAN_v1.1.0_2027-01-01.png)
+![향단엔진 v1.2.0 공식 성적표](docs/BENCHMARK_HYANGDAN_v1.2.0_2027-01-02.png)
 
-> 전 3종 통합 검수 문답은 [docs/RELEASE_QA_v1.1.0.md](docs/RELEASE_QA_v1.1.0.md), 변경 이력은 [CHANGELOG.md](CHANGELOG.md)를 보십시오. (이전 v1.0.0 문답: [docs/RELEASE_QA_v1.0.0.md](docs/RELEASE_QA_v1.0.0.md))
+> 전 3종 통합 검수 문답은 [docs/RELEASE_QA_v1.2.0.md](docs/RELEASE_QA_v1.2.0.md), 변경 이력은 [CHANGELOG.md](CHANGELOG.md)를 보십시오. (이전 문답: [v1.1.0](docs/RELEASE_QA_v1.1.0.md) · [v1.0.0](docs/RELEASE_QA_v1.0.0.md))
 
 ---
 
-## v1.1.0 전 3종 최종 실측 성적표 (RTX 3090 24GB 단독, Linux, 커밋 `140bb02`)
+## v1.2.0 전 3종 최종 실측 성적표 (RTX 3090 24GB 단독, Linux, 커밋 `0c8c8b6`)
 
-### 1. 모델별 핵심 지표 요약 (`256K` 풀 상주 · Google 공식 MTP)
+### 1. 모델별 텍스트 + 비전 핵심 지표 요약 (`256K` 풀 상주 · Google 공식 MTP · Zero-VRAM 비전)
 
 | 항목 | Gemma-4 12B Dense | **Gemma-4 26B-A4B MoE** | Gemma-4 31B Dense |
 |---|---:|---:|---:|
-| 양자화 (FITQ 2.0) | `4.00 bpw` (`7.00 GiB`) | **`3.80 bpw` (`12.34 GiB`)** | `3.40 bpw` (`14.53 GiB`) |
-| Google 공식 MTP 드래프터 | `213 MB` (`K=4`) | **`202 MB` (`K=4`)** | `236 MB` (`K=6`) |
-| 상주 VRAM (`256K` 풀 상주) | **`9.46 GiB`** | **`15.90 GiB`** | **`22.21 GiB`** |
-| SpeedBench 8분야 (`tok/s`) | `209.7 ~ 305.8` | **`218.0 ~ 309.8`** | `128.4 ~ 191.8` |
-| 한국어 산문 / QA (`tok/s`) | `174.9 / 195.6` | **`212.9 / 226.0`** | `99.6 / 115.6` |
-| 장문 Hard `131K` (`tok/s`) | `248.1` | **`286.8`** (읽기 `8,432`) | `141.5` |
-| 지능 (`fixed-12`) | `10/12` | `11/12` | **`12/12`** |
-| 장문 바늘찾기 (`NIAH`) | `128K` **`3/3`** | `128K` **`3/3`** · `256K` **`3/3`** | `128K` **`3/3`** · `256K` **`3/3`** |
-| 100턴 연속·병렬 에이전트 체인 | **`100/100`** (`29.9초`) | **`100/100`** (`21.4초`) | **`100/100`** (`135.2초`) |
-| 무손실 정합 (`AR == MTP`) | **100% 비트 동일** | **100% 비트 동일** | **100% 비트 동일** |
+| 양자화 (FITQ 2.0) + 공식 MTP | `4.00 bpw` + MTP `K=4` | **`3.80 bpw` + MTP `K=4`** | `3.40 bpw` + MTP `K=6` |
+| 비전 사이드카 (`vision.safetensors`) | Unified `99.8 MB` (10텐서) | **27L ViT `1,145.6 MB`** | 27L ViT `1,151.5 MB` |
+| 상주 / 비전 피크 VRAM (`256K` 풀 상주) | **`9.54 / 9.64 GiB`** | **`15.94 / 16.60 GiB`** | **`22.40 / 23.07 GiB`** |
+| SpeedBench 8분야 (`tok/s`, Thinking ON) | `201.9 ~ 322.8` | **`250.1 ~ 350.2`** | `121.4 ~ 194.4` |
+| 한국어 산문 / QA (`tok/s`) | `230.0 / 226.7` | **`262.9 / 303.6`** | `128.7 / 160.6` |
+| 장문 Hard `131K` (`tok/s`) | `216.9` | **`310.4`** | `158.8` |
+| 연속 누적 `0~4,096` 평균 (`tok/s`) | `313.9` (`-33.2%`) | **`356.4`** (`-4.07%`) | `195.2` (`-43.2%`) |
+| 지능 (`fixed-12`) / 바늘찾기 (`NIAH`) | `10/12` · `128K 2/3`* | `11/12` · **`128K/256K 3/3`** | **`12/12`** · **`256K 3/3`** |
+| 100턴 연속·병렬 에이전트 체인 | **`100/100`** (`35.7초`) | **`100/100`** (`27.4초`) | **`100/100`** (`129.7초`) |
+| **비전 V1 합성 6종 OCR (형식무관 CER ↓)** | `0.077` (`01` `0.046`) | **`0.049`** (`01` `0.030`) | **`0.038`** (`4K표 0.017`) |
+| **비전 V2 실사 8종 (94MP 노선도 포함)** | `0.481` (`8/8` HTTP 200) | **`0.640`** (`8/8` HTTP 200) | **`0.652`** (`8/8` HTTP 200) |
+| **비전 V3 공인 18종 (DocVQA·OCRBench 등)** | `80.5%` | `80.7%` | **`85.0%`** (PASS) |
+| **비전 V5 통합 캐시 TTFT (미스 → 히트)** | `0.88 → 0.35s` (`2.5×`) | `0.92 → 0.29s` (`3.2×`) | **`1.48 → 0.29s` (`5.1×`)** |
+| 무손실 정합 (`AR == MTP` · 캐시 `OFF == ON`) | **100% 비트 동일** | **100% 비트 동일** | **100% 비트 동일** |
 
-- **커널·빌드 무결성:** `17 cubin` / `624함수` 전원 `0 spill / 0 stack / 0 LDL·STL / 0 warning` · `cargo build --release` 경고 `0` · `cargo test` 실패 `0`
-- **에이전트 안정성:** 100턴 감사 체인(총 141회 도구 호출 · 20회 3중 병렬 · 10/20/30/50/100턴 구간 점검) 전 3종 인자 깨짐 `0` · 탈선 `0` · `watchdog` `0` · 메모리 누수 `0 B` · 단독 `<channel|>` 제어 토큰 누출 `0` (`26B` 재검증 `5/5` PASS)
+*\* `12B` 기본값(희소 A안) `NIAH 128K 2/3`(1바늘 누락, 정독 모드로 우회 가능). 전 3종 OOM `0`, `A→B→A` 비전 KV 오염 `0`, 100턴 체인 결함/특수토큰 누출/`watchdog`/VRAM 누수 `0`.*
+
+- **커널·빌드 무결성:** `18 cubin` / `640함수` 전원 `0 spill / 0 stack / 0 LDL·STL / 0 warning` · `cargo build --release` 경고 `0` · `cargo test` **`398/398`** PASS
 
 ### 2. SpeedBench 8분야 개별 디코드 (`tok/s`, Thinking ON, Google 공식 MTP)
 
 | 분야 | 12B (`K=4`) | **26B-A4B (`K=4`)** | 31B (`K=6`) |
 |---|---:|---:|---:|
-| **math** | `305.8` | **`309.8`** | `189.8` |
-| **code** | `253.7` | **`287.6`** | `168.5` |
-| **reasoning** | `270.9` | **`286.8`** | `191.8` |
-| **pattern** | `253.9` | **`280.3`** | `143.8` |
-| **json** | `261.9` | **`277.4`** | `183.5` |
-| **literature** | `209.7` | **`269.1`** | `132.8` |
-| **random** | `242.0` | **`259.8`** | `128.4` |
-| **prose** | `226.2` | **`218.0`** | `141.1` |
-| **한국어 산문 / QA** | `174.9 / 195.6` | **`212.9 / 226.0`** | `99.6 / 115.6` |
-| **장문 Hard `131K`** | `248.1` | **`286.8`** | `141.5` |
+| **json** | `253.2` | **`350.2`** | `178.7` |
+| **math** | `322.8` | **`346.3`** | `177.3` |
+| **code** | `282.0` | **`342.8`** | `194.4` |
+| **reasoning** | `315.9` | **`339.7`** | `169.7` |
+| **pattern** | `246.7` | **`304.3`** | `167.5` |
+| **prose** | `224.8` | **`287.2`** | `142.2` |
+| **random** | `222.4` | **`252.9`** | `140.6` |
+| **literature** | `201.9` | **`250.1`** | `121.4` |
+| **한국어 산문 / QA** | `230.0 / 226.7` | **`262.9 / 303.6`** | `128.7 / 160.6` |
+| **장문 Hard `131K`** | `216.9` | **`310.4`** | `158.8` |
 
-### 3. `4K ~ 256K` 장문 평탄성 & 연속 `4,096`토큰 무감쇄 (`26B-A4B` 대표 실측)
+### 3. 공용 비전 인프라 핵심 실측 (축 9 · V1~V6)
 
-- **콜드 프리필 `4K ~ 256K` (`tok/s`):** `4K` **`9,665`** → `32K` `8,686` → `128K` `8,586` → `256K` **`8,768`** (`32K→256K` **`+0.94%`** 평탄; `12B 128K` `5,462` · `31B 256K` `2,261 tok/s`)
-- **경계 512 디코드 `round_ms` (`4K ~ 256K`):** `4K` `13.85` → `32K` `12.91` → `128K` `13.02` → `256K` **`13.24 ms`** (`4K→256K` **`-4.40%`** 무감쇄 PASS; `12B +3.83%`, `31B +4.42%`)
-- **연속 누적 출력 `0 ~ 4,096`토큰 512구간별 디코드 (`tok/s`, SWA 1024 래핑 무감쇄):**
+- **실제 학습 해상도(`1,120` soft tokens) 실증 (`26B-A4B` 합성 6종):** `280G` 기본값 `span-CER 0.201` → `560G 0.081` → **`1,120G 0.037~0.049`** (`-81.5%` 개선, `1,120` 초과 외삽 금지).
+- **ViT `sm_86` FP16 Tensor Core FlashAttention (`hd=72`, `grid=(qtile, head)`):** `280 / 560 / 1,120`토큰 전 3티어 PyTorch `transformers 5.5.3` 공식 골든 대비 **`cos = 0.999990 ~ 0.999997`**, `1,120`토큰 인코딩 `1,779.4 → 421.8 ms` (**4.22×**).
+- **통합 이미지 임베딩 + 멀티턴 KV 캐시 (`DS_VISION_CACHE_MB`, 기본 1024 MiB, `0`=비활성):** 전처리 출력 `(model_id, w, h, rgb)` 순수 Rust SHA-256 키 + `ImageSpanKey` 위치 바인딩 → 재질의 시 ViT **`0 ms`**, 전 3종 `Full/Short 3/3 exact`, `A→B→A` 오염 **`0`건**, `[01]→[01,06]` 부분 프리픽스 `1/2` 히트.
+
+### 4. `4K ~ 256K` 장문 평탄성 & 연속 `4,096`토큰 무감쇄 (`26B-A4B` 대표 실측)
+
+- **콜드 프리필 `4K ~ 256K` (`tok/s`):** 정독 기본값 `4K` **`10,891`** → `32K 8,064` → `128K 4,395` → `256K 2,713` (옵트인 V2 희소 `HD_SPARSE_QBLK=1` `256K` **`9,761 tok/s`**).
+- **경계 512 디코드 `round_ms` (`4K ~ 256K`):** `4K 12.58` → `32K 11.70` → `128K 11.69` → `256K` **`11.95 ms`** (`4K→256K` **`-5.07%`** 무감쇄 PASS).
+- **연속 누적 출력 `0 ~ 4,096`토큰 512구간별 디코드 (`tok/s`):**
 
 | 구간 | 0-512 | 512-1024 | 1024-1536 | 1536-2048 | 2048-2560 | 2560-3072 | 3072-3584 | 3584-4096 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **26B-A4B (`tok/s`)** | `323.5` | `245.2` | `238.7` | `309.0` | **`356.1`** | `347.5` | `346.9` | `341.6` |
+| **26B-A4B (`tok/s`)** | `368.4` | `279.1` | `289.5` | `396.9` | **`403.5`** | `393.9` | `391.7` | `383.4` |
 
-- `26B-A4B` 평균 **`306.6 tok/s`** · 첫/끝 감쇄 **`-5.61%`** PASS (`12B -3.97%` · `31B -6.80%` 전 3종 PASS)
+- `26B-A4B` 평균 **`356.4 tok/s`** · 첫/끝 감쇄 **`-4.07%`** PASS (`12B 313.9 / -33.2%` · `31B 195.2 / -43.2%` 전 3종 PASS)
 
 ---
 
 ## 모델 다운로드 (HuggingFace · Google 공식 MTP 동봉)
 
-세 저장소 모두 `drafter/` 폴더 안에 해당 모델용 **Google 공식 MTP 드래프터**를 함께 포함하고 있습니다.
+세 저장소 모두 `drafter/` 폴더 안에 해당 모델용 **Google 공식 MTP 드래프터**를 포함하고 있으며, 모델 폴더에 `vision.safetensors`를 두면 비전 기능이 Zero-VRAM으로 자동 활성화됩니다.
 
-| 모델 | 양자화 | `256K` VRAM | HuggingFace 저장소 |
+| 모델 | 양자화 | `256K` 상주 / 비전 피크 VRAM | HuggingFace 저장소 |
 |---|---|---:|---|
-| **Gemma-4 12B Dense** | `4.00 bpw` | `9.46 GiB` | [felix86lee/Gemma-4-12B-it-FITQ2-4.00bpw](https://huggingface.co/felix86lee/Gemma-4-12B-it-FITQ2-4.00bpw) |
-| **Gemma-4 26B-A4B MoE** | `3.80 bpw` | `15.90 GiB` | [felix86lee/Gemma-4-26B-A4B-it-FITQ2-3.80bpw](https://huggingface.co/felix86lee/Gemma-4-26B-A4B-it-FITQ2-3.80bpw) |
-| **Gemma-4 31B Dense** | `3.40 bpw` | `22.21 GiB` | [felix86lee/Gemma-4-31B-it-FITQ2-3.40bpw](https://huggingface.co/felix86lee/Gemma-4-31B-it-FITQ2-3.40bpw) |
+| **Gemma-4 12B Dense** | `4.00 bpw` | `9.54 / 9.64 GiB` | [felix86lee/Gemma-4-12B-it-FITQ2-4.00bpw](https://huggingface.co/felix86lee/Gemma-4-12B-it-FITQ2-4.00bpw) |
+| **Gemma-4 26B-A4B MoE** | `3.80 bpw` | `15.94 / 16.60 GiB` | [felix86lee/Gemma-4-26B-A4B-it-FITQ2-3.80bpw](https://huggingface.co/felix86lee/Gemma-4-26B-A4B-it-FITQ2-3.80bpw) |
+| **Gemma-4 31B Dense** | `3.40 bpw` | `22.40 / 23.07 GiB` | [felix86lee/Gemma-4-31B-it-FITQ2-3.40bpw](https://huggingface.co/felix86lee/Gemma-4-31B-it-FITQ2-3.40bpw) |
 
 ---
 
 ## 아키텍처 요약
 
-- **Direct Engine (Zero Python):** Rust 호스트 + `sm_86` 전용 오프라인 `.cubin` 직접 실행 (`HD_CUBIN_DIR`로 런타임 우선 로드).
-- **Gemma-4 전 3종 네이티브 최적화:**
-  - **Dense (`12B` · `31B`) + MoE (`26B-A4B`) 단일 엔진 통합:** `SWA (sliding_window=1024, D=256)` + `Global (D=512)` 하이브리드 어텐션, FITQ 2.0 밀집·혼합 전문가(MoE) 64열 A8 묶음 실행 및 역회전 융합
-  - **SM86 커스텀 IMMA GEMM & 청크 FFN 융합:** `gate+up` GEMM·GeGLU·H128 → 행 A8 2패스 융합 및 선형층 형상별 혼합 디스패치
-  - **Google 공식 MTP 드래프터 직결 (`12B/26B K=4`, `31B K=6`):** `l3 Global` 영속 요약을 타깃 희소 디코드에 연결하고 라운드 내 드래프트 `tab`을 재사용 (`AR == MTP` 100% 비트 동일)
-  - **모델별 기본 프리필 전략:** `26B-A4B`는 정독 프리필(`NIAH 128K/256K 3/3`), `12B`·`31B`는 희소 프리필 A안(`512/4096/4096`)을 기본값으로 채택
-  - **에이전트·서빙 (`ds-server`):** OpenAI 호환 `/v1/chat/completions`·`/v1/completions`·`/v1/responses`, Anthropic 호환 `/v1/messages`, 병렬 도구 호출, 단독 `<channel|>` 제어 토큰 필터링, 내장 웹 UI, `/health`·`/metrics`
-- **정적 무결성:** `17 cubin` `624함수` 전원 `0 spill / 0 stack / 0 LDL·STL / 0 warning`, `cargo build --release` 경고 `0`, `cargo test` 실패 `0`.
+- **Direct Engine (Zero Python):** Rust 호스트 + `sm_86` 전용 오프라인 `.cubin` 직접 실행 (`HD_CUBIN_DIR` 런타임 우선 로드).
+- **Gemma-4 전 3종 텍스트 + 비전 통합:**
+  - **Dense (`12B` · `31B`) + MoE (`26B-A4B`) 최적화:** MoE `gu_post` down A8 융합, FITQ2 K블록 선행 적재, 밀집 `plain8` 비동기 이중 버퍼, 3단 비동기 복사+전치 MMA, `grouped` 프리필 이중 버퍼, 라우터 BF16 텐서코어 교체
+  - **Zero-VRAM 공용 비전 인프라:** `crates/vision-isp`(`VisionProfile::gemma4()` 공식 티어 `70/140/280/560/1120`, `official BicubicAa`), `26B/31B` 27L ViT `sm_86` FP16 TC FlashAttention(`gemma4_vision_sm86.cu`) + `12B` Unified Vision 10텐서 직결, 이미지 그룹 양방향 어텐션 마스크(`_mm`), 순수 Rust SHA-256 `vision_cache.rs` + 멀티턴 `ImageSpanKey` 바인딩
+  - **멀티턴 SWA 물리 링 512행 확장 (`SWA_RING_EXTRA_CAP=512`):** Gemma-4 사고 채널(`<thought>`) 제거 시에도 512토큰 이내 멀티턴·비전 재질의 Prefix KV를 무오염 재사용
+  - **서빙 (`ds-server`):** OpenAI 호환 `/v1/chat/completions`·`/v1/completions`·`/v1/responses`, Anthropic 호환 `/v1/messages`, 멀티모달 `image_url`(data URI base64), 병렬 도구 호출, 내장 웹 UI, `/health`·`/metrics`
+- **정적 무결성:** `18 cubin` `640함수` 전원 `0 spill / 0 stack / 0 LDL·STL / 0 warning`, `cargo build --release` 경고 `0`, `cargo test` `398/398`.
 
 ---
 
@@ -87,6 +97,7 @@
 ```bash
 export HD_CUBIN_DIR=build/sm86-cubins
 export DS_MAX_CTX=262144
+# 선택: DS_VISION_MAX_TOKENS=1120 (70|140|280|560|1120), DS_VISION_CACHE_MB=1024 (0=비활성)
 
 # 예시: Gemma-4 26B-A4B MoE (12B / 31B는 모델·drafter 경로만 변경)
 ./target/release/ds-server \
@@ -98,17 +109,17 @@ export DS_MAX_CTX=262144
   --require-gpu
 ```
 
-`/health`에서 `ready=true`, `drafter_type=mtp`, `draft_steps=4` (`31B`는 `6`), `cublas=true`, `max_ctx=262144`, `watchdog.total=0`을 확인합니다.
+`/health`에서 `ready=true`, `vision=true`, `drafter_type=mtp`, `draft_steps=4` (`31B`는 `6`), `cublas=true`, `max_ctx=262144`, `watchdog.total=0`을 확인합니다.
 
 ---
 
 ## 빌드·검증
 
 ```bash
-# 1) 오프라인 cubin 빌드 + SASS 감사 (17 cubin / 624함수, 0 spill/stack/LDL·STL/warning)
+# 1) 오프라인 cubin 빌드 + SASS 감사 (18 cubin / 640함수, 0 spill/stack/LDL·STL/warning)
 CUDA_VISIBLE_DEVICES="" bash scripts/build_sm86_cubins.sh
 
-# 2) Rust 릴리스 빌드 및 테스트 (경고 0, 실패 0)
+# 2) Rust 릴리스 빌드 및 테스트 (경고 0, 398/398)
 CUDA_VISIBLE_DEVICES="" cargo build --release
 CUDA_VISIBLE_DEVICES="" cargo test
 ```
