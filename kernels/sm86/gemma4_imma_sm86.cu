@@ -339,16 +339,19 @@ __device__ __forceinline__ unsigned g4_pack4(int a, int b, int c, int d) {
 // acc*corr(=acc) 생략, 아니면 PV 전에 acc*=corr를 먼저 반올림해 fmaf(x,s,acc*corr)와 같게 한다.
 // k0 = 타일 첫 키 위치, pre = 희소 접두 타일(모든 질의보다 앞서 마스크 없음).
 // ONE(HD-PF-2000): P를 타일·행·128열 최댓값 기준 u8 1-pass로 양자화해 PV MMA를 절반으로 줄인다.
-template <int D, bool SWA, bool ONE = false>
+template <int D, bool SWA, bool ONE = false, bool MM = false>
 __device__ __forceinline__ void g4_softmax_pv(const G4Pack<D>& tile, float (&score)[4][4], float (&acc)[32][4],
                                               float (&mx)[2], float (&den)[2], int start, int row, int k0,
-                                              bool pre, int end, int window, int col) {
+                                              bool pre, int end, int window, int col,
+                                              const int2* __restrict__ mmg = nullptr, int M = 0) {
   const int l = threadIdx.x % 32, g = l / 4, t = l % 4;
-  const bool full = pre || (k0 + 31 <= start + row && (!SWA || start + row + 15 - k0 < window));
+  const bool full = !MM && (pre || (k0 + 31 <= start + row && (!SWA || start + row + 15 - k0 < window)));
+  int2 gg = make_int2(0, 0);
   float corr[2];
 #pragma unroll
   for (int a = 0; a < 2; a++) {
     const int here = start + row + g + 8 * a;
+    if constexpr (MM) gg = mmg[min(row + g + 8 * a, M - 1)];
     float peak = mx[a];
     if (full) {
 #pragma unroll
@@ -375,7 +378,9 @@ __device__ __forceinline__ void g4_softmax_pv(const G4Pack<D>& tile, float (&sco
         for (int j = 0; j < 2; j++) {
           const int key = k0 + (i / 2) * 16 + t * 4 + (i % 2) * 2 + j;
           float& s = score[i][a * 2 + j];
-          if (key > here || key > end || (SWA && here - key >= window)) s = G4_NEG_BIG;
+          bool allow_future = false;
+          if constexpr (MM) allow_future = (key >= gg.x && key < gg.y);
+          if (!allow_future && (key > here || key > end || (SWA && here - key >= window))) s = G4_NEG_BIG;
           peak = fmaxf(peak, s);
         }
       }
@@ -483,9 +488,12 @@ __device__ __forceinline__ void g4_attn_store(const float (&acc)[32][4], const f
 }
 
 // D=256(SWA): 워프 = 질의 16행 × 256열 전부. grid=(nq, M/64), 128스레드.
-template <bool ONE>
+template <bool ONE, bool MM = false>
 __device__ __forceinline__ void g4_imma2_256(const unsigned* q, const float* qs, const G4Pack<256>* __restrict__ pack,
-                                             float* out, int start, int first, int M, int nq, int nk, int window) {
+                                             float* out, int start, int first, int M, int nq, int nk, int window,
+                                             const int2* __restrict__ mmg = nullptr,
+                                             const int* __restrict__ mm_lo = nullptr,
+                                             const int* __restrict__ mm_hi = nullptr) {
   constexpr int D = 256, PL = ONE ? 1 : 2;
   __shared__ uint4 qfs[4][PL * 8 * 32];
   const int l = threadIdx.x % 32, g = l / 4, w = threadIdx.x / 32;
@@ -495,12 +503,13 @@ __device__ __forceinline__ void g4_imma2_256(const unsigned* q, const float* qs,
   g4_qfrag_fill<PL>(qfs[w], q, row, M, nq, h, D / 4, 0, (size_t)M * nq * (D / 4));
   const float qsr[2][2] = {{qs[r0 * 2], qs[r0 * 2 + 1]}, {qs[r1 * 2], qs[r1 * 2 + 1]}};
   float acc[32][4] = {}, mx[2] = {G4_NEG_BIG, G4_NEG_BIG}, den[2] = {};
-  const int end = start + min(M - 1, row + 15);
-  for (int b = max(0, (start + row - window + 1 - first) / 32); first + b * 32 <= end; b++) {
+  const int end = MM ? mm_hi[row >> 4] - 1 : start + min(M - 1, row + 15);
+  const int scan0 = MM ? mm_lo[row >> 4] : start + row - window + 1;
+  for (int b = max(0, (scan0 - first) / 32); first + b * 32 <= end; b++) {
     const G4Pack<D>& tile = pack[b * nk + kh];
     float score[4][4] = {};
     g4_qk2<D, ONE>(qfs[w], tile, 0, qsr, score);
-    g4_softmax_pv<D, true, ONE>(tile, score, acc, mx, den, start, row, first + b * 32, false, end, window, 0);
+    g4_softmax_pv<D, true, ONE, MM>(tile, score, acc, mx, den, start, row, first + b * 32, false, end, window, 0, mmg, M);
   }
   g4_attn_store<D>(acc, den, out, row, M, r0, r1, 0);
 }
@@ -518,16 +527,33 @@ gemma4_imma1_256(const unsigned* q, const float* qs, const G4Pack<256>* __restri
   g4_imma2_256<true>(q, qs, pack, out, start, first, M, nq, nk, window);
 }
 
+// 이미지 그룹 양방향 마스크(MM) SWA 변형: 그룹 경계는 mmg, 블록 스캔 범위는 mm_lo/mm_hi.
+extern "C" __global__ void __launch_bounds__(128)
+gemma4_imma1_256_mm(const unsigned* q, const float* qs, const G4Pack<256>* __restrict__ pack, float* out,
+                    int start, int first, int M, int nq, int nk, int window, const int2* __restrict__ mmg,
+                    const int* __restrict__ mm_lo, const int* __restrict__ mm_hi) {
+  g4_imma2_256<true, true>(q, qs, pack, out, start, first, M, nq, nk, window, mmg, mm_lo, mm_hi);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+gemma4_imma2_256_mm(const unsigned* q, const float* qs, const G4Pack<256>* __restrict__ pack, float* out,
+                    int start, int first, int M, int nq, int nk, int window, const int2* __restrict__ mmg,
+                    const int* __restrict__ mm_lo, const int* __restrict__ mm_hi) {
+  g4_imma2_256<false, true>(q, qs, pack, out, start, first, M, nq, nk, window, mmg, mm_lo, mm_hi);
+}
+
 // D=512(Global): 워프 쌍이 질의 16행 공유, 각 워프는 QK 절반(블록 2hf, 2hf+1)과 자기 256열 PV.
 // 부분 점수는 SMEM 이중 버퍼로 교환(p0+p1, gemma4_imma_512s와 같은 순서).
 // HD-PF-2000: ONE = 1-pass(QK hi + P u8). SPARSE = 행 묶음(16행, 첫 위치 p0)마다 국소 시작 타일
 // L0 = max(0, p0 - lw + 1) / 32를 두고, 팩 앞 npre개 접두(싱크 + 선택, tab 오름차순) 중 L0 앞 타일(마스크 없음)과
 // 국소 타일 L0..마지막 키 타일(팩 인덱스 npre + ti - first/32, 인과 마스크)만 본다. 행당 키 ≈ 싱크 + 선택 + lw.
-template <bool Stream, bool ONE = false, bool SPARSE = false, bool BLK = false>
+template <bool Stream, bool ONE = false, bool SPARSE = false, bool BLK = false, bool MM = false>
 __device__ __forceinline__ void g4_imma2_512s(const unsigned* q, const float* qs,
     const G4Pack<512>* __restrict__ pack, float* out, int start, int first, int M, int nq, int nk,
     int window, int last, float2* state, int npre = 0, const int* tab = nullptr, int lw = 0,
-    int sp_B = 1, int sp_qblk = 1) {
+    int sp_B = 1, int sp_qblk = 1, const int2* __restrict__ mmg = nullptr,
+    const int* __restrict__ mm_lo = nullptr, const int* __restrict__ mm_hi = nullptr) {
+  (void)mm_lo;
   constexpr int D = 512, PL = ONE ? 1 : 2;
   __shared__ uint4 qfs[4][PL * 8 * 32];
   __shared__ float xch[2][2][2][16][32];  // [쌍][버퍼][절반][값][레인]
@@ -540,7 +566,7 @@ __device__ __forceinline__ void g4_imma2_512s(const unsigned* q, const float* qs
   const float qsr[2][2] = {{qs[r0 * 4 + 2 * hf], qs[r0 * 4 + 2 * hf + 1]}, {qs[r1 * 4 + 2 * hf], qs[r1 * 4 + 2 * hf + 1]}};
   float acc[32][4] = {}, mx[2] = {G4_NEG_BIG, G4_NEG_BIG}, den[2] = {};
   const int row_end = start + min(M - 1, row + 15);
-  const int end = Stream ? min(row_end, last) : row_end;
+  const int end = Stream ? min(row_end, last) : (MM ? mm_hi[row >> 4] - 1 : row_end);
   if constexpr (Stream) {
     if (first > end) return;  // 이 쌍은 앞 블록에서 이미 정규화했다.
     if (first != 0) {
@@ -592,7 +618,7 @@ __device__ __forceinline__ void g4_imma2_512s(const unsigned* q, const float* qs
         score[i][j] = hf ? o + score[i][j] : score[i][j] + o;
       }
     const int k0 = SPARSE ? (l0 + b - np) * 32 : first + b * 32;
-    g4_softmax_pv<D, false, ONE>(tile, score, acc, mx, den, start, row, k0, pre, end, window, col);
+    g4_softmax_pv<D, false, ONE, MM>(tile, score, acc, mx, den, start, row, k0, pre, end, window, col, mmg, M);
   }
   if constexpr (Stream) {
     if (last < row_end) {
@@ -631,6 +657,23 @@ extern "C" __global__ void __launch_bounds__(128)
 gemma4_imma1_512s(const unsigned* q, const float* qs, const G4Pack<512>* __restrict__ pack, float* out,
                   int start, int first, int M, int nq, int nk, int window) {
   g4_imma2_512s<false, true>(q, qs, pack, out, start, first, M, nq, nk, window, 0, nullptr);
+}
+
+// 이미지 그룹 양방향 마스크(MM) Global 변형.
+extern "C" __global__ void __launch_bounds__(128)
+gemma4_imma1_512s_mm(const unsigned* q, const float* qs, const G4Pack<512>* __restrict__ pack, float* out,
+                     int start, int first, int M, int nq, int nk, int window, const int2* __restrict__ mmg,
+                     const int* __restrict__ mm_lo, const int* __restrict__ mm_hi) {
+  g4_imma2_512s<false, true, false, false, true>(q, qs, pack, out, start, first, M, nq, nk, window, 0,
+                                                 nullptr, 0, nullptr, 0, 0, 0, mmg, mm_lo, mm_hi);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+gemma4_imma2_512s_mm(const unsigned* q, const float* qs, const G4Pack<512>* __restrict__ pack, float* out,
+                     int start, int first, int M, int nq, int nk, int window, const int2* __restrict__ mmg,
+                     const int* __restrict__ mm_lo, const int* __restrict__ mm_hi) {
+  g4_imma2_512s<false, false, false, false, true>(q, qs, pack, out, start, first, M, nq, nk, window, 0,
+                                                  nullptr, 0, nullptr, 0, 0, 0, mmg, mm_lo, mm_hi);
 }
 
 extern "C" __global__ void __launch_bounds__(128)

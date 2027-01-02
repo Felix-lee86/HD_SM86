@@ -512,7 +512,7 @@ impl AppState {
             || model_kind == ModelKind::Gemma4 && cfg.model_path.is_some())
             && !weights_loaded
             && gpu_error.is_some();
-        let vision_max_tokens: Option<usize> = None;
+        let vision_max_tokens: Option<usize> = engine.vision_max_tokens();
         let serving_ctx = engine.serving_context_cap();
         let gemma4_info = engine.gemma4_runtime_info();
         let gemma4_prompt = engine.gemma4_prompt_encoder();
@@ -1349,17 +1349,26 @@ fn parse_content(
     parse_content_for_kind(content, vision_max_tokens, allow_images, ModelKind::Gemma4)
 }
 
+fn image_part_url(part: &Value) -> Option<&str> {
+    let v = part
+        .get("image_url")
+        .or_else(|| part.get("image"))
+        .or_else(|| part.get("url"))?;
+    v.as_str().or_else(|| v.get("url").and_then(Value::as_str))
+}
+
 fn parse_content_for_kind(
     content: Option<&Value>,
-    _vision_max_tokens: Option<usize>,
+    vision_max_tokens: Option<usize>,
     allow_images: bool,
-    _model_kind: ModelKind,
+    model_kind: ModelKind,
 ) -> Result<(String, Vec<ChatImage>), Response> {
     let strip = |s: &str| s.replace(ds_core::IMAGE_MARKER, "");
     let Some(Value::Array(parts)) = content else {
         return Ok((strip(&content_text(content)), Vec::new()));
     };
     let mut pieces: Vec<String> = Vec::new();
+    let mut images = Vec::new();
     for part in parts {
         let kind = part.get("type").and_then(Value::as_str).unwrap_or("");
         if matches!(kind, "image_url" | "image" | "input_image") {
@@ -1369,15 +1378,39 @@ fn parse_content_for_kind(
                     "이미지는 user 메시지에서만 지원합니다",
                 ));
             }
-            return Err(json_error(
-                StatusCode::BAD_REQUEST,
-                "Gemma-4 서빙은 텍스트 전용입니다(이미지 미지원)",
-            ));
+            let Some(max_tokens) = vision_max_tokens else {
+                return Err(json_error(
+                    StatusCode::BAD_REQUEST,
+                    "이 서버는 비전 모델이 로드되지 않아 이미지 입력을 지원하지 않습니다(vision=false)",
+                ));
+            };
+            let url = image_part_url(part).ok_or_else(|| {
+                json_error(StatusCode::BAD_REQUEST, "image_url.url 누락")
+            })?;
+            let profile = ds_models::vision_input::profile_for_kind(model_kind);
+            let prepared = ds_models::vision_input::load_image_url_profile(url, max_tokens, profile)
+                .map_err(|e| json_error(StatusCode::BAD_REQUEST, &format!("이미지 처리 실패: {e}")))?;
+            let marker = ds_core::IMAGE_MARKER.to_string();
+            let multi = prepared.images.len() > 1;
+            for (tile_idx, tile) in prepared.images.into_iter().enumerate() {
+                if multi {
+                    if let Some(label) = prepared.labels.get(tile_idx) {
+                        pieces.push(label.clone());
+                        pieces.push("\n".to_string());
+                    }
+                }
+                images.push(tile);
+                pieces.push(marker.clone());
+            }
+            if multi {
+                pieces.push("\n".to_string());
+            }
         } else if let Some(t) = part.get("text").and_then(Value::as_str) {
             pieces.push(strip(t));
         }
     }
-    Ok((pieces.join(" "), Vec::new()))
+    let sep = if images.is_empty() { " " } else { "" };
+    Ok((pieces.join(sep), images))
 }
 
 #[cfg(test)]
@@ -3530,7 +3563,7 @@ mod tests {
     const PNG_1X1: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 
     #[test]
-    fn parse_content_rejects_images_and_joins_text_parts() {
+    fn parse_content_rejects_without_vision_and_joins_text_parts() {
         let content = json!([
             {"type": "text", "text": "앞"},
             {"type": "image_url", "image_url": {"url": PNG_1X1}},
@@ -3538,7 +3571,10 @@ mod tests {
         ]);
         let err = parse_content(Some(&content), None, true).unwrap_err();
         assert_eq!(err.status(), StatusCode::BAD_REQUEST);
-        assert!(parse_content(Some(&content), Some(1024), true).is_err());
+        let (text, images) = parse_content(Some(&content), Some(1120), true).unwrap();
+        assert_eq!(images.len(), 1);
+        assert!(text.starts_with("앞") && text.ends_with("뒤"));
+        assert_eq!(text.matches(ds_core::IMAGE_MARKER).count(), 1);
         let ok = json!([{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]);
         let (text, images) = parse_content(Some(&ok), None, true).unwrap();
         assert_eq!(text, "a b");
@@ -3824,7 +3860,7 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_image_base64_rejected_for_gemma4() {
+    fn anthropic_image_base64_requires_vision_and_decodes_when_enabled() {
         let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
         let req = json!({
             "model": "gemma-4",
@@ -3843,7 +3879,10 @@ mod tests {
                 .status(),
             StatusCode::BAD_REQUEST
         );
-        assert!(anthropic::parse_anthropic_messages(&req, &raw, Some(1024), ModelKind::Gemma4).is_err());
+        let msgs = anthropic::parse_anthropic_messages(&req, &raw, Some(1120), ModelKind::Gemma4).unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].images.len(), 1);
+        assert_eq!(msgs[0].content.matches(ds_core::IMAGE_MARKER).count(), 1);
     }
 
     #[tokio::test]

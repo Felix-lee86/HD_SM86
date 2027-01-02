@@ -849,6 +849,7 @@ impl<'d> Gemma4GpuExec<'d> {
         // 팩마다 K/V 재구성 및 V 전치를 한 번만 수행한다.
         let start = self.kv_pos as i32;
         let last = start + mi - 1;
+        let mm = self.mm_mask;
         if let Some((first, tiles, capacity)) = self.imma_range(m, hd, nk) {
             let xq = self.aux_ptr(self.aux.lin_rot_in);
             let (_, sc) = self.a8_ptrs();
@@ -859,11 +860,23 @@ impl<'d> Gemma4GpuExec<'d> {
             let v2 = (hd == 256 || split) && std::env::var("HD_PF_ATTN_V2").as_deref() != Ok("0");
             // HD-PF-2000: V2 팩·질의 버퍼를 그대로 쓰는 1-pass(HD_EXACT_PREFILL=1 또는 HD_PF_1PASS=0이면 2-pass).
             let one = v2 && self.batch.pfa.one;
-            let name = match (v2, split) {
-                (true, true) => format!("gemma4_imma{}_512s", if one { 1 } else { 2 }),
-                (true, false) => format!("gemma4_imma{}_256", if one { 1 } else { 2 }),
-                (false, true) => "gemma4_imma_512s".to_string(),
-                (false, false) => format!("gemma4_imma_{hd}"),
+            if mm.is_some() && !v2 {
+                return Err("이미지 양방향 어텐션은 IMMA V2 경로가 필요합니다".into());
+            }
+            let name = if mm.is_some() {
+                match (split, one) {
+                    (true, true) => "gemma4_imma1_512s_mm".to_string(),
+                    (true, false) => "gemma4_imma2_512s_mm".to_string(),
+                    (false, true) => "gemma4_imma1_256_mm".to_string(),
+                    (false, false) => "gemma4_imma2_256_mm".to_string(),
+                }
+            } else {
+                match (v2, split) {
+                    (true, true) => format!("gemma4_imma{}_512s", if one { 1 } else { 2 }),
+                    (true, false) => format!("gemma4_imma{}_256", if one { 1 } else { 2 }),
+                    (false, true) => "gemma4_imma_512s".to_string(),
+                    (false, false) => format!("gemma4_imma_{hd}"),
+                }
             };
             let mut grid = plan(nq as usize, m.div_ceil(if split { 32 } else { 64 }), 128);
             grid.grid[2] = if split { 1 } else { (hd / 256) as u32 };
@@ -876,7 +889,7 @@ impl<'d> Gemma4GpuExec<'d> {
                         &mut kargs![q, xq, sc],
                     )?;
                 }
-                if hd == 512 && one && split && ((self.batch.pfa.gl_mask >> gl) & 1) != 0
+                if mm.is_none() && hd == 512 && one && split && ((self.batch.pfa.gl_mask >> gl) & 1) != 0
                     && self.sparse_global(xq, sc, kv, kn, cs, sn, out, q, m, nk, slot, last_chunk, gl)? {
                     return Ok(());
                 }
@@ -895,12 +908,24 @@ impl<'d> Gemma4GpuExec<'d> {
                         &mut kargs![kv, kn, cs, sn, pack, begin, end, nki, cap, cell, vo, meta, eps, kv2, sp],
                     )?;
                     if tiles <= capacity {
+                        if let Some(mk) = mm {
+                            let (mmg, mmlo, mmhi) = (mk.mg, mk.lo, mk.hi);
+                            return self.kernels.launch(
+                                &name,
+                                grid,
+                                &self.stream,
+                                &mut kargs![xq, sc, pack, out, start, first, mi, nq, nki, win, mmg, mmlo, mmhi],
+                            );
+                        }
                         return self.kernels.launch(
                             &name,
                             grid,
                             &self.stream,
                             &mut kargs![xq, sc, pack, out, start, first, mi, nq, nki, win],
                         );
+                    }
+                    if mm.is_some() {
+                        return Err("이미지 양방향 어텐션은 스트리밍 팩 경로를 지원하지 않습니다".into());
                     }
                     // A8 변환 뒤 Q 원본은 읽지 않는다. 행·헤드당 512개 f32 중 2개 분량을
                     // (mx, den)에 쓰고, 정규화 전 누산기는 out에 그대로 보존한다.
@@ -913,6 +938,9 @@ impl<'d> Gemma4GpuExec<'d> {
                 }
                 return Ok(());
             }
+        }
+        if mm.is_some() {
+            return Err("이미지 양방향 어텐션은 IMMA V2 청크 경로가 필요합니다".into());
         }
         if q_ready || ring.is_some() {
             return Err("q_ready 또는 SWA 링 분할인데 IMMA 경로 밖".into());
@@ -1382,6 +1410,17 @@ impl<'d> Gemma4GpuExec<'d> {
         logits_rows: usize,
         taps: Option<(&[usize], usize)>,
     ) -> Result<Vec<f32>, String> {
+        self.run_rows_with_spans(tokens, start, logits_rows, taps, &[])
+    }
+
+    fn run_rows_with_spans(
+        &mut self,
+        tokens: &[u32],
+        start: usize,
+        logits_rows: usize,
+        taps: Option<(&[usize], usize)>,
+        spans: &[ImageEmbedSpan<'_>],
+    ) -> Result<Vec<f32>, String> {
         let m = tokens.len();
         let end = start.checked_add(m).ok_or("위치 오버플로")?;
         if m == 0 || m > self.scratch.rows || end > self.cfg.max_ctx || end > i32::MAX as usize {
@@ -1395,66 +1434,141 @@ impl<'d> Gemma4GpuExec<'d> {
         self.drv
             .memcpy_h2d_async_at(self.aux_ptr(self.aux.positions_dev), &pos, &self.stream)
             .map_err(|e| e.to_string())?;
-        // 긴 청크는 u8 행·f16 스케일만 스레드로 모아 올리고(f32의 1/4) GPU가 같은 식으로 역양자화한다.
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(m / 256);
         let sqrt_h = (h as f32).sqrt();
-        if threads > 1 {
-            let mut raw = vec![0u8; m * h];
-            let mut scales = vec![0u16; m];
-            let (path, table, per) = (&self.embed_path, &self.embed_tokens, m.div_ceil(threads));
-            let mapped = self.mapped_embed.as_ref().and_then(|(p, i)| p.shard_bytes(*i));
-            std::thread::scope(|s| {
-                let jobs: Vec<_> = raw
-                    .chunks_mut(per * h)
-                    .zip(scales.chunks_mut(per))
-                    .zip(tokens.chunks(per))
-                    .map(|((rows, sc), part)| {
-                        s.spawn(move || -> Result<(), String> {
-                            let mut file = if mapped.is_none() {
-                                Some(File::open(path).map_err(|e| format!("임베딩 열기 실패: {e}"))?)
-                            } else { None };
-                            for ((row, s), &token) in rows.chunks_exact_mut(h).zip(sc.iter_mut()).zip(part) {
-                                *s = if let Some(bytes) = mapped {
-                                    read_embed_raw(&mut std::io::Cursor::new(bytes), table, token, row)?
-                                } else {
-                                    read_embed_raw(file.as_mut().ok_or("임베딩 파일 누락")?, table, token, row)?
-                                };
-                            }
-                            Ok(())
+        let mut mm_keepalive: Option<(Vec<i32>, Vec<i32>, Vec<i32>)> = None;
+        if spans.is_empty() {
+            // 긴 청크는 u8 행·f16 스케일만 스레드로 모아 올리고(f32의 1/4) GPU가 같은 식으로 역양자화한다.
+            let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(m / 256);
+            if threads > 1 {
+                let mut raw = vec![0u8; m * h];
+                let mut scales = vec![0u16; m];
+                let (path, table, per) = (&self.embed_path, &self.embed_tokens, m.div_ceil(threads));
+                let mapped = self.mapped_embed.as_ref().and_then(|(p, i)| p.shard_bytes(*i));
+                std::thread::scope(|s| {
+                    let jobs: Vec<_> = raw
+                        .chunks_mut(per * h)
+                        .zip(scales.chunks_mut(per))
+                        .zip(tokens.chunks(per))
+                        .map(|((rows, sc), part)| {
+                            s.spawn(move || -> Result<(), String> {
+                                let mut file = if mapped.is_none() {
+                                    Some(File::open(path).map_err(|e| format!("임베딩 열기 실패: {e}"))?)
+                                } else { None };
+                                for ((row, s), &token) in rows.chunks_exact_mut(h).zip(sc.iter_mut()).zip(part) {
+                                    *s = if let Some(bytes) = mapped {
+                                        read_embed_raw(&mut std::io::Cursor::new(bytes), table, token, row)?
+                                    } else {
+                                        read_embed_raw(file.as_mut().ok_or("임베딩 파일 누락")?, table, token, row)?
+                                    };
+                                }
+                                Ok(())
+                            })
                         })
-                    })
-                    .collect();
-                jobs.into_iter()
-                    .try_for_each(|j| j.join().map_err(|_| "임베딩 스레드 패닉".to_string())?)
-            })?;
-            // A8 버퍼는 첫 층 양자화 전까지 비어 있다(같은 스트림 순서).
-            let (q, sx) = self.a8_ptrs();
-            let sb = unsafe { std::slice::from_raw_parts(scales.as_ptr().cast::<u8>(), m * 2) };
-            self.drv.memcpy_h2d_async_at(q, &raw, &self.stream).map_err(|e| e.to_string())?;
-            self.drv.memcpy_h2d_async_at(sx, sb, &self.stream).map_err(|e| e.to_string())?;
-            let (x, hi) = (self.scratch_ptr(self.scratch.x), h as i32);
-            unsafe {
-                self.kernels.launch(
-                    "gemma4_embed_rows",
-                    plan(h.div_ceil(256), m, 256),
-                    &self.stream,
-                    &mut kargs![q, sx, x, hi, sqrt_h],
-                )?;
+                        .collect();
+                    jobs.into_iter()
+                        .try_for_each(|j| j.join().map_err(|_| "임베딩 스레드 패닉".to_string())?)
+                })?;
+                // A8 버퍼는 첫 층 양자화 전까지 비어 있다(같은 스트림 순서).
+                let (q, sx) = self.a8_ptrs();
+                let sb = unsafe { std::slice::from_raw_parts(scales.as_ptr().cast::<u8>(), m * 2) };
+                self.drv.memcpy_h2d_async_at(q, &raw, &self.stream).map_err(|e| e.to_string())?;
+                self.drv.memcpy_h2d_async_at(sx, sb, &self.stream).map_err(|e| e.to_string())?;
+                let (x, hi) = (self.scratch_ptr(self.scratch.x), h as i32);
+                unsafe {
+                    self.kernels.launch(
+                        "gemma4_embed_rows",
+                        plan(h.div_ceil(256), m, 256),
+                        &self.stream,
+                        &mut kargs![q, sx, x, hi, sqrt_h],
+                    )?;
+                }
+            } else {
+                let mut emb = vec![0f32; m * h];
+                for (i, &token) in tokens.iter().enumerate() {
+                    self.embed_row(token, sqrt_h, &mut emb[i * h..(i + 1) * h])?;
+                }
+                self.drv
+                    .memcpy_h2d_async_at(self.scratch_ptr(self.scratch.x), f32_bytes(&emb), &self.stream)
+                    .map_err(|e| e.to_string())?;
             }
         } else {
+            // 이미지 스팬 행은 embed_vision 출력 f32를 그대로 주입한다(공식: sqrt(H) 미적용).
             let mut emb = vec![0f32; m * h];
-            for (i, &token) in tokens.iter().enumerate() {
-                self.embed_row(token, sqrt_h, &mut emb[i * h..(i + 1) * h])?;
+            let mut row = 0usize;
+            for sp in spans {
+                if sp.len == 0 || sp.start < row || sp.start + sp.len > m || sp.data.len() < sp.len * h {
+                    return Err("이미지 임베딩 스팬 범위/길이 오류".into());
+                }
+                for r in row..sp.start {
+                    self.embed_row(tokens[r], sqrt_h, &mut emb[r * h..(r + 1) * h])?;
+                }
+                let n = sp.len * h;
+                emb[sp.start * h..sp.start * h + n].copy_from_slice(&sp.data[..n]);
+                row = sp.start + sp.len;
+            }
+            for r in row..m {
+                self.embed_row(tokens[r], sqrt_h, &mut emb[r * h..(r + 1) * h])?;
             }
             self.drv
                 .memcpy_h2d_async_at(self.scratch_ptr(self.scratch.x), f32_bytes(&emb), &self.stream)
                 .map_err(|e| e.to_string())?;
+
+            // 양방향 마스크: 토큰별 이미지 그룹 절대 경계 + 16행 블록별 스캔 하한/상한.
+            let nb = m.div_ceil(16);
+            let mut mg = vec![0i32; 2 * m];
+            for sp in spans {
+                let gs = (start + sp.start) as i32;
+                let ge = (start + sp.start + sp.len) as i32;
+                for r in sp.start..sp.start + sp.len {
+                    mg[2 * r] = gs;
+                    mg[2 * r + 1] = ge;
+                }
+            }
+            let mut lo = vec![0i32; nb];
+            let mut hi = vec![0i32; nb];
+            let win = self.cfg.sliding_window as i64;
+            for blk in 0..nb {
+                let r0 = blk * 16;
+                let r1 = (r0 + 16).min(m);
+                let mut l = (start as i64 + r0 as i64 - win + 1).max(0) as i32;
+                let mut hh = (start + (r0 + 15).min(m - 1) + 1) as i32;
+                for r in r0..r1 {
+                    let (gs, ge) = (mg[2 * r], mg[2 * r + 1]);
+                    if ge > gs {
+                        l = l.min(gs);
+                        hh = hh.max(ge);
+                    }
+                }
+                lo[blk] = l;
+                hi[blk] = hh;
+            }
+            let off1 = (m * 8).next_multiple_of(256);
+            let off2 = off1 + (nb * 4).next_multiple_of(256);
+            let need = off2 + nb * 4;
+            if self.mm_buf.as_ref().map_or(true, |b| b.len() < need) {
+                self.mm_buf = Some(self.drv.mem_alloc(need.max(1)).map_err(|e| e.to_string())?);
+            }
+            let base = self.mm_buf.as_ref().ok_or("mm 버퍼 누락")?.as_raw();
+            let as_bytes = |v: &[i32]| unsafe {
+                std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v))
+            };
+            self.drv.memcpy_h2d_async_at(base, as_bytes(&mg), &self.stream).map_err(|e| e.to_string())?;
+            self.drv.memcpy_h2d_async_at(base + off1 as u64, as_bytes(&lo), &self.stream).map_err(|e| e.to_string())?;
+            self.drv.memcpy_h2d_async_at(base + off2 as u64, as_bytes(&hi), &self.stream).map_err(|e| e.to_string())?;
+            self.mm_mask = Some(MmMask {
+                mg: base,
+                lo: base + off1 as u64,
+                hi: base + off2 as u64,
+            });
+            mm_keepalive = Some((mg, lo, hi));
         }
         self.kv_pos = start;
         // HD-DEC-LONG: M <= 8 행 묶음의 마지막 위치가 희소면 요약 보충 후 희소 커널(청크는 프리필 경로 그대로).
         self.sdec_invalidate(start);
         let sparse = if m <= VERIFY { self.sdec_prepare(start, end - 1)? } else { SdecMode::Off };
-        self.enqueue_rows(m, logits_rows, taps, sparse)?;
+        let enq = self.enqueue_rows(m, logits_rows, taps, sparse);
+        self.mm_mask = None;
+        enq?;
         let mut out = vec![0f32; logits_rows * self.cfg.vocab_size];
         if !out.is_empty() {
             let ptr = if logits_rows > 1 {
@@ -1470,6 +1584,7 @@ impl<'d> Gemma4GpuExec<'d> {
                 .map_err(|e| e.to_string())?;
         }
         self.stream.synchronize().map_err(|e| e.to_string())?;
+        drop(mm_keepalive);
         self.kv_pos = end;
         self.tap_rows = taps.map_or(0, |(_, r0)| m - r0);
         Ok(out)
@@ -1785,6 +1900,134 @@ impl<'d> Gemma4GpuExec<'d> {
                     }
                 }
             }
+        }
+        Ok((Some(out), total))
+    }
+
+    /// 이미지 임베딩 스팬을 주입하는 멀티모달 프리필(양방향 이미지 그룹 마스크).
+    /// `spans.start`는 `tokens` 기준 0-기반이며, 이미지 그룹은 청크 경계에서 절대 분리되지 않는다.
+    pub fn prefill_mm_cancellable(
+        &mut self,
+        tokens: &[u32],
+        start_pos: usize,
+        spans: &[ImageEmbedSpan<'_>],
+        taps: Option<(&[usize], usize)>,
+        cancel: &dyn Fn() -> bool,
+        mut on_taps: impl FnMut(&mut Self, usize, usize) -> Result<(), String>,
+    ) -> Result<(Option<Vec<f32>>, usize), String> {
+        if spans.is_empty() {
+            return self.prefill_cancellable(tokens, start_pos, taps, cancel, on_taps);
+        }
+        if tokens.is_empty() {
+            return Err("prefill_mm_cancellable: 빈 토큰 시퀀스".into());
+        }
+        let total = start_pos.checked_add(tokens.len()).ok_or("프리필 위치 오버플로")?;
+        let h = self.cfg.hidden_size;
+        let mut prev_end = 0usize;
+        for sp in spans {
+            if sp.len == 0
+                || sp.start < prev_end
+                || sp.start.checked_add(sp.len).is_none_or(|e| e > tokens.len())
+                || sp.data.len() < sp.len * h
+            {
+                return Err("이미지 임베딩 스팬이 정렬·범위 계약을 위반".into());
+            }
+            if sp.len > self.scratch.rows {
+                return Err(format!(
+                    "이미지 토큰 {}개가 청크 상한 {}행을 초과",
+                    sp.len, self.scratch.rows
+                ));
+            }
+            prev_end = sp.start + sp.len;
+        }
+        if let Some((ids, tap_from)) = taps {
+            if ids.iter().any(|&i| i >= self.layers.len()) {
+                return Err("탭 층 번호 초과".into());
+            }
+            let need = total.saturating_sub(tap_from.max(start_pos));
+            let cap = if self.taps.is_some() && self.tap_n >= ids.len() { self.tap_cap } else { 0 };
+            if need > cap {
+                return Err(format!("탭 버퍼 {cap}행 < 캡처 {need}행(reserve_taps 필요)"));
+            }
+        }
+        if start_pos > self.cfg.max_ctx || tokens.len() > self.cfg.max_ctx - start_pos {
+            return Err("프리필 문맥 초과".into());
+        }
+        let step = self.chunk_step(tokens.len()).max(1);
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos < tokens.len() {
+            let mut end = pos;
+            while end < tokens.len() {
+                if let Some(sp) = spans.iter().find(|s| s.start == end) {
+                    if end > pos && end + sp.len > pos + step {
+                        break;
+                    }
+                    end += sp.len;
+                    if end >= pos + step {
+                        break;
+                    }
+                } else {
+                    if end - pos >= step {
+                        break;
+                    }
+                    end += 1;
+                }
+            }
+            if end == pos {
+                return Err("멀티모달 청크 분할 실패".into());
+            }
+            let part = &tokens[pos..end];
+            let p0 = start_pos.checked_add(pos).ok_or("프리필 위치 오버플로")?;
+            if cancel() {
+                return Ok((None, p0));
+            }
+            let logits_rows = usize::from(p0 + part.len() == total);
+            let unit_taps = taps.and_then(|(ids, from)| {
+                let r0 = from.saturating_sub(p0).min(part.len());
+                (r0 < part.len()).then_some((ids, r0))
+            });
+            let local_spans: Vec<ImageEmbedSpan<'_>> = spans
+                .iter()
+                .filter(|s| s.start >= pos && s.start + s.len <= end)
+                .map(|s| ImageEmbedSpan { start: s.start - pos, len: s.len, data: s.data })
+                .collect();
+            if local_spans.is_empty() {
+                if part.len() > VERIFY {
+                    out = self.run_rows(part, p0, logits_rows, unit_taps)?;
+                    self.rewind_floor = self.kv_pos;
+                    if let Some((_, r0)) = unit_taps {
+                        on_taps(self, part.len() - r0, p0 + r0)?;
+                    }
+                } else {
+                    for (i, &tok) in part.iter().enumerate() {
+                        let p = p0 + i;
+                        if cancel() {
+                            return Ok((None, p));
+                        }
+                        let last = p + 1 == total;
+                        match taps {
+                            Some((ids, from)) if p >= from => {
+                                out = self.run_rows(&[tok], p, usize::from(last), Some((ids, 0)))?;
+                                self.rewind_floor = self.kv_pos;
+                                on_taps(self, 1, p)?;
+                            }
+                            _ => {
+                                if let Some(l) = self.forward_token(tok, p, last)? {
+                                    out = l;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                out = self.run_rows_with_spans(part, p0, logits_rows, unit_taps, &local_spans)?;
+                self.rewind_floor = self.kv_pos;
+                if let Some((_, r0)) = unit_taps {
+                    on_taps(self, part.len() - r0, p0 + r0)?;
+                }
+            }
+            pos = end;
         }
         Ok((Some(out), total))
     }

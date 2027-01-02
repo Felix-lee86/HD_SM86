@@ -94,22 +94,24 @@ pub struct ImageSpanKey {
 /// `stored`/`current`의 `start`는 같은 기준(절대 위치 또는 같은 청크 기준 상대 위치)이어야 한다.
 pub fn clamp_lcp_for_images(lcp: usize, stored: &[ImageSpanKey], current: &[ImageSpanKey]) -> usize {
     let mut safe = lcp;
-    let mut check = |span: &ImageSpanKey| {
-        if span.start >= safe { return; }
+    // prefix 경계가 이미지 그룹 내부를 가르면 그룹 시작까지만 재사용한다.
+    //(양방향 어텐션 그룹의 앞 토큰은 뒤 이미지 토큰 KV에 의존하므로 부분 재사용 금지)
+    for span in stored.iter().chain(current.iter()) {
         let end = span.start.saturating_add(span.len.max(1));
-        // prefix 경계 안에 이미지가 일부라도 걸치면(시작이 lcp 미만) 키가 정확히 같아야 한다.
-        let _ = end;
-        let other = stored
-            .iter()
-            .find(|s| s.start == span.start)
-            .or_else(|| current.iter().find(|s| s.start == span.start));
-        match other {
-            Some(o) if o.key == span.key && o.len == span.len => {}
+        if span.start < safe && safe < end {
+            safe = span.start;
+        }
+    }
+    // prefix 안에 걸치는 모든 이미지 스팬은 stored/current 양쪽에 같은 키·길이로 존재해야 한다.
+    for span in stored.iter().chain(current.iter()) {
+        if span.start >= safe { continue; }
+        let s = stored.iter().find(|s| s.start == span.start);
+        let c = current.iter().find(|s| s.start == span.start);
+        match (s, c) {
+            (Some(a), Some(b)) if a.key == b.key && a.len == b.len => {}
             _ => safe = safe.min(span.start),
         }
-    };
-    for s in stored { check(s); }
-    for s in current { check(s); }
+    }
     safe
 }
 
@@ -328,5 +330,10 @@ mod tests {
         assert_eq!(clamp_lcp_for_images(25, &stored, &same_prefix_more), 25, "[A]->[A,B] 앞부분 안전 재사용");
         let replaced = vec![ImageSpanKey { start: 10, len: 4, key: b }];
         assert_eq!(clamp_lcp_for_images(25, &stored, &replaced), 10, "A->B는 이미지 직전까지만");
+        // A->B->A: 직전 B와 현재 A의 키가 다르면 lcp를 이미지 시작까지 되돌려 오염 0.
+        let now_a = vec![ImageSpanKey { start: 10, len: 4, key: a }];
+        assert_eq!(clamp_lcp_for_images(25, &replaced, &now_a), 10);
+        // 같은 이미지 그룹 내부를 lcp가 가르면 그룹 시작까지 내린다.
+        assert_eq!(clamp_lcp_for_images(12, &stored, &now_a), 10);
     }
 }

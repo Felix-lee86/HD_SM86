@@ -821,6 +821,25 @@ pub struct Gemma4MtpShared {
     pub eps: f32,
 }
 
+/// 이미지 토큰 구간 임베딩 주입 스팬(`tokens` 기준 0-기반, `data`는 `[len, hidden]` f32).
+#[derive(Clone, Copy)]
+pub struct ImageEmbedSpan<'a> {
+    pub start: usize,
+    pub len: usize,
+    pub data: &'a [f32],
+}
+
+/// 청크 프리필 양방향 이미지 마스크용 디바이스 배열(현재 청크에만 유효).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct MmMask {
+    /// 토큰별 이미지 그룹 절대 `(start, end)` int2 배열.
+    pub(super) mg: u64,
+    /// 16행 블록별 스캔 하한(SWA 창/그룹 시작) 절대 위치.
+    pub(super) lo: u64,
+    /// 16행 블록별 스캔 상한(그룹 끝/기본 블록 끝) 미포함 절대 위치.
+    pub(super) hi: u64,
+}
+
 pub struct Gemma4GpuExec<'d> {
     drv: &'d CudaDriver,
     stream: CudaStream<'d>,
@@ -888,6 +907,9 @@ pub struct Gemma4GpuExec<'d> {
     /// HD-SPARSE-PF: 전역 층별 프리필 타일 요약 영속 캐시(KV 불변 → 신규 타일만 계산).
     pf_sum_buf: Option<DeviceBuf<'d>>,
     pf_sum_hi: Vec<std::cell::Cell<usize>>,
+    /// 이미지 멀티모달 프리필용 임시 디바이스 버퍼와 현재 청크 마스크 포인터.
+    mm_buf: Option<DeviceBuf<'d>>,
+    mm_mask: Option<MmMask>,
 }
 
 #[path = "gemma4_batch.rs"]
@@ -936,10 +958,10 @@ pub fn exec_vram_estimate(w: &Gemma4GpuWeights<'_>, cfg: &Gemma4GpuConfig) -> Re
 }
 
 /// 청크 행 수: 명시값이 없으면 [`CHUNK`], 2048, 1024 중 현재 VRAM 여유에 들어가는 가장 큰 값.
-fn pick_rows(driver: &CudaDriver, w: &Gemma4GpuWeights<'_>, cfg: &Gemma4GpuConfig, chunk: bool) -> Result<usize, String> {
-    let fit = |r: usize| r.min(cfg.max_ctx).max(VERIFY).next_multiple_of(4);
+fn pick_rows(driver: &CudaDriver, w: &Gemma4GpuWeights<'_>, cfg: &Gemma4GpuConfig, chunk: bool, min_rows: usize) -> Result<usize, String> {
+    let fit = |r: usize| r.max(min_rows).min(cfg.max_ctx).max(VERIFY).next_multiple_of(4);
     if !chunk {
-        return Ok(VERIFY);
+        return Ok(fit(VERIFY));
     }
     if std::env::var("HD_CHUNK_ROWS").is_ok() {
         return Ok(fit(chunk_rows()));
@@ -949,7 +971,7 @@ fn pick_rows(driver: &CudaDriver, w: &Gemma4GpuWeights<'_>, cfg: &Gemma4GpuConfi
     // nvidia-smi 23.0 GiB)을 넘지 않는 가장 큰 행. 드라이버 예약분은 total(API)에 이미 빠져 있다.
     let cap = std::env::var("HD_VRAM_CAP_MIB").ok().and_then(|v| v.trim().parse::<u64>().ok())
         .map_or(VRAM_CAP, |mib| mib << 20);
-    for r in [CHUNK, 3072, 2048, 1024] {
+    for r in [CHUNK, 3072, 2048, 1024, min_rows] {
         let rows = fit(r);
         let exec = rows_bytes(w, cfg, rows)?;
         let peak = total - free + exec + CAP_MARGIN;
@@ -1017,6 +1039,18 @@ impl<'d> Gemma4GpuExec<'d> {
         weights: &Gemma4GpuWeights<'d>,
         eps: f32,
         logit_softcap: f32,
+    ) -> Result<Self, String> {
+        Self::new_with_min_rows(driver, cfg, weights, eps, logit_softcap, 0)
+    }
+
+    /// 최소 청크 행 수 제한(이미지 그룹 양방향 어텐션용). `min_rows == 0`이면 기존 동작과 동일하다.
+    pub fn new_with_min_rows(
+        driver: &'d CudaDriver,
+        cfg: Gemma4GpuConfig,
+        weights: &Gemma4GpuWeights<'d>,
+        eps: f32,
+        logit_softcap: f32,
+        min_rows: usize,
     ) -> Result<Self, String> {
         if !eps.is_finite() || eps <= 0.0 {
             return Err(format!("eps {eps}는 유한한 양수여야 한다"));
@@ -1094,7 +1128,7 @@ impl<'d> Gemma4GpuExec<'d> {
 
         // SWA의 논리 길이는 그대로 둔다. 최대 M-1개의 선기록은 이전 윈도우와 겹치지 않는다.
         let chunk = a8 && std::env::var("HD_CHUNK_PREFILL").as_deref() != Ok("0");
-        let rows = pick_rows(driver, weights, &cfg, chunk)?;
+        let rows = pick_rows(driver, weights, &cfg, chunk, min_rows)?;
         let mut phys = cfg.clone();
         phys.sliding_window = cfg.sliding_window.checked_add(ring_extra(rows)).ok_or("SWA 길이 초과")?;
         let kv_layout = Gemma4KvArenaLayout::new(&phys).map_err(|e| e.to_string())?;
@@ -1276,6 +1310,8 @@ impl<'d> Gemma4GpuExec<'d> {
             ),
             sdec, sdec_lay, sdec_buf, sum_hi: 0,
             pf_sum_buf, pf_sum_hi,
+            mm_buf: None,
+            mm_mask: None,
         })
     }
 

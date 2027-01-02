@@ -51,7 +51,13 @@ fn normalize_tool_call(call: &Value) -> Value {
 pub fn gemma4_chat_values(messages: &[ChatMessage]) -> (Vec<Value>, Vec<Value>) {
     let mut out = Vec::with_capacity(messages.len());
     for m in messages {
-        let mut v = json!({ "role": role_str(m.role), "content": m.content });
+        // 서버 파싱 단계의 내부 이미지 마커를 Gemma-4 공식 템플릿 이미지 파트 토큰(`<|image|>`)으로 치환한다.
+        let content = if m.images.is_empty() {
+            m.content.clone()
+        } else {
+            m.content.replace(ds_core::IMAGE_MARKER, "<|image|>")
+        };
+        let mut v = json!({ "role": role_str(m.role), "content": content });
         if let Some(r) = m.reasoning_content.as_deref().filter(|r| !r.is_empty()) {
             v["reasoning_content"] = Value::String(r.to_string());
         }

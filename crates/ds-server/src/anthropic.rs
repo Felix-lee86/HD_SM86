@@ -216,15 +216,65 @@ fn parse_anthropic_system(req: &Value) -> Result<Option<String>, Response> {
 }
 
 fn decode_anthropic_image(
-    _block: &Value,
-    _vision_max_tokens: Option<usize>,
-    _model_kind: ModelKind,
-) -> Result<(ChatImage, String), Response> {
-    Err(anthropic_error(
-        StatusCode::BAD_REQUEST,
-        "invalid_request_error",
-        "Gemma-4 서빙은 텍스트 전용입니다(이미지 미지원)",
-    ))
+    block: &Value,
+    vision_max_tokens: Option<usize>,
+    model_kind: ModelKind,
+) -> Result<(ds_models::vision_input::PreparedImage, String), Response> {
+    let Some(max_tokens) = vision_max_tokens else {
+        return Err(anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "이 서버는 비전 모델이 로드되지 않아 이미지 입력을 지원하지 않습니다(vision=false)",
+        ));
+    };
+    let source = block.get("source").and_then(Value::as_object).ok_or_else(|| {
+        anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "image.source 객체 누락",
+        )
+    })?;
+    let src_type = source.get("type").and_then(Value::as_str).unwrap_or("");
+    if src_type != "base64" {
+        return Err(anthropic_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            &format!("지원하지 않는 image.source.type: {src_type} (base64만 지원)"),
+        ));
+    }
+    let media_type = source
+        .get("media_type")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anthropic_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "image.source.media_type 누락",
+            )
+        })?;
+    let data = source
+        .get("data")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anthropic_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "image.source.data 누락",
+            )
+        })?;
+    let data_url = format!("data:{media_type};base64,{data}");
+    let profile = ds_models::vision_input::profile_for_kind(model_kind);
+    let prepared = ds_models::vision_input::load_image_url_profile(&data_url, max_tokens, profile)
+        .map_err(|e| {
+            anthropic_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &format!("이미지 처리 실패: {e}"),
+            )
+        })?;
+    Ok((prepared, ds_core::IMAGE_MARKER.to_string()))
 }
 
 fn tool_result_content_text(content: Option<&Value>) -> String {
@@ -423,10 +473,22 @@ pub(crate) fn parse_anthropic_messages(
                                     "이미지는 user 메시지에서만 지원합니다",
                                 ));
                             }
-                            let (img, placeholder) =
+                            let (prepared, placeholder) =
                                 decode_anthropic_image(block, vision_max_tokens, model_kind)?;
-                            images.push(img);
-                            text_parts.push(placeholder);
+                            let multi = prepared.images.len() > 1;
+                            for (tile_idx, tile) in prepared.images.into_iter().enumerate() {
+                                if multi {
+                                    if let Some(label) = prepared.labels.get(tile_idx) {
+                                        text_parts.push(label.clone());
+                                        text_parts.push("\n".to_string());
+                                    }
+                                }
+                                images.push(tile);
+                                text_parts.push(placeholder.clone());
+                            }
+                            if multi {
+                                text_parts.push("\n".to_string());
+                            }
                         }
                         "tool_use" => {
                             let id = block

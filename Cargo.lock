@@ -197,6 +197,7 @@ dependencies = [
  "ds-core",
  "ds-cuda",
  "serde_json",
+ "vision-isp",
 ]
 
 [[package]]

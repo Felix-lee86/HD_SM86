@@ -6,6 +6,7 @@ pub mod contract;
 pub mod engine;
 pub mod guards;
 pub mod models;
+pub mod vision_input;
 
 pub use engine::{
     CompletionStats, ExecutionBackend, InferenceEngine, LoadedPackInfo,

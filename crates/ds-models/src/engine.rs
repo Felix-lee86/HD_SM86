@@ -280,6 +280,13 @@ impl InferenceEngine {
             .is_some_and(|f| f.load(Ordering::Relaxed))
     }
 
+    /// 비전 입력 활성 시 이미지 최대 soft 토큰 예산(미로드·vision.safetensors 없으면 `None`).
+    pub fn vision_max_tokens(&self) -> Option<usize> {
+        self.gemma4_gpu
+            .as_deref()
+            .and_then(Gemma4GpuRuntime::vision_max_tokens)
+    }
+
     /// 요청 하나가 쓸 수 있는 적재 후 컨텍스트(`/health`·프롬프트 가드 단일 진실원천). 미적재면 `None`.
     pub fn serving_context_cap(&self) -> Option<usize> {
         self.gemma4_gpu
