@@ -126,9 +126,10 @@ export DS_MAX_CTX=262144
 
 ```bash
 # 1) 오프라인 cubin 빌드 + SASS 감사 (18 cubin / 640함수, 0 spill/stack/LDL·STL/warning)
+#    기본값 sm_86 — Ada(RTX 40) 등 타 아키텍처는 HD_CUDA_ARCH=sm_89 또는 DS_CUDA_ARCH=sm_89 지정
 CUDA_VISIBLE_DEVICES="" bash scripts/build_sm86_cubins.sh
 
-# 2) Rust 릴리스 빌드 및 테스트 (경고 0, 398/398)
+# 2) Rust 릴리스 빌드 및 테스트 (경고 0, 398/398 · Windows MSVC는 /utf-8 자동 전달)
 CUDA_VISIBLE_DEVICES="" cargo build --release
 CUDA_VISIBLE_DEVICES="" cargo test
 ```

@@ -26,6 +26,8 @@ fn main() {
     println!("cargo:rerun-if-changed={}", kernel_dir.display());
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=DS_CUBIN_DIR");
+    println!("cargo:rerun-if-env-changed=HD_CUDA_ARCH");
+    println!("cargo:rerun-if-env-changed=DS_CUDA_ARCH");
 
     let cu_files = collect_cu_files(&kernel_dir);
     if cu_files.is_empty() {
@@ -137,6 +139,21 @@ fn compile_with_nvcc(
             (stem, cu, cubin)
         })
         .collect();
+    let arch = std::env::var("HD_CUDA_ARCH")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            std::env::var("DS_CUDA_ARCH")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_else(|| "sm_86".to_string());
+    let arch_flag = format!("-arch={arch}");
+    // Windows MSVC 타깃에서는 UTF-8 소스 리터럴을 위해 /utf-8을 전달한다.
+    let windows_msvc = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 12);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let failures = std::sync::Mutex::new(Vec::<String>::new());
@@ -145,8 +162,12 @@ fn compile_with_nvcc(
             scope.spawn(|| loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some((_, cu, cubin)) = jobs.get(i) else { break };
-                let status = Command::new(nvcc)
-                    .args(["-O3", "-arch=sm_86", "-cubin"])
+                let mut cmd = Command::new(nvcc);
+                cmd.args(["-O3", &arch_flag, "-cubin"]);
+                if windows_msvc {
+                    cmd.args(["-Xcompiler", "/utf-8"]);
+                }
+                let status = cmd
                     .arg(format!("-I{}", kernel_dir.display()))
                     .arg(cu)
                     .arg("-o")

@@ -33,7 +33,8 @@ DOCKER_IMAGE="${DOCKER_IMAGE:-strata-opt:sm86}"
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 FORCE="${FORCE:-0}"
 AUDIT="${AUDIT:-1}" # 0이면 SASS 덤프·감사를 건너뛰고 nvcc만(개발 반복용, 가장 빠름)
-NVCC_FLAGS=(-O3 -arch=sm_86 -cubin --ptxas-options=-v)
+CUDA_ARCH="${HD_CUDA_ARCH:-${DS_CUDA_ARCH:-sm_86}}"
+NVCC_FLAGS=(-O3 "-arch=${CUDA_ARCH}" -cubin --ptxas-options=-v)
 
 # 명시 환경변수가 없으면 PATH → /usr/local/cuda/bin 순으로 도구를 자동 탐색한다.
 find_tool() {
@@ -78,6 +79,7 @@ if ! command -v "${NVCC}" >/dev/null 2>&1; then
       -e "NVCC=${NVCC}" \
       -e "CUOBJDUMP=${CUOBJDUMP}" \
       -e "JOBS=${JOBS}" -e "FORCE=${FORCE}" -e "AUDIT=${AUDIT}" \
+      -e "HD_CUDA_ARCH=${HD_CUDA_ARCH:-}" -e "DS_CUDA_ARCH=${DS_CUDA_ARCH:-}" \
       "${DOCKER_IMAGE}" \
       bash scripts/build_sm86_cubins.sh "$@"
   fi

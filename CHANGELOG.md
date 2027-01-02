@@ -2,6 +2,14 @@
 
 이 프로젝트는 [Semantic Versioning](https://semver.org/lang/ko/)을 따르며, 이 문서는 [Keep a Changelog](https://keepachangelog.com/ko/1.1.0/) 형식을 참고합니다.
 
+## [1.2.1] - 2027-01-02 (CUDA 아키텍처 선택 `HD_CUDA_ARCH` / `DS_CUDA_ARCH` 및 Windows MSVC UTF-8 빌드 지원)
+
+### 추가 및 수정 (Added / Fixed)
+- **CUDA 아키텍처 선택 및 Windows MSVC UTF-8 빌드 지원 (`crates/ds-cuda/build.rs`, `scripts/build_sm86_cubins.sh`, PR #14 by `@crazrain` 백포트):**
+  - `HD_CUDA_ARCH` / `DS_CUDA_ARCH` 환경변수로 nvcc 타깃 아키텍처를 지정할 수 있도록 확장했다(미지정 시 기본값 `sm_86` 그대로 유지, 예: `DS_CUDA_ARCH=sm_89` Ada RTX 40 시리즈 빌드 지원).
+  - Windows MSVC 타깃 빌드 시 `nvcc`에 `-Xcompiler /utf-8`을 자동 전달해 한글/UTF-8 소스 리터럴 컴파일 오류를 해소했다.
+  - 서버 `nvcc 12.6`에서 `kernels/sm86/*.cu` 18개 모듈 전원 `DS_CUDA_ARCH=sm_89` 컴파일 오류·경고 0 및 로컬 `cargo test` 398/398 통과를 확인했다(`sm_86` 기본 런타임·성능 0% 영향).
+
 ## [1.2.0] - 2027-01-02 (전 3종 Zero-VRAM 공용 비전 인프라 + `sm_86` 커널 최적화 + 멀티턴 SWA 링 512 확장)
 
 ### 추가 (Added)
