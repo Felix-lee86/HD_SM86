@@ -13,6 +13,7 @@ pub mod sampler;
 pub mod specmem;
 pub mod tokenizer;
 pub mod types;
+pub mod vision_cache;
 
 pub use arena::GenerationArena;
 pub use config::{EngineConfig, DEFAULT_VRAM_LIMIT_MIB, MAX_VRAM_LIMIT_MIB};

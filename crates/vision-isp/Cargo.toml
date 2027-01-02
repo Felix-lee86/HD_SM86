@@ -1,0 +1,9 @@
+[package]
+name = "vision-isp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared pure-Rust f32 vision ISP / remosaic planner for DS_SM86 and HD_SM86"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }

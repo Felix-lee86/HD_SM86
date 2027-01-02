@@ -5,6 +5,7 @@ members = [
     "crates/ds-cuda",
     "crates/ds-models",
     "crates/ds-server",
+    "crates/vision-isp",
 ]
 
 [workspace.package]
@@ -16,3 +17,4 @@ license = "MIT"
 ds-core = { path = "crates/ds-core" }
 ds-cuda = { path = "crates/ds-cuda" }
 ds-models = { path = "crates/ds-models" }
+vision-isp = { path = "crates/vision-isp" }
