@@ -569,9 +569,9 @@ impl Gemma4GpuRuntime {
         let use_spec = self.drafter.is_some() && !sampled && masker.is_none();
 
         // ── 프리필(멀티턴 Prefix 재사용 + 이미지 키 경계 바인딩) ──
-        // 물리 SWA 링은 `window + min(rows,64) - 1`행이므로 링에서 아직 살아 있는
-        // prefix만 재사용한다(과거 decode가 창을 덮었으면 lcp=0으로 안전하게 콜드 프리필).
-        let ring_slack = self.rows.min(64) + 1;
+        // 물리 SWA 링은 `window + ring_extra(rows)`행이므로 실행기 SSOT 여유(`swa_ring_slack`)
+        // 안에서만 prefix를 재사용한다(과거 decode가 창을 덮었으면 lcp=0으로 안전하게 콜드 프리필).
+        let ring_slack = self.exec.swa_ring_slack();
         let raw_lcp = reusable_prefix_len(&self.kv_tokens, self.hi_water, &ids, ring_slack);
         let lcp = clamp_lcp_for_images(raw_lcp, &self.kv_image_spans, &cur_spans);
         if has_images && lcp > 0 {

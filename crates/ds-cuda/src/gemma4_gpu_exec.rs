@@ -924,10 +924,15 @@ const VERIFY: usize = DECODE_MAX_ROWS;
 /// 행 수 선택 시 남겨 둘 VRAM(cuBLAS 작업 공간·그래프·RoPE 표 등).
 const ROWS_RESERVE: u64 = 512 << 20;
 
-/// HD-PF-2000: SWA 물리 링 추가 행. 64행 이상 청크는 새 키를 링 밖 임시 셀에서 팩하므로(`swa_ring_tmp`)
-/// 링은 스칼라 타일 경로(M<64)와 검증(M<=8)이 링에서 직접 읽는 최대 63행만 더 둔다(기존 rows-1).
+/// SWA 물리 링 추가 행 상한(멀티턴 `<thought>` 제거·비전 재질의 Prefix KV 무오염 재사용 여유).
+/// 64행 미만 검증/소형 청크는 `rows - 1`, 청크 실행기(`rows >= 512`)는 511행 여유를 둔다
+/// (`31B +187 MB`, `26B +46 MB`, `12B +73 MB`, 전 3종 256K 단일 24GB 안착).
+pub const SWA_RING_EXTRA_CAP: usize = 512;
+
+/// SWA 물리 링 추가 행. 64행 이상 청크는 새 키를 링 밖 임시 셀에서 팩하고(`swa_ring_tmp`),
+/// 물리 링에는 `sliding_window + ring_extra(rows)`행을 보관해 멀티턴 Prefix KV 무오염 여유를 확보한다.
 fn ring_extra(rows: usize) -> usize {
-    rows.min(64) - 1
+    rows.min(SWA_RING_EXTRA_CAP) - 1
 }
 
 /// `HD_CHUNK_ROWS`(실측 비교용 덮어쓰기) 또는 [`CHUNK`].
@@ -2636,6 +2641,11 @@ impl<'d> Gemma4GpuExec<'d> {
     }
     // <graph-body-end>
 
+    /// 물리 SWA 링의 Prefix 재사용 여유(`ring_extra(rows) + 1`, `reusable_prefix_len`의 `ring_slack`).
+    pub fn swa_ring_slack(&self) -> usize {
+        ring_extra(self.scratch.rows) + 1
+    }
+
     /// `tokens`를 `start_pos`부터 순서대로 처리하고 마지막 토큰의 로짓만 반환한다.
     /// 앞선 토큰은 `compute_logits=false`라 `lm_head`를 실행하지 않는다.
     pub fn prefill_tokens(
@@ -2757,8 +2767,8 @@ mod tests {
 
     #[test]
     fn hd_pf2000_trimmed_aux_ring_and_sparse_defaults() {
-        // 링: 검증(8행)은 기존 window+7, 청크는 window+63행.
-        assert_eq!((ring_extra(8), ring_extra(64), ring_extra(4096)), (7, 63, 63));
+        // 링: 검증(8행)은 window+7, 64행은 window+63, 대형 청크(4096행)는 window+511행.
+        assert_eq!((ring_extra(8), ring_extra(64), ring_extra(4096)), (7, 63, 511));
         // 31B 청크 축소: 역회전 임시는 Global q(16384)폭, 입력 회전은 Global o(16384), ffn_act는 검증 8행만.
         let cfg = config_31b();
         let trim = AuxChunkTrim { lin_in_k: 16384, lin_out_n: 16384, ffn_act: false };
