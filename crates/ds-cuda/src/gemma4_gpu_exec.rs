@@ -2784,13 +2784,14 @@ mod tests {
         let wide = Gemma4AuxLayout::new_trimmed(&cfg, 3072, Some(AuxChunkTrim { lin_out_n: 1, ..trim })).unwrap();
         assert_eq!(wide.lin_rot_out.bytes, (VERIFY * full.max_lin_n * 4) as u64);
         // 회귀 안전 기본값(V1): 싱크 4타일 + 선택 128타일(4096키) + 국소 1024 → 시작 5248,
-        // 표본 512·꼬리 4096, Dense만 기본 희소(MoE 26B는 정독). V2는 HD_SPARSE_QBLK=256 opt-in.
-        let pf = batch::PfAttnCfg::from_env(false);
+        // 표본 512·꼬리 4096, 멀티-KV Global(31B nk=4)만 기본 희소(12B nk=1 · 26B nk=2는 정독).
+        let pf = batch::PfAttnCfg::from_env(4);
         if std::env::vars().all(|(k, _)| !k.starts_with("HD_SPARSE") && k != "HD_EXACT_PREFILL" && k != "HD_PF_1PASS") {
             assert!(pf.one && pf.sparse && !pf.exact);
             assert_eq!((pf.sink_tiles, pf.topk_tiles, pf.local, pf.from), (4, 128, 1024, 5248));
             assert_eq!((pf.sample, pf.tail, pf.qblk), (512, 4096, 0));
-            assert!(!batch::PfAttnCfg::from_env(true).sparse);
+            assert!(!batch::PfAttnCfg::from_env(1).sparse);
+            assert!(!batch::PfAttnCfg::from_env(2).sparse);
         }
     }
 

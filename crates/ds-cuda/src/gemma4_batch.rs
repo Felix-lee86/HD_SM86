@@ -22,7 +22,8 @@ pub(super) struct Batch<'d> {
 /// HD-PF-2000 청크 프리필 어텐션 설정(실행기 생성 시 환경 변수를 1회 읽는다).
 /// - `HD_EXACT_PREFILL=1`: 66fcfb17 경로(SWA·전역 hi/lo 2-pass, 전역 완전 정독 스트리밍).
 /// - `HD_PF_1PASS=0`이면 2-pass, `HD_SPARSE=0`이면 전역 완전 정독.
-/// - `HD_SPARSE` 미지정 시 Dense는 희소(A안) 기본, MoE(26B-A4B)는 전역 완전 정독 기본(정확도 우선).
+/// - `HD_SPARSE` 미지정 시 멀티-KV 전역(`n_kv_global >= 4`, 예: 31B)만 희소(A안) 기본,
+///   단일/이중-KV(`12B` `nk=1` MQA·`26B-A4B` `nk=2`)는 전역 완전 정독 기본(장문 정확도 우선).
 /// - 전역 희소: 청크 시작 ≥ `HD_SPARSE_FROM`이면 싱크 `HD_SPARSE_SINK`키 + 선택 `HD_SPARSE_TOPK`키(32키 타일)
 ///   + 국소 `HD_SPARSE_LOCAL`키 + 청크 자신만 본다. 선택은 표본 `HD_SPARSE_SAMPLE`행 × 그룹 질의의 거친 질량
 ///   (q·중앙 + `HD_SPARSE_ALPHA`·|q|·반경), 프롬프트 마지막 청크의 끝 `HD_SPARSE_TAIL`행은 전체 키를 정독한다.
@@ -49,7 +50,7 @@ pub struct PfAttnCfg {
 }
 
 impl PfAttnCfg {
-    pub fn from_env(is_moe: bool) -> Self {
+    pub fn from_env(n_kv_global: usize) -> Self {
         let var = |k: &str| std::env::var(k).ok().map(|v| v.trim().to_ascii_lowercase());
         let num = |k: &str, d: usize| var(k).and_then(|v| v.parse::<usize>().ok()).unwrap_or(d);
         let off = |k: &str| matches!(var(k).as_deref(), Some("0" | "off" | "false"));
@@ -68,7 +69,7 @@ impl PfAttnCfg {
         Self {
             exact,
             one: !exact && !off("HD_PF_1PASS"),
-            sparse: sparse_default(is_moe, exact, var("HD_SPARSE").as_deref()),
+            sparse: sparse_default(n_kv_global, exact, var("HD_SPARSE").as_deref()),
             // 기본: 청크 시작이 행당 키 예산(싱크 + 선택 + 국소 = 3,200)을 넘어 희소가 정독보다 싸지는 지점.
             from: num("HD_SPARSE_FROM", (sink_tiles + topk_tiles) * 32 + local),
             sink_tiles,
@@ -84,15 +85,15 @@ impl PfAttnCfg {
     }
 }
 
-/// 전역 프리필 희소 여부: 미지정이면 Dense=true·MoE=false, 명시 시 `0/off/false`만 끈다.
-fn sparse_default(is_moe: bool, exact: bool, raw: Option<&str>) -> bool {
+/// 전역 프리필 희소 여부: 미지정이면 `n_kv_global >= 4`(예: 31B)=true, `12B(nk=1)`·`26B(nk=2)`=false, 명시 시 `0/off/false`만 끈다.
+fn sparse_default(n_kv_global: usize, exact: bool, raw: Option<&str>) -> bool {
     if exact {
         return false;
     }
     match raw {
         Some("0" | "off" | "false") => false,
         Some(_) => true,
-        None => !is_moe,
+        None => n_kv_global >= 4,
     }
 }
 
@@ -248,7 +249,7 @@ impl<'d> Batch<'d> {
             global_pack_tiles: usize::MAX,
             #[cfg(test)]
             sparse_force: false,
-            pfa: PfAttnCfg::from_env(cfg.is_moe),
+            pfa: PfAttnCfg::from_env(cfg.n_kv_global),
             pf,
         })
     }
@@ -271,7 +272,7 @@ pub(super) fn work_bytes(
     if !chunk {
         return Ok(bytes);
     }
-    let pfa = PfAttnCfg::from_env(cfg.is_moe);
+    let pfa = PfAttnCfg::from_env(cfg.n_kv_global);
     let sparse_need = sparse_global_work_bytes(cfg, rows, &pfa);
     let gate_up_bytes = rows * 2 * cfg.dense_inter * 4;
     Ok(if gate_up_bytes < sparse_need { bytes.max(sparse_need) } else { bytes })
@@ -2105,7 +2106,7 @@ mod tests {
         let c26 = cfg(2112, true, 16, 2, 704);
         let c12 = cfg(15_360, false, 16, 1, 0);
         let c31 = cfg(21_504, false, 32, 4, 0);
-        let pfa26 = PfAttnCfg::from_env(true);
+        let pfa26 = PfAttnCfg::from_env(c26.n_kv_global);
         let need26 = sparse_global_work_bytes(&c26, rows, &pfa26);
         let got26 = work_bytes(&w, &c26, rows, true).unwrap();
         let base26 = work_bytes_base(&w, &c26, rows, true).unwrap();
@@ -2113,8 +2114,8 @@ mod tests {
         assert_eq!(got26, base26.max(need26));
         assert!(rows * 2 * c26.dense_inter * 4 < need26);
         // 12B·31B는 gate_up이 희소 요구량 이상이라 작업 공간이 1 B도 늘지 않는다.
-        for (name, c, moe) in [("12B", &c12, false), ("31B", &c31, false)] {
-            let pfa = PfAttnCfg::from_env(moe);
+        for (name, c) in [("12B", &c12), ("31B", &c31)] {
+            let pfa = PfAttnCfg::from_env(c.n_kv_global);
             let need = sparse_global_work_bytes(c, rows, &pfa);
             let gate_up = rows * 2 * c.dense_inter * 4;
             assert!(gate_up >= need, "{name}: gate_up {gate_up} < sparse need {need}");
@@ -2127,13 +2128,15 @@ mod tests {
     }
 
     #[test]
-    fn sparse_default_dense_true_moe_false_with_env_override() {
-        assert!(sparse_default(false, false, None));
-        assert!(!sparse_default(true, false, None));
-        assert!(sparse_default(true, false, Some("1")));
-        assert!(!sparse_default(false, false, Some("0")));
-        assert!(!sparse_default(false, true, None));
-        assert!(!sparse_default(false, false, Some("off")));
+    fn sparse_default_multi_kv_true_low_kv_false_with_env_override() {
+        assert!(sparse_default(4, false, None));
+        assert!(!sparse_default(1, false, None));
+        assert!(!sparse_default(2, false, None));
+        assert!(sparse_default(1, false, Some("1")));
+        assert!(sparse_default(2, false, Some("1")));
+        assert!(!sparse_default(4, false, Some("0")));
+        assert!(!sparse_default(4, true, None));
+        assert!(!sparse_default(4, false, Some("off")));
     }
 
     fn ref_sp_row(s: usize, spb: usize, b: usize, m: usize, qblk: usize) -> usize {
